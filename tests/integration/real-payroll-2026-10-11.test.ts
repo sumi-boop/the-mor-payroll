@@ -12,8 +12,14 @@
  * C で差し替えるのは「認証(管理者セッション)」と「DBの接続先(prisma/test.db)」だけ。
  * 計算・検証・警告・確定の判定はすべて製品コードのまま実行する。
  *
- * 既知の要確認(両月1名の振込先未登録 / 11月E009の雇用保険料0円警告 / 11月E001の
- * 厚生年金0円・雇用保険23,790円の区分)は、合格扱いで消さずに「警告が出ること」を検証する。
+ * 既知の要確認(両月1名の振込先未登録 / 11月E001の厚生年金0円・雇用保険23,790円の区分)は、
+ * 合格扱いで消さずに「警告が出ること」を検証する。
+ *
+ * 11月E009の雇用保険料0円警告は、オーナー確認(2026-12-15)により「E009は雇用保険に未加入で、
+ * 本番従業員マスタの加入マークが誤設定」と判明した。保険料0円は正しく、給与差異ではない。
+ * ここでは本番マスタの誤加入マークを再現し、R2の `employment_insurance_missing` がそれを検知して
+ * 確定を止めること(安全機能)と、加入フラグの修正候補を試験DBにだけ適用すれば同じ金額のまま
+ * 確定できることを検証する。本番マスタは変更しない。
  *
  * 照合結果(original_* と talmo_* の対照表)は evidence/real_payroll_2026-10-11/ へ出力する
  * (evidence/ はgit管理外・再生成可能)。
@@ -207,8 +213,12 @@ function byKey<T>(rows: T[], key: (r: T) => string): Map<string, T> {
 // ---------------------------------------------------------------------------
 /** 両月とも振込先未登録 */
 const BANK_MISSING_KEY = "E007";
-/** 11月: 雇用保険加入設定だが雇用保険料0円 */
-const EMPLOYMENT_PREMIUM_MISSING = { period: "2026-11" as Period, key: "E009" };
+/**
+ * 11月: 雇用保険料0円で「雇用保険加入」の警告。
+ * オーナー確認: E009は雇用保険に未加入。本番従業員マスタの加入マークが誤設定(保険料0円は正しい)。
+ * → 給与差異ではなく、従業員マスタの加入フラグ修正候補。
+ */
+const EMPLOYMENT_FLAG_MISSET = { period: "2026-11" as Period, key: "E009" };
 /** 11月: 厚生年金0円・雇用保険23,790円(10月は厚生年金23,790円・雇用保険0円) */
 const CATEGORY_REVIEW = { key: "E001" };
 
@@ -368,9 +378,16 @@ describe("B. 確定給与(画面転記) × AIRシフト(個人別)", () => {
       const r = confirmedOf(period).find((x) => x.key === BANK_MISSING_KEY)!;
       expect(r.warning).toBe("bank_information_missing");
     }
-    const e009 = confirmedOf(EMPLOYMENT_PREMIUM_MISSING.period).find((x) => x.key === EMPLOYMENT_PREMIUM_MISSING.key)!;
+    // E009: 資料の警告名は本番画面の表示どおり(原本のまま)。原因は保険料の入力漏れではなく
+    // 本番マスタの誤加入マーク(オーナー確認)。雇用保険料0円・控除・差引は正しい値として扱う
+    const e009 = confirmedOf(EMPLOYMENT_FLAG_MISSET.period).find((x) => x.key === EMPLOYMENT_FLAG_MISSET.key)!;
     expect(e009.warning).toBe("employment_insurance_member_but_premium_missing");
-    expect(e009.employment).toBe(0);
+    expect({ gross: e009.gross, employment: e009.employment, totalDeduction: e009.totalDeduction, net: e009.net }).toEqual({
+      gross: 17564,
+      employment: 0,
+      totalDeduction: 0,
+      net: 17564,
+    });
 
     const oct = confirmedOf("2026-10").find((x) => x.key === CATEGORY_REVIEW.key)!;
     const nov = confirmedOf("2026-11").find((x) => x.key === CATEGORY_REVIEW.key)!;
@@ -378,7 +395,8 @@ describe("B. 確定給与(画面転記) × AIRシフト(個人別)", () => {
     expect({ pension: nov.pension, employment: nov.employment }).toEqual({ pension: 0, employment: 23790 });
     expect(nov.warning).toBe("category_review_required_pension_zero_employment_23790");
 
-    // 期間別の未解決件数(照合パックの記録): 10月1件、11月3件
+    // 期間別の未解決件数(照合パック受領時点の記録。原本のまま): 10月1件、11月3件
+    // 11月の3件のうちE009は、その後のオーナー確認で「給与は正しく、マスタの加入フラグ修正候補」と判明
     expect(Number(statusOf("2026-10").unresolved_data_quality_items)).toBe(1);
     expect(Number(statusOf("2026-11").unresolved_data_quality_items)).toBe(3);
   });
@@ -500,9 +518,10 @@ async function patchEmployee(key: string, body: Record<string, unknown>) {
 }
 
 /**
- * 従業員設定(試験用の仮定。原本の設定値は資料にないため、控除実績から推定)
- * - E001: 健康保険・厚生年金の控除実績(10月)があるため社会保険加入
- * - E009: 11月の警告「雇用保険加入設定」に合わせて雇用保険加入
+ * 従業員設定(本番マスタの再現。E009以外の設定値は資料にないため控除実績から推定)
+ * - E001: 健康保険・厚生年金の控除実績(10月)があるため社会保険加入(推定)
+ * - E009: 本番マスタの状態を再現して雇用保険「加入」。ただし実際は未加入で、これは本番の誤加入マーク
+ *         (オーナー確認)。修正候補(未加入)は確定の試験で試験DBにだけ適用する
  * - E007: 振込先未登録(両月の警告どおり)。他は試験用ダミー文字列(実口座ではない)
  * PATCHは部分更新でも既定値が入るため、関係する項目を毎回すべて送る。
  */
@@ -510,7 +529,7 @@ function employeeSettings(key: string, overrides: { socialInsurance?: boolean; e
   return {
     status: "active",
     socialInsurance: overrides.socialInsurance ?? key === CATEGORY_REVIEW.key,
-    employmentInsurance: overrides.employmentInsurance ?? key === EMPLOYMENT_PREMIUM_MISSING.key,
+    employmentInsurance: overrides.employmentInsurance ?? key === EMPLOYMENT_FLAG_MISSET.key,
     bankInfo: key === BANK_MISSING_KEY ? null : "試験用ダミー(実口座ではない)",
   };
 }
@@ -694,26 +713,31 @@ describe("C. 製品経路での再現(取込→控除→給与計算確認→確
           expect(errorCodes).toEqual({});
           expect(blocked).toEqual([]);
         } else {
-          // 本番では確定済みだが、R2の確定判定は次の2名を「エラー」として確定拒否する。
-          //   E001: 社会保険加入で厚生年金0円 → social_insurance_missing(区分の妥当性未確認と同じ箇所)
-          //   E009: 雇用保険加入で雇用保険料0円 → employment_insurance_missing(本番画面の警告と同じ)
+          // 本番では確定済みだが、R2の確定判定は次の2名を「エラー」として確定を止める。
+          //   E009: 本番マスタの誤加入マーク(雇用保険「加入」)で保険料0円 → employment_insurance_missing。
+          //         オーナー確認で実際は未加入。R2がマスタ誤設定を検知して確定を止めた = 安全機能として正しい動作
+          //   E001: 社会保険加入(推定)で厚生年金0円 → social_insurance_missing(区分疑義は未解消)
           expect(errorCodes).toEqual({
             E001: ["social_insurance_missing"],
             E009: ["employment_insurance_missing"],
           });
           expect(blocked).toEqual(["E001", "E009"]);
 
-          // 本番の確定時点の加入設定は資料にないため、金額の再現を続ける目的に限り、
-          // 2名の加入設定を一時的に外して確定し、直後に元へ戻す(金額・控除は一切変えない)。
-          // → 「R2では本番どおりの設定のまま確定できない」ことは上の検証で残る(商用残件として記録)。
-          await patchEmployee("E001", employeeSettings("E001", { socialInsurance: false }));
+          const idOf = (key: string) => items.find((i) => i.record.employee.name === key)!.record.id;
+
+          // E009: 従業員マスタの加入フラグ修正候補(雇用保険 未加入)を試験DBにだけ適用する(本番は変更しない)。
+          // 控除・金額は一切変えずに確定でき、警告も消える(=原因がマスタのフラグだけだったことの確認)
           await patchEmployee("E009", employeeSettings("E009", { employmentInsurance: false }));
-          const retry = await confirm(
-            items.filter((i) => ["E001", "E009"].includes(i.record.employee.name)).map((i) => i.record.id)
-          );
-          expect(retry.results.map((r) => r.status)).toEqual(["confirmed", "confirmed"]);
+          const fixedE009 = await confirm([idOf("E009")]);
+          expect(fixedE009.results.map((r) => r.status)).toEqual(["confirmed"]);
+
+          // E001: 区分疑義は未解消。本番の確定時点の加入設定が資料にないため、金額の再現を続ける目的に限り
+          // 加入設定を一時的に外して確定し、直後に元へ戻す(金額・控除は一切変えない)。
+          // → 「R2では推定設定のまま確定できない」ことは上の検証で残る(未解消の要確認として記録)。
+          await patchEmployee("E001", employeeSettings("E001", { socialInsurance: false }));
+          const retryE001 = await confirm([idOf("E001")]);
+          expect(retryE001.results.map((r) => r.status)).toEqual(["confirmed"]);
           await patchEmployee("E001", employeeSettings("E001"));
-          await patchEmployee("E009", employeeSettings("E009"));
         }
 
         const after = await payrollList(period);
@@ -761,14 +785,15 @@ describe("C. 製品経路での再現(取込→控除→給与計算確認→確
           EXPECTED[period].employeeCount
         );
 
-        // 確定後の給与計算確認画面に残る警告(本番画面の警告と対応。消していないこと)
+        // 確定後の給与計算確認画面に残る警告(消していないこと)
+        // E001の区分疑義は残る。E009はマスタ修正候補の適用後なので警告は出ない(給与額は確定値のまま)
         const remainingErrors = Object.fromEntries(
           after
             .map((i) => [i.record.employee.name, i.warnings.filter((w) => w.severity === "error").map((w) => w.code)] as const)
             .filter(([, codes]) => codes.length > 0)
         );
         expect(remainingErrors).toEqual(
-          period === "2026-10" ? {} : { E001: ["social_insurance_missing"], E009: ["employment_insurance_missing"] }
+          period === "2026-10" ? {} : { E001: ["social_insurance_missing"] }
         );
         replayResult[period] = { items: after, transferRows: [], transferTotal: 0 };
       });
