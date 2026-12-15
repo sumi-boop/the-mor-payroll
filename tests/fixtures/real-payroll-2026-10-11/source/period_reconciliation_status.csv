@@ -1,0 +1,3 @@
+period,airshift_employee_count,confirmed_employee_count,count_diff,airshift_gross,confirmed_gross,gross_diff,confirmed_deductions,confirmed_net,transfer_list_count,transfer_list_total,net_transfer_diff,unresolved_data_quality_items,status
+2026-10,8,8,0,860868,860868,0,51265,809603,8,809603,0,1,source_side_matched_candidate_replay_pending
+2026-11,9,9,0,813800,813800,0,51675,762125,9,762125,0,3,source_side_matched_candidate_replay_pending

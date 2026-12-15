@@ -1,0 +1,3 @@
+period,source_classification,employee_count,work_minutes,overtime_minutes,night_minutes,gross_estimate,deductions,net_payment,transfer_total,formula_mismatch_count,assessment
+2026-10,AIRシフト概算人件費,8,35244,1447,646,860868,,,,0,支給概算の基準資料・確定給与原本ではない
+2026-11,AIRシフト概算人件費,9,30464,1814,727,813800,,,,0,支給概算の基準資料・確定給与原本ではない
