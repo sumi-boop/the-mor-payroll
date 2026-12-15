@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { recordAuditLog } from "@/lib/audit";
 
@@ -43,7 +43,7 @@ const CommitSchema = z.object({
 });
 
 export async function POST(request: NextRequest) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const body = await request.json().catch(() => null);

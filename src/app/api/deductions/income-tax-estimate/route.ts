@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { estimateIncomeTax } from "@/lib/payroll/incomeTax";
 
 /**
@@ -10,7 +10,7 @@ import { estimateIncomeTax } from "@/lib/payroll/incomeTax";
  * リクエストで渡された社会保険料等(月別控除設定の未保存分を含む)を差し引いて求める。
  */
 export async function POST(request: NextRequest) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const body = await request.json().catch(() => null);

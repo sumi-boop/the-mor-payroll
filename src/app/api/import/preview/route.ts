@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { validateCsvFile } from "@/lib/validation/fileUpload";
 import { decodeCsvBuffer } from "@/lib/csv/encoding";
 import { parseCsvText } from "@/lib/csv/parseCsv";
 
 export async function POST(request: NextRequest) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const formData = await request.formData().catch(() => null);

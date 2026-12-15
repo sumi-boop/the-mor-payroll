@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { calcTotalDeduction, calcNetPayment, evaluateWarnings } from "@/lib/payroll/calc";
 
 export async function GET(request: NextRequest) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { searchParams } = new URL(request.url);

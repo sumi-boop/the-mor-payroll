@@ -9,11 +9,12 @@ async function getValidatedSession(): Promise<SessionPayload | null> {
   if (!session) return null;
   const user = await prisma.user.findUnique({
     where: { id: session.userId },
-    select: { isActive: true, passwordHash: true },
+    select: { isActive: true, passwordHash: true, role: true },
   });
   if (!user?.isActive) return null;
   const currentVersion = await credentialFingerprint(user.passwordHash);
-  return currentVersion === session.credentialVersion ? session : null;
+  // 役割はCookie内の値ではなくDBの現在値を使う(役割変更・無効化を即時反映)
+  return currentVersion === session.credentialVersion ? { ...session, role: user.role } : null;
 }
 
 /**

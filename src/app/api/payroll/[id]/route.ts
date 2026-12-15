@@ -1,14 +1,14 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { recordAuditLog } from "@/lib/audit";
 
 export async function PATCH(
   request: NextRequest,
   ctx: RouteContext<"/api/payroll/[id]">
 ) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;
@@ -45,7 +45,7 @@ export async function DELETE(
   _request: NextRequest,
   ctx: RouteContext<"/api/payroll/[id]">
 ) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;

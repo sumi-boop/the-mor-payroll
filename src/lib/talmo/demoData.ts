@@ -1,0 +1,66 @@
+/**
+ * 先行試験・自動テスト用の架空データ。実在の法人・店舗・人物・口座とは無関係。
+ * パスワードは試験専用のダミー値で、本番では使用しない。
+ */
+import bcrypt from "bcryptjs";
+import type { PrismaClient } from "@prisma/client";
+
+export const DEMO_PASSWORD = "Demo-Pass-1234!";
+
+export type Demo = Awaited<ReturnType<typeof seedDemo>>;
+
+export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = {}) {
+  // 自動テストでは速度のためダミーのハッシュ値を使う(ログインしない)
+  const hash = opts.realHash ? await bcrypt.hash(DEMO_PASSWORD, 10) : "dummy-hash-not-for-login";
+  const bank = (n: string, kana: string) => `ダミー銀行 ダミー支店 普通 000${n} ${kana}`;
+
+  const companyA = await db.company.create({ data: { name: "架空商事(試験用)" } });
+  const companyB = await db.company.create({ data: { name: "架空フーズ(試験用)" } });
+  const store1 = await db.store.create({ data: { companyId: companyA.id, name: "架空・本店", requiredHeadcount: 2 } });
+  const store2 = await db.store.create({ data: { companyId: companyA.id, name: "架空・駅前店", requiredHeadcount: 1 } });
+  const storeB = await db.store.create({ data: { companyId: companyB.id, name: "別法人・A店", requiredHeadcount: 1 } });
+
+  const mkEmp = (companyId: string, name: string, no: string, extra: Record<string, unknown> = {}) =>
+    db.employee.create({
+      data: { companyId, name, nameNormalized: name.replace(/\s/g, ""), employeeNumber: no, bankInfo: bank(no.slice(-3), "シケン"), ...extra },
+    });
+  // emp1: 時給・本店所属+駅前店応援 / emp2: 時給・社保加入 / emp3: 月給・駅前店 / emp4: 時給・本店
+  const emp1 = await mkEmp(companyA.id, "試験 一郎", "T-A001");
+  const emp2 = await mkEmp(companyA.id, "試験 二郎", "T-A002", { socialInsurance: true, employmentInsurance: true });
+  const emp3 = await mkEmp(companyA.id, "試験 三郎", "T-A003", { payType: "monthly" });
+  const emp4 = await mkEmp(companyA.id, "試験 四郎", "T-A004");
+  const empB = await mkEmp(companyB.id, "別法人 花子", "T-B001");
+
+  const link = (employeeId: string, storeId: string, kind: string) => db.employeeStore.create({ data: { employeeId, storeId, kind } });
+  await link(emp1.id, store1.id, "primary");
+  await link(emp1.id, store2.id, "support");
+  await link(emp2.id, store1.id, "primary");
+  await link(emp3.id, store2.id, "primary");
+  await link(emp4.id, store1.id, "primary");
+  await link(empB.id, storeB.id, "primary");
+
+  const mkUser = (loginId: string, name: string, role: string, companyId: string, employeeId?: string) =>
+    db.user.create({ data: { loginId, name, passwordHash: hash, role, companyId, employeeId } });
+  const uEmp1 = await mkUser("emp-a1", "試験 一郎", "employee", companyA.id, emp1.id);
+  const uEmp2 = await mkUser("emp-a2", "試験 二郎", "employee", companyA.id, emp2.id);
+  const uEmp3 = await mkUser("emp-a3", "試験 三郎", "employee", companyA.id, emp3.id);
+  const uEmp4 = await mkUser("emp-a4", "試験 四郎", "employee", companyA.id, emp4.id);
+  const uEmpB = await mkUser("emp-b1", "別法人 花子", "employee", companyB.id, empB.id);
+  const mgr1 = await mkUser("mgr-a1", "本店 店長(試験)", "manager", companyA.id);
+  const mgr2 = await mkUser("mgr-a2", "駅前店 店長(試験)", "manager", companyA.id);
+  const mgrB = await mkUser("mgr-b1", "別法人 店長(試験)", "manager", companyB.id);
+  const payA = await mkUser("pay-a", "給与担当A(試験)", "payroll", companyA.id);
+  const payB = await mkUser("pay-b", "給与担当B(試験)", "payroll", companyB.id);
+  await db.storeManager.create({ data: { userId: mgr1.id, storeId: store1.id } });
+  await db.storeManager.create({ data: { userId: mgr2.id, storeId: store2.id } });
+  await db.storeManager.create({ data: { userId: mgrB.id, storeId: storeB.id } });
+
+  // 固定勤務: 試験二郎は本店の月曜 10:00-19:00
+  await db.fixedShift.create({ data: { employeeId: emp2.id, storeId: store1.id, weekday: 1, startTime: "10:00", endTime: "19:00" } });
+
+  return {
+    companyA, companyB, store1, store2, storeB,
+    emp1, emp2, emp3, emp4, empB,
+    users: { uEmp1, uEmp2, uEmp3, uEmp4, uEmpB, mgr1, mgr2, mgrB, payA, payB },
+  };
+}

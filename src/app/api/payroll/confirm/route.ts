@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { calcTotalDeduction, calcNetPayment, evaluateWarnings, hasBlockingErrors } from "@/lib/payroll/calc";
 import { recordAuditLog } from "@/lib/audit";
 
@@ -11,7 +11,7 @@ import { recordAuditLog } from "@/lib/audit";
  * 確定時点のデータをスナップショットとして保存する。
  */
 export async function POST(request: NextRequest) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const body = await request.json().catch(() => null);

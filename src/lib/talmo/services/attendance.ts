@@ -1,0 +1,355 @@
+import {
+  type Actor,
+  type Db,
+  HttpError,
+  assertStoreManager,
+  auditLog,
+  employeeStoreIds,
+  isUniqueViolation,
+  requireEmployeeId,
+} from "../authz";
+import { daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
+
+export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction";
+/** 締めを止める(確認待ち)問題 */
+export const BLOCKING_ISSUES: Issue[] = ["clock_out_missing", "break_open", "pending_correction"];
+
+export type DayRow = {
+  employeeId: string;
+  employeeName: string;
+  workDate: string;
+  shiftStart: string | null;
+  shiftEnd: string | null;
+  clockIn: string | null;
+  clockOut: string | null;
+  breakMinutes: number;
+  workMinutes: number;
+  nightMinutes: number;
+  overnight: boolean;
+  support: boolean; // 他店舗の所属者が応援で勤務
+  source: "punch" | "correction" | "none";
+  diffMinutes: number | null; // 実績−シフト(労働時間差)
+  issues: Issue[];
+  closed: boolean;
+};
+
+type Ev = { type: string; occurredAt: Date; workDate: string };
+
+/** 1出勤日のイベント列から実績を組み立てる(純粋関数) */
+export function sessionOf(events: Ev[]) {
+  const sorted = [...events].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+  const clockIn = sorted.find((e) => e.type === "clock_in")?.occurredAt ?? null;
+  const clockOut = [...sorted].reverse().find((e) => e.type === "clock_out")?.occurredAt ?? null;
+  let breakMs = 0;
+  let openBreakAt: Date | null = null;
+  for (const e of sorted) {
+    if (e.type === "break_start") openBreakAt = e.occurredAt;
+    else if (e.type === "break_end" && openBreakAt) {
+      breakMs += e.occurredAt.getTime() - openBreakAt.getTime();
+      openBreakAt = null;
+    }
+  }
+  return { clockIn, clockOut, breakMinutes: Math.round(breakMs / 60000), breakOpen: openBreakAt !== null };
+}
+
+/**
+ * 店舗・期間の日別勤怠(シフトとの差、打刻漏れ、日またぎ、店舗応援を含む)。
+ * 承認済みの修正申請は実績に反映し、未承認の申請がある日は「確認待ち」にする。
+ */
+export async function computeStoreDays(db: Db, storeId: string, from: string, to: string): Promise<DayRow[]> {
+  const members = await db.employeeStore.findMany({
+    where: { storeId },
+    include: { employee: { select: { id: true, name: true } } },
+  });
+  const memberIds = members.map((m) => m.employeeId);
+  const [events, corrections, assignments, records] = await Promise.all([
+    db.timeEvent.findMany({ where: { storeId, workDate: { gte: from, lte: to } } }),
+    db.attendanceCorrection.findMany({ where: { storeId, workDate: { gte: from, lte: to } }, orderBy: { createdAt: "asc" } }),
+    db.shiftAssignment.findMany({
+      where: { storeId, date: { gte: from, lte: to }, period: { status: "published" } },
+    }),
+    db.attendanceRecord.findMany({ where: { storeId, workDate: { gte: from, lte: to } } }),
+  ]);
+  const primaryStores = await db.employeeStore.findMany({
+    where: { employeeId: { in: memberIds }, kind: "primary" },
+  });
+  const primaryOf = new Map(primaryStores.map((p) => [p.employeeId, p.storeId]));
+  const nameOf = new Map(members.map((m) => [m.employeeId, m.employee.name]));
+
+  const keys = new Set<string>();
+  for (const e of events) keys.add(`${e.employeeId}|${e.workDate}`);
+  for (const c of corrections) keys.add(`${c.employeeId}|${c.workDate}`);
+  for (const a of assignments) keys.add(`${a.employeeId}|${a.date}`);
+  for (const r of records) keys.add(`${r.employeeId}|${r.workDate}`);
+
+  const rows: DayRow[] = [];
+  for (const key of [...keys].sort()) {
+    const [employeeId, workDate] = key.split("|");
+    if (!nameOf.has(employeeId)) continue; // 店舗の所属・応援者以外は表示しない
+    const sess = sessionOf(events.filter((e) => e.employeeId === employeeId && e.workDate === workDate));
+    const shift = assignments.find((a) => a.employeeId === employeeId && a.date === workDate);
+    const dayCorr = corrections.filter((c) => c.employeeId === employeeId && c.workDate === workDate);
+    const approved = [...dayCorr].reverse().find((c) => c.status === "approved");
+    const pending = dayCorr.some((c) => c.status === "pending");
+    const record = records.find((r) => r.employeeId === employeeId && r.workDate === workDate);
+
+    let clockIn = sess.clockIn;
+    let clockOut = sess.clockOut;
+    let breakMinutes = sess.breakMinutes;
+    let breakOpen = sess.breakOpen;
+    let source: DayRow["source"] = clockIn ? "punch" : "none";
+    if (approved) {
+      clockIn = approved.proposedClockIn ?? clockIn;
+      clockOut = approved.proposedClockOut ?? clockOut;
+      breakMinutes = approved.proposedBreakMinutes ?? breakMinutes;
+      if (approved.proposedBreakMinutes != null) breakOpen = false;
+      source = "correction";
+    }
+    if (record) {
+      // 締め済みは締め時点の確定値を表示する
+      clockIn = record.startAt;
+      clockOut = record.endAt;
+      breakMinutes = record.breakMinutes;
+      breakOpen = false;
+      source = record.source === "correction" ? "correction" : "punch";
+    }
+
+    const issues: Issue[] = [];
+    if (clockIn && !clockOut) issues.push("clock_out_missing");
+    if (breakOpen) issues.push("break_open");
+    if (!clockIn && !clockOut && shift) issues.push("no_punch");
+    if (pending) issues.push("pending_correction");
+
+    let workMinutes = 0;
+    let nightMinutes = 0;
+    if (clockIn && clockOut && clockOut > clockIn) {
+      const w = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes });
+      workMinutes = w.workMinutes;
+      nightMinutes = w.nightMinutes;
+    }
+    let diffMinutes: number | null = null;
+    if (shift) {
+      const planned = workBreakdown({ startAt: shift.startAt, endAt: shift.endAt, breakMinutes: 0 }).workMinutes;
+      diffMinutes = clockIn && clockOut ? workMinutes - planned : null;
+    }
+    rows.push({
+      employeeId,
+      employeeName: nameOf.get(employeeId) ?? "",
+      workDate,
+      shiftStart: shift?.startAt.toISOString() ?? null,
+      shiftEnd: shift?.endAt.toISOString() ?? null,
+      clockIn: clockIn?.toISOString() ?? null,
+      clockOut: clockOut?.toISOString() ?? null,
+      breakMinutes,
+      workMinutes,
+      nightMinutes,
+      overnight: !!(clockIn && clockOut && jstDateOf(clockIn) !== jstDateOf(clockOut)),
+      support: primaryOf.get(employeeId) !== storeId,
+      source,
+      diffMinutes,
+      issues,
+      closed: !!record,
+    });
+  }
+  return rows;
+}
+
+export async function getAttendanceBoard(db: Db, actor: Actor, input: { storeId: string; from: string; to: string }) {
+  assertStoreManager(actor, input.storeId);
+  if (!isValidDate(input.from) || !isValidDate(input.to) || input.from > input.to) throw new HttpError(400, "対象期間が正しくありません");
+  if (daysBetween(input.from, input.to) > 62) throw new HttpError(400, "対象期間は2か月以内にしてください");
+  const rows = await computeStoreDays(db, input.storeId, input.from, input.to);
+  const pending = await db.attendanceCorrection.findMany({
+    where: { storeId: input.storeId, status: "pending" },
+    orderBy: { createdAt: "asc" },
+  });
+  const names = await db.employee.findMany({ where: { id: { in: pending.map((p) => p.employeeId) } }, select: { id: true, name: true } });
+  const closes = await db.attendanceClose.findMany({ where: { storeId: input.storeId }, orderBy: { periodStart: "desc" }, take: 6 });
+  return {
+    rows,
+    pendingCorrections: pending.map((c) => ({
+      id: c.id,
+      employeeName: names.find((n) => n.id === c.employeeId)?.name ?? "",
+      workDate: c.workDate,
+      reason: c.reason,
+      proposedClockIn: c.proposedClockIn?.toISOString() ?? null,
+      proposedClockOut: c.proposedClockOut?.toISOString() ?? null,
+      proposedBreakMinutes: c.proposedBreakMinutes,
+      createdAt: c.createdAt.toISOString(),
+    })),
+    closes: closes.map((c) => ({ id: c.id, periodStart: c.periodStart, periodEnd: c.periodEnd, closedAt: c.closedAt.toISOString() })),
+    summary: {
+      needsReview: rows.filter((r) => r.issues.some((i) => BLOCKING_ISSUES.includes(i))).length,
+      noPunch: rows.filter((r) => r.issues.includes("no_punch")).length,
+      total: rows.length,
+    },
+  };
+}
+
+export async function submitCorrection(
+  db: Db,
+  actor: Actor,
+  input: { storeId: string; workDate: string; reason: string; clockIn?: string | null; clockOut?: string | null; breakMinutes?: number | null }
+) {
+  const employeeId = requireEmployeeId(actor);
+  const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
+  if (!storeIds.includes(input.storeId)) throw new HttpError(403, "この店舗では申請できません");
+  if (!isValidDate(input.workDate)) throw new HttpError(400, "日付が正しくありません");
+  const reason = (input.reason ?? "").trim();
+  if (reason.length === 0) throw new HttpError(400, "理由を入力してください");
+  if (reason.length > 200) throw new HttpError(400, "理由は200文字以内で入力してください");
+  const clockIn = input.clockIn ? parseJstLocal(input.clockIn) : null;
+  const clockOut = input.clockOut ? parseJstLocal(input.clockOut) : null;
+  if ((input.clockIn && !clockIn) || (input.clockOut && !clockOut)) throw new HttpError(400, "日時が正しくありません");
+  const breakMinutes = input.breakMinutes ?? null;
+  if (breakMinutes != null && (!Number.isInteger(breakMinutes) || breakMinutes < 0 || breakMinutes > 480)) {
+    throw new HttpError(400, "休憩時間が正しくありません");
+  }
+  if (!clockIn && !clockOut && breakMinutes == null) throw new HttpError(400, "修正する内容を入力してください");
+
+  // 修正後の出勤・退勤が揃うか確認(片方だけ修正する場合は打刻済みの側と組み合わせる)
+  const events = await db.timeEvent.findMany({ where: { employeeId, storeId: input.storeId, workDate: input.workDate } });
+  const sess = sessionOf(events);
+  const finalIn = clockIn ?? sess.clockIn;
+  const finalOut = clockOut ?? sess.clockOut;
+  if (finalIn && finalOut) {
+    const span = finalOut.getTime() - finalIn.getTime();
+    if (span <= 0 || span > 24 * 3600 * 1000) throw new HttpError(400, "出勤・退勤時刻が正しくありません");
+  }
+  if (!finalIn || !finalOut) throw new HttpError(400, "出勤と退勤の両方が分かるよう入力してください");
+
+  const pending = await db.attendanceCorrection.findFirst({
+    where: { employeeId, storeId: input.storeId, workDate: input.workDate, status: "pending" },
+  });
+  if (pending) throw new HttpError(409, "この日の修正申請は確認待ちです");
+
+  const created = await db.attendanceCorrection.create({
+    data: {
+      employeeId,
+      storeId: input.storeId,
+      workDate: input.workDate,
+      reason,
+      proposedClockIn: clockIn,
+      proposedClockOut: clockOut,
+      proposedBreakMinutes: breakMinutes,
+    },
+  });
+  await auditLog(db, actor, "attendance_correction_submit", "AttendanceCorrection", created.id);
+  return { id: created.id, status: created.status };
+}
+
+export async function listMyCorrections(db: Db, actor: Actor) {
+  const employeeId = requireEmployeeId(actor);
+  const rows = await db.attendanceCorrection.findMany({
+    where: { employeeId },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+  });
+  return rows.map((c) => ({
+    id: c.id,
+    workDate: c.workDate,
+    reason: c.reason,
+    status: c.status,
+    decisionNote: c.decisionNote,
+    createdAt: c.createdAt.toISOString(),
+  }));
+}
+
+/** 店長の承認・却下。並行して同じ申請を処理しても、勝つのは1件だけ。 */
+export async function decideCorrection(
+  db: Db,
+  actor: Actor,
+  input: { id: string; decision: string; note?: string }
+) {
+  if (input.decision !== "approve" && input.decision !== "reject") throw new HttpError(400, "操作が正しくありません");
+  const corr = await db.attendanceCorrection.findUnique({ where: { id: input.id } });
+  if (!corr) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  assertStoreManager(actor, corr.storeId);
+  const note = input.note?.trim() || null;
+  if (input.decision === "reject" && !note) throw new HttpError(400, "却下の理由を入力してください");
+
+  const status = input.decision === "approve" ? "approved" : "rejected";
+  const won = await db.attendanceCorrection.updateMany({
+    where: { id: corr.id, status: "pending" },
+    data: { status, decidedById: actor.userId, decidedAt: new Date(), decisionNote: note },
+  });
+  if (won.count !== 1) throw new HttpError(409, "この申請は既に処理されています");
+
+  if (status === "approved") await applyApprovedToClosedDay(db, actor, corr.id);
+  await auditLog(db, actor, `attendance_correction_${input.decision}`, "AttendanceCorrection", corr.id);
+  return { id: corr.id, status };
+}
+
+/** 締め済みの日の承認は、勤怠記録を更新する(給与は訂正版で反映される) */
+async function applyApprovedToClosedDay(db: Db, actor: Actor, correctionId: string) {
+  const c = await db.attendanceCorrection.findUniqueOrThrow({ where: { id: correctionId } });
+  const record = await db.attendanceRecord.findUnique({
+    where: { employeeId_storeId_workDate: { employeeId: c.employeeId, storeId: c.storeId, workDate: c.workDate } },
+  });
+  if (!record) return;
+  const startAt = c.proposedClockIn ?? record.startAt;
+  const endAt = c.proposedClockOut ?? record.endAt;
+  await db.attendanceRecord.update({
+    where: { id: record.id },
+    data: { startAt, endAt, breakMinutes: c.proposedBreakMinutes ?? record.breakMinutes, source: "correction" },
+  });
+  await auditLog(db, actor, "attendance_amend_after_close", "AttendanceRecord", record.id);
+}
+
+/** 勤怠の締め。確認待ちがある間は締められない。同じ期間の再実行は新しい記録を作らない。 */
+export async function closeAttendance(db: Db, actor: Actor, input: { storeId: string; periodStart: string; periodEnd: string }) {
+  assertStoreManager(actor, input.storeId);
+  if (!isValidDate(input.periodStart) || !isValidDate(input.periodEnd) || input.periodStart > input.periodEnd) {
+    throw new HttpError(400, "対象期間が正しくありません");
+  }
+  const same = await db.attendanceClose.findUnique({
+    where: { storeId_periodStart_periodEnd: { storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd } },
+  });
+  if (same) return { closeId: same.id, alreadyClosed: true, recordCount: await db.attendanceRecord.count({ where: { closeId: same.id } }) };
+  const overlap = await db.attendanceClose.findFirst({
+    where: { storeId: input.storeId, periodStart: { lte: input.periodEnd }, periodEnd: { gte: input.periodStart } },
+  });
+  if (overlap) throw new HttpError(409, "既に締めた期間と重なっています");
+
+  const rows = await computeStoreDays(db, input.storeId, input.periodStart, input.periodEnd);
+  const blocked = rows.filter((r) => r.issues.some((i) => BLOCKING_ISSUES.includes(i)));
+  if (blocked.length > 0) {
+    throw new HttpError(409, `確認待ちが${blocked.length}件あります。打刻漏れ・修正申請を解消してから締めてください`);
+  }
+  const targets = rows.filter((r) => r.clockIn && r.clockOut && !r.closed);
+
+  try {
+    return await db.$transaction(async (tx) => {
+      const t = tx as unknown as Db;
+      const close = await t.attendanceClose.create({
+        data: { storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd, closedById: actor.userId },
+      });
+      for (const r of targets) {
+        await t.attendanceRecord.create({
+          data: {
+            closeId: close.id,
+            employeeId: r.employeeId,
+            storeId: input.storeId,
+            workDate: r.workDate,
+            startAt: new Date(r.clockIn!),
+            endAt: new Date(r.clockOut!),
+            breakMinutes: r.breakMinutes,
+            source: r.source === "correction" ? "correction" : "punch",
+          },
+        });
+      }
+      await auditLog(t, actor, "attendance_close", "AttendanceClose", close.id, `count=${targets.length}`);
+      return { closeId: close.id, alreadyClosed: false, recordCount: targets.length };
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) {
+      // 並行して同じ期間を締めた場合は先に完了した締めを返す
+      const again = await db.attendanceClose.findUnique({
+        where: { storeId_periodStart_periodEnd: { storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd } },
+      });
+      if (again) return { closeId: again.id, alreadyClosed: true, recordCount: await db.attendanceRecord.count({ where: { closeId: again.id } }) };
+    }
+    throw e;
+  }
+}
+

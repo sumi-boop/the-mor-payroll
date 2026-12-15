@@ -1,4 +1,6 @@
+import { redirect } from "next/navigation";
 import { verifySession } from "@/lib/auth/dal";
+import { homePathFor } from "@/lib/talmo/home";
 import { AppNav } from "./app-nav";
 
 export default async function AppLayout({
@@ -7,6 +9,8 @@ export default async function AppLayout({
   children: React.ReactNode;
 }) {
   const session = await verifySession();
+  // 旧給与アプリの画面は旧管理者だけ。TALMOの役割は各自の画面へ戻す
+  if (session.role !== "admin") redirect(homePathFor(session.role));
 
   return (
     <div className="flex min-h-full flex-1 flex-col">

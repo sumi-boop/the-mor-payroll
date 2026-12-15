@@ -1,0 +1,53 @@
+import { testPrisma, resetDb } from "../testDb";
+import { seedDemo, type Demo } from "@/lib/talmo/demoData";
+import { loadActor, type Actor } from "@/lib/talmo/authz";
+import { punch } from "@/lib/talmo/services/punch";
+import { addDays, parseJst } from "@/lib/talmo/time";
+
+export const db = testPrisma;
+export const MONTH = "2026-12";
+export const PAY_DATE = "2026-12-25";
+
+export type World = {
+  d: Demo;
+  emp1: Actor; emp2: Actor; emp3: Actor; emp4: Actor; empB: Actor;
+  mgr1: Actor; mgr2: Actor; mgrB: Actor;
+  payA: Actor; payB: Actor;
+};
+
+export async function freshWorld(): Promise<World> {
+  await resetDb();
+  const d = await seedDemo(db);
+  const a = (id: string) => loadActor(db, id);
+  return {
+    d,
+    emp1: await a(d.users.uEmp1.id), emp2: await a(d.users.uEmp2.id), emp3: await a(d.users.uEmp3.id),
+    emp4: await a(d.users.uEmp4.id), empB: await a(d.users.uEmpB.id),
+    mgr1: await a(d.users.mgr1.id), mgr2: await a(d.users.mgr2.id), mgrB: await a(d.users.mgrB.id),
+    payA: await a(d.users.payA.id), payB: await a(d.users.payB.id),
+  };
+}
+
+let seq = 0;
+export const key = () => `req-${Date.now()}-${++seq}-abcdef`;
+
+/** 打刻1勤務(出勤→休憩→退勤)。outDate省略時は同日。日またぎは outDate を翌日にする */
+export async function workShift(
+  actor: Actor,
+  storeId: string,
+  date: string,
+  inTime: string,
+  outTime: string,
+  opts: { breakStart?: string; breakEnd?: string; outDate?: string; noOut?: boolean } = {}
+) {
+  await punch(db, actor, { type: "clock_in", requestKey: key(), storeId }, parseJst(date, inTime));
+  if (opts.breakStart && opts.breakEnd) {
+    await punch(db, actor, { type: "break_start", requestKey: key() }, parseJst(date, opts.breakStart));
+    await punch(db, actor, { type: "break_end", requestKey: key() }, parseJst(date, opts.breakEnd));
+  }
+  if (!opts.noOut) {
+    await punch(db, actor, { type: "clock_out", requestKey: key() }, parseJst(opts.outDate ?? date, outTime));
+  }
+}
+
+export { addDays };

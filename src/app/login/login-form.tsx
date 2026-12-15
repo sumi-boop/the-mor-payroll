@@ -30,7 +30,7 @@ export function LoginForm() {
         setLoading(false);
         return;
       }
-      router.push("/dashboard");
+      router.push("/");
       router.refresh();
     } catch {
       setError("通信エラーが発生しました");

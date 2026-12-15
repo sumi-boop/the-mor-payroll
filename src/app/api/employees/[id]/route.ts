@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { EmployeeInputSchema } from "@/lib/validation/employee";
 import { recordAuditLog } from "@/lib/audit";
@@ -10,7 +10,7 @@ export async function GET(
   _request: NextRequest,
   ctx: RouteContext<"/api/employees/[id]">
 ) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;
@@ -25,7 +25,7 @@ export async function PATCH(
   request: NextRequest,
   ctx: RouteContext<"/api/employees/[id]">
 ) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;

@@ -45,3 +45,6 @@ next-env.d.ts
 /prisma/*.db-journal
 /prisma/*.db-wal
 /prisma/*.db-shm
+
+# TALMO 試験証跡(再生成可能。成果物ZIPには別途含める)
+/evidence/

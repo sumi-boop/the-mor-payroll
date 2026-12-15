@@ -1,0 +1,43 @@
+import { NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
+import { prisma } from "@/lib/db";
+import { getOptionalSession } from "@/lib/auth/dal";
+import { HttpError, loadActor } from "@/lib/talmo/authz";
+import { dispatch } from "@/lib/talmo/api";
+
+async function handle(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
+  try {
+    // 認証 → 本人の権限範囲をDBから引く(リクエストの会社ID・店舗IDは使わない)
+    const session = await getOptionalSession();
+    if (!session) return NextResponse.json({ error: "認証が必要です" }, { status: 401 });
+    const actor = await loadActor(prisma, session.userId);
+
+    const { path } = await context.params;
+    let body: unknown = undefined;
+    if (request.method !== "GET") {
+      body = await request.json().catch(() => {
+        throw new HttpError(400, "リクエストの形式が不正です");
+      });
+    }
+    const result = await dispatch(prisma, actor, request.method, path.join("/"), request.nextUrl.searchParams, body);
+    if (result.kind === "binary") {
+      return new NextResponse(new Uint8Array(result.body), {
+        status: 200,
+        headers: {
+          "Content-Type": result.contentType,
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(result.fileName)}`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    return NextResponse.json(result.data, { headers: { "Cache-Control": "no-store" } });
+  } catch (e) {
+    if (e instanceof HttpError) return NextResponse.json({ error: e.message }, { status: e.status });
+    // 例外の中身(給与額・個人情報を含みうる)はログに出さず、種別だけ残す
+    console.error("talmo api error:", e instanceof Error ? e.name : "unknown");
+    return NextResponse.json({ error: "処理に失敗しました。時間をおいて再度お試しください" }, { status: 500 });
+  }
+}
+
+export const GET = handle;
+export const POST = handle;

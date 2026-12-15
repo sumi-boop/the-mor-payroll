@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireApiSession } from "@/lib/auth/apiAuth";
+import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { buildPayslipData } from "@/lib/pdf/buildPayslipData";
 import { renderPayslipPdf, payslipFileName } from "@/lib/pdf/renderPayslip";
 import { formatMonth } from "@/lib/format";
@@ -11,7 +11,7 @@ export async function GET(
   _request: NextRequest,
   ctx: RouteContext<"/api/pdf/[recordId]">
 ) {
-  const auth = await requireApiSession();
+  const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
   const { recordId } = await ctx.params;
