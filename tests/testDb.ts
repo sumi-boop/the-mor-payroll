@@ -14,6 +14,7 @@ export async function resetDb() {
   await testPrisma.payrollRunLine.deleteMany();
   await testPrisma.payrollRun.deleteMany();
   await testPrisma.deductionDecision.deleteMany();
+  await testPrisma.monthlyOvertimeInput.deleteMany();
   await testPrisma.payTerm.deleteMany();
   await testPrisma.attendanceRecord.deleteMany();
   await testPrisma.attendanceClose.deleteMany();
@@ -27,6 +28,8 @@ export async function resetDb() {
   await testPrisma.fixedShift.deleteMany();
   await testPrisma.employeeStore.deleteMany();
   await testPrisma.storeManager.deleteMany();
+  await testPrisma.holidayDate.deleteMany();
+  await testPrisma.payRule.deleteMany();
   // 旧給与アプリ
   await testPrisma.payrollSnapshot.deleteMany();
   await testPrisma.payrollRecord.deleteMany();

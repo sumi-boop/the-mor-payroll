@@ -1,19 +1,17 @@
 /**
- * 給与の純粋計算(DB非依存)。
- * 取り決め(要件定義T01〜T06の暫定解釈。給与担当の確認待ち):
- * - 時給者: 基本給=時給×通常分/60、時間外=時給×1.25×時間外分/60、深夜割増=時給×0.25×深夜分/60
- *   月内の(時給×分)を合算してから円未満を切り捨てる(日ごとの丸め誤差を溜めない)
- * - 月給者: 月給固定。時間外・深夜は計算しない。月の途中で月給が変わる場合は自動計算せず要確認
+ * 給与の純粋計算(DB非依存)のうち、適用日・月給・控除。
+ * - 時給者の賃金・割増の計算は payEngine.ts(原本T01〜T06)
+ * - 月給者: 月給固定。月の途中で月給が変わる場合は自動計算せず要確認。固定残業代は payEngine.calcFixedOvertime
  * - 控除: 未設定 / 確認済み0円 / 適用なし を区別する
  */
-import type { DayWork } from "./time";
-
 export type PayTermLike = {
   effectiveFrom: string;
   payType: string;
   hourlyWage: number | null;
   monthlyAmount: number | null;
   commuteAllowance: number;
+  /** 月給者の固定残業代(法定時間外のみ対象)。0=設定なし */
+  fixedOvertimeAmount?: number;
 };
 
 /** date時点で適用される条件(effectiveFrom <= date のうち最新) */
@@ -25,46 +23,7 @@ export function termAt<T extends { effectiveFrom: string }>(terms: T[], date: st
   return best;
 }
 
-export type HourlyDay = DayWork & { wage: number };
-
-export type HourlyPay = {
-  workDays: number;
-  workMinutes: number;
-  overtimeMinutes: number;
-  nightMinutes: number;
-  baseSalary: number;
-  overtimeAllowance: number;
-  nightAllowance: number;
-};
-
-export function calcHourlyPay(days: HourlyDay[]): HourlyPay {
-  let regular = 0;
-  let overtime = 0;
-  let night = 0;
-  let workMinutes = 0;
-  let overtimeMinutes = 0;
-  let nightMinutes = 0;
-  for (const d of days) {
-    const reg = d.workMinutes - d.overtimeMinutes;
-    regular += d.wage * reg;
-    overtime += d.wage * d.overtimeMinutes;
-    night += d.wage * d.nightMinutes;
-    workMinutes += d.workMinutes;
-    overtimeMinutes += d.overtimeMinutes;
-    nightMinutes += d.nightMinutes;
-  }
-  return {
-    workDays: days.filter((d) => d.workMinutes > 0).length,
-    workMinutes,
-    overtimeMinutes,
-    nightMinutes,
-    baseSalary: Math.floor(regular / 60),
-    overtimeAllowance: Math.floor((overtime * 5) / 240), // ×1.25
-    nightAllowance: Math.floor(night / 240), // ×0.25
-  };
-}
-
-export type MonthlyPay = { amount: number; commuteAllowance: number; midMonthChange: boolean } | null;
+export type MonthlyPay = { amount: number; commuteAllowance: number; fixedOvertimeAmount: number; midMonthChange: boolean } | null;
 
 /** 月給者の月額。月の末日時点の条件を採用し、月内に適用条件が複数あれば midMonthChange を立てる */
 export function calcMonthlyPay(terms: PayTermLike[], first: string, last: string): MonthlyPay {
@@ -75,6 +34,7 @@ export function calcMonthlyPay(terms: PayTermLike[], first: string, last: string
   return {
     amount: atEnd.monthlyAmount,
     commuteAllowance: atEnd.commuteAllowance,
+    fixedOvertimeAmount: atEnd.fixedOvertimeAmount ?? 0,
     midMonthChange: changed || (atStart != null && atStart.effectiveFrom !== atEnd.effectiveFrom),
   };
 }

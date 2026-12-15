@@ -120,6 +120,8 @@ export type PayslipData = {
   nightAllowance: number;
   commuteAllowance: number;
   otherAllowance: number;
+  /** TALMO: 割増・固定残業代などの追加の支給内訳(省略時は従来どおりの様式)。総支給額 = 各支給 + extraPayments の合計 */
+  extraPayments?: { label: string; amount: number }[];
   totalPayment: number;
   healthInsurance: number;
   careInsurance: number;
@@ -188,6 +190,21 @@ function PayslipPage({ data }: { data: PayslipData }) {
           </Text>
         </View>
       </View>
+
+      {data.extraPayments && data.extraPayments.length > 0 && (
+        <View style={[styles.table, { marginTop: 4 }]}>
+          <View style={styles.tr}>
+            {data.extraPayments.map((x, i, arr) => (
+              <Text key={`h${i}`} style={[styles.th, i === arr.length - 1 ? styles.tdLast : {}]}>{x.label}</Text>
+            ))}
+          </View>
+          <View style={styles.tr}>
+            {data.extraPayments.map((x, i, arr) => (
+              <Text key={`v${i}`} style={[styles.td, i === arr.length - 1 ? styles.tdLast : {}]}>{yen(x.amount)}</Text>
+            ))}
+          </View>
+        </View>
+      )}
 
       <Text style={styles.sectionTitle}>控除</Text>
       <View style={styles.table}>

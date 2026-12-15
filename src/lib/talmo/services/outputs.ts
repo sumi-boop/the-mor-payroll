@@ -18,7 +18,23 @@ async function loadFinalized(db: Db, companyId: string, runId: string) {
   return run;
 }
 
+const yenJp = (n: number) => `${n.toLocaleString("ja-JP")}円`;
+const hm = (m: number) => `${Math.floor(m / 60)}時間${String(m % 60).padStart(2, "0")}分`;
+
 export function payslipDataOf(line: LineRow, run: { targetMonth: string; payDate: string; version: number }, companyName: string): PayslipData {
+  // 画面・確定版・振込一覧と同じ確定版の値から、割増・固定残業代の内訳を明細へ出す(総支給 = 各行の合計)
+  const extraPayments: { label: string; amount: number }[] = [];
+  if (line.holidayAllowance > 0) extraPayments.push({ label: "法定休日割増(35%)", amount: line.holidayAllowance });
+  if (line.fixedOvertimeAmount > 0) extraPayments.push({ label: "固定残業代(固定分)", amount: line.fixedOvertimeAmount });
+  if (line.fixedOvertimeExcess > 0) extraPayments.push({ label: line.fixedOvertimeAmount > 0 ? "固定残業代 超過分" : "時間外手当(承認済み実績額)", amount: line.fixedOvertimeExcess });
+  const notes: string[] = [];
+  if (run.version > 1) notes.push(`訂正版(第${run.version}版)`);
+  if (line.holidayMinutes > 0) notes.push(`法定休日労働 ${hm(line.holidayMinutes)}`);
+  if (line.overtimeOver60Minutes > 0) notes.push(`月60時間超の時間外 ${hm(line.overtimeOver60Minutes)}(割増50%・${yenJp(line.overtimeOver60Allowance)})`);
+  if (line.fixedOvertimeAmount > 0 || line.fixedOvertimeExcess > 0) {
+    notes.push(`時間外の実績額 ${yenJp(line.overtimeTargetAmount)}(固定残業代 ${yenJp(line.fixedOvertimeAmount)}、超過 ${yenJp(line.fixedOvertimeExcess)})`);
+  }
+  if (line.payType === "hourly") notes.push("基本給=時給×実働時間。時間外・深夜・休日の各手当は割増分のみ");
   return {
     companyName,
     targetMonthLabel: formatMonth(run.targetMonth),
@@ -34,6 +50,7 @@ export function payslipDataOf(line: LineRow, run: { targetMonth: string; payDate
     nightAllowance: line.nightAllowance,
     commuteAllowance: line.commuteAllowance,
     otherAllowance: 0,
+    extraPayments,
     totalPayment: line.totalPayment,
     healthInsurance: line.healthInsurance,
     careInsurance: line.careInsurance,
@@ -45,7 +62,7 @@ export function payslipDataOf(line: LineRow, run: { targetMonth: string; payDate
     otherDeductionLabel: line.otherDeductionLabel,
     totalDeduction: line.totalDeduction,
     netPayment: line.netPayment,
-    remarks: run.version > 1 ? `訂正版(第${run.version}版)` : null,
+    remarks: notes.length > 0 ? notes.join(" / ") : null,
   };
 }
 

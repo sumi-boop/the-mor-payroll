@@ -55,6 +55,13 @@ export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = 
   await db.storeManager.create({ data: { userId: mgr2.id, storeId: store2.id } });
   await db.storeManager.create({ data: { userId: mgrB.id, storeId: storeB.id } });
 
+  // 給与計算ルール(架空の試験設定): 週の起算日=月曜、法定休日=毎週日曜、四捨五入・月内の項目ごとに合算後に1回
+  for (const [companyId, userId] of [[companyA.id, payA.id], [companyB.id, payB.id]]) {
+    await db.payRule.create({
+      data: { companyId, weekStartDay: 1, holidayRule: "weekday", legalHolidayWeekday: 0, roundingMode: "round", roundingScope: "month_item", updatedById: userId },
+    });
+  }
+
   // 固定勤務: 試験二郎は本店の月曜 10:00-19:00
   await db.fixedShift.create({ data: { employeeId: emp2.id, storeId: store1.id, weekday: 1, startTime: "10:00", endTime: "19:00" } });
 

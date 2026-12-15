@@ -11,14 +11,26 @@ import { calcNetPayment, calcTotalDeduction } from "@/lib/payroll/calc";
 import {
   DEDUCTION_KINDS,
   DEDUCTION_LABELS,
-  calcHourlyPay,
   calcMonthlyPay,
   requiredDeductionKinds,
   resolveDeductions,
   termAt,
-  type HourlyDay,
 } from "../payCalc";
-import { MONTH_RE, isValidDate, monthRange, summarizeDays, workBreakdown } from "../time";
+import {
+  type EngineDay,
+  type HolidayKind,
+  type HolidayRule,
+  type PayRules,
+  type RoundingMode,
+  type RoundingScope,
+  ROUNDING_MODES,
+  ROUNDING_SCOPES,
+  calcFixedOvertime,
+  calcHourlyPay,
+  lookbackStart,
+} from "../payEngine";
+import { MONTH_RE, isValidDate, monthRange, sumByDate, workBreakdown } from "../time";
+import { parseBreaks } from "./attendance";
 
 /** 画面・確定版に出す要確認コード。blocking=true は解消するまで確定できない */
 export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
@@ -28,6 +40,9 @@ export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
   deduction_unset: { label: "控除が未設定です(金額・確認済み0円・適用なしのいずれかを承認してください)", blocking: true },
   deduction_exceeds_payment: { label: "控除合計が総支給額を超えています", blocking: true },
   bank_missing: { label: "振込先が未登録です", blocking: true },
+  pay_rule_missing: { label: "給与計算ルール(週の起算日・法定休日)が未設定です。設定してから再計算してください", blocking: true },
+  overtime_target_unset: { label: "固定残業代の対象となる、月次の法定時間外の実績額が未承認です", blocking: true },
+  break_position_unknown: { label: "休憩の時間帯が不明のため、深夜時間は通常時間帯から先に休憩を差し引いて計算しました", blocking: false },
   no_attendance: { label: "承認済みの勤怠がありません(0円)", blocking: false },
 };
 
@@ -42,10 +57,18 @@ export type LineDraft = {
   workMinutes: number;
   overtimeMinutes: number;
   nightMinutes: number;
+  overtimeOver60Minutes: number;
+  holidayMinutes: number;
   hourlyWage: number;
   baseSalary: number;
   overtimeAllowance: number;
+  overtimeOver60Allowance: number;
+  holidayAllowance: number;
   nightAllowance: number;
+  fixedOvertimeAmount: number;
+  overtimeTargetAmount: number;
+  fixedOvertimeExcess: number;
+  fixedOvertimePay: number;
   commuteAllowance: number;
   totalPayment: number;
   healthInsurance: number;
@@ -62,6 +85,17 @@ export type LineDraft = {
   flags: Flag[];
 };
 
+/** 確定前の再計算との照合に使う項目(LineDraft の全項目)。追加漏れは下の型検査で検出する */
+const LINE_KEYS = [
+  "employeeId", "employeeName", "employeeNumber", "payType", "workDays", "workMinutes", "overtimeMinutes", "nightMinutes",
+  "overtimeOver60Minutes", "holidayMinutes", "hourlyWage", "baseSalary", "overtimeAllowance", "overtimeOver60Allowance",
+  "holidayAllowance", "nightAllowance", "fixedOvertimeAmount", "overtimeTargetAmount", "fixedOvertimeExcess", "fixedOvertimePay",
+  "commuteAllowance", "totalPayment", "healthInsurance", "careInsurance", "pensionInsurance", "employmentInsurance", "incomeTax",
+  "residentTax", "otherDeduction", "otherDeductionLabel", "totalDeduction", "netPayment", "bankInfo", "flags",
+] as const satisfies readonly (keyof LineDraft)[];
+const _lineKeysComplete: Exclude<keyof LineDraft, (typeof LINE_KEYS)[number]> extends never ? true : never = true;
+void _lineKeysComplete;
+
 export function isBlocking(flags: Flag[]): boolean {
   return flags.some((f) => FLAG_DEFS[f.code]?.blocking);
 }
@@ -77,7 +111,7 @@ async function companyEmployee(db: Db, actor: Actor, employeeId: string) {
 export async function setPayTerm(
   db: Db,
   actor: Actor,
-  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number }
+  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number }
 ) {
   requireRole(actor, "payroll");
   await companyEmployee(db, actor, input.employeeId);
@@ -90,11 +124,15 @@ export async function setPayTerm(
     if (!okInt(input.monthlyAmount) || !input.monthlyAmount) throw new HttpError(400, "月給を入力してください");
   } else throw new HttpError(400, "給与区分が正しくありません");
   if (!okInt(commute)) throw new HttpError(400, "通勤手当が正しくありません");
+  const fixedOvertime = input.fixedOvertimeAmount ?? 0;
+  if (!okInt(fixedOvertime)) throw new HttpError(400, "固定残業代が正しくありません");
+  if (input.payType !== "monthly" && fixedOvertime > 0) throw new HttpError(400, "固定残業代は月給者のみ設定できます");
   const data = {
     payType: input.payType,
     hourlyWage: input.payType === "hourly" ? input.hourlyWage! : null,
     monthlyAmount: input.payType === "monthly" ? input.monthlyAmount! : null,
     commuteAllowance: commute,
+    fixedOvertimeAmount: fixedOvertime,
   };
   const row = await db.payTerm.upsert({
     where: { employeeId_effectiveFrom: { employeeId: input.employeeId, effectiveFrom: input.effectiveFrom } },
@@ -102,6 +140,137 @@ export async function setPayTerm(
     update: data,
   });
   await auditLog(db, actor, "pay_term_set", "PayTerm", row.id);
+  return { id: row.id };
+}
+
+// ---------------- 給与計算ルール・休日・月次の時間外対象額(給与担当) ----------------
+
+const RULE_MISSING_LABEL: Record<string, string> = { week_start: "週の起算日", holiday_rule: "法定休日の決め方" };
+export { RULE_MISSING_LABEL };
+
+export type RuleSet = {
+  /** 計算に使えるルール。未設定項目があれば null(推定して計算しない) */
+  rules: PayRules | null;
+  /** 未設定の項目 */
+  missing: string[];
+  /** 確定版に記録するルールの写し */
+  snapshot: Record<string, unknown>;
+};
+
+export async function loadRuleSet(db: Db, companyId: string): Promise<RuleSet> {
+  const [row, holidayRows] = await Promise.all([
+    db.payRule.findUnique({ where: { companyId } }),
+    db.holidayDate.findMany({ where: { companyId }, orderBy: { date: "asc" } }),
+  ]);
+  const missing: string[] = [];
+  if (!row || row.weekStartDay == null || row.weekStartDay < 0 || row.weekStartDay > 6) missing.push("week_start");
+  const hr = row?.holidayRule;
+  const holidayOk = hr === "dates" || (hr === "weekday" && row?.legalHolidayWeekday != null && row.legalHolidayWeekday >= 0 && row.legalHolidayWeekday <= 6);
+  if (!holidayOk) missing.push("holiday_rule");
+  const roundingMode = row?.roundingMode as RoundingMode | undefined;
+  const roundingScope = row?.roundingScope as RoundingScope | undefined;
+  if (!roundingMode || !ROUNDING_MODES.includes(roundingMode) || !roundingScope || !ROUNDING_SCOPES.includes(roundingScope)) missing.push("rounding");
+  const holidays = new Map<string, HolidayKind>(holidayRows.filter((h) => h.kind === "legal" || h.kind === "scheduled").map((h) => [h.date, h.kind as HolidayKind]));
+  const snapshot = {
+    weekStartDay: row?.weekStartDay ?? null,
+    holidayRule: row?.holidayRule ?? null,
+    legalHolidayWeekday: row?.legalHolidayWeekday ?? null,
+    roundingMode: row?.roundingMode ?? null,
+    roundingScope: row?.roundingScope ?? null,
+    holidays: Object.fromEntries(holidays),
+  };
+  if (missing.length > 0) return { rules: null, missing, snapshot };
+  return {
+    rules: {
+      weekStartDay: row!.weekStartDay!,
+      holidayRule: hr as HolidayRule,
+      legalHolidayWeekday: hr === "weekday" ? row!.legalHolidayWeekday : null,
+      holidays,
+      roundingMode: roundingMode!,
+      roundingScope: roundingScope!,
+    },
+    missing,
+    snapshot,
+  };
+}
+
+export async function getPayRules(db: Db, actor: Actor, targetMonth: string) {
+  requireRole(actor, "payroll");
+  if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
+  const { first, last } = monthRange(targetMonth);
+  const set = await loadRuleSet(db, actor.companyId);
+  const row = await db.payRule.findUnique({ where: { companyId: actor.companyId } });
+  const holidays = await db.holidayDate.findMany({ where: { companyId: actor.companyId, date: { gte: first, lte: last } }, orderBy: { date: "asc" } });
+  return {
+    configured: set.rules != null,
+    missing: set.missing,
+    rule: row
+      ? { weekStartDay: row.weekStartDay, holidayRule: row.holidayRule, legalHolidayWeekday: row.legalHolidayWeekday, roundingMode: row.roundingMode, roundingScope: row.roundingScope }
+      : null,
+    holidays: holidays.map((h) => ({ date: h.date, kind: h.kind })),
+  };
+}
+
+export async function setPayRule(
+  db: Db,
+  actor: Actor,
+  input: { weekStartDay: number; holidayRule: string; legalHolidayWeekday?: number | null; roundingMode: string; roundingScope: string }
+) {
+  requireRole(actor, "payroll");
+  const dayOk = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 6;
+  if (!dayOk(input.weekStartDay)) throw new HttpError(400, "週の起算日が正しくありません");
+  if (input.holidayRule !== "weekday" && input.holidayRule !== "dates") throw new HttpError(400, "法定休日の決め方が正しくありません");
+  if (input.holidayRule === "weekday" && !dayOk(input.legalHolidayWeekday)) throw new HttpError(400, "法定休日の曜日を選んでください");
+  if (!ROUNDING_MODES.includes(input.roundingMode as RoundingMode)) throw new HttpError(400, "丸めの方式が正しくありません");
+  if (!ROUNDING_SCOPES.includes(input.roundingScope as RoundingScope)) throw new HttpError(400, "丸めの単位が正しくありません");
+  const data = {
+    weekStartDay: input.weekStartDay,
+    holidayRule: input.holidayRule,
+    legalHolidayWeekday: input.holidayRule === "weekday" ? (input.legalHolidayWeekday as number) : null,
+    roundingMode: input.roundingMode,
+    roundingScope: input.roundingScope,
+    updatedById: actor.userId,
+  };
+  const row = await db.payRule.upsert({ where: { companyId: actor.companyId }, create: { companyId: actor.companyId, ...data }, update: data });
+  await auditLog(db, actor, "pay_rule_set", "PayRule", row.id, `week=${data.weekStartDay} holiday=${data.holidayRule}/${data.legalHolidayWeekday} rounding=${data.roundingMode}/${data.roundingScope}`);
+  return { id: row.id };
+}
+
+/** 日付ごとの休日区分。none は指定の取り消し(曜日ルールへ戻る) */
+export async function setHoliday(db: Db, actor: Actor, input: { date: string; kind: string }) {
+  requireRole(actor, "payroll");
+  if (!isValidDate(input.date)) throw new HttpError(400, "日付が正しくありません");
+  if (!["legal", "scheduled", "none"].includes(input.kind)) throw new HttpError(400, "休日の区分が正しくありません");
+  if (input.kind === "none") {
+    await db.holidayDate.deleteMany({ where: { companyId: actor.companyId, date: input.date } });
+    await auditLog(db, actor, "holiday_clear", "HolidayDate", input.date);
+    return { date: input.date, kind: null };
+  }
+  const row = await db.holidayDate.upsert({
+    where: { companyId_date: { companyId: actor.companyId, date: input.date } },
+    create: { companyId: actor.companyId, date: input.date, kind: input.kind, createdById: actor.userId },
+    update: { kind: input.kind, createdById: actor.userId },
+  });
+  await auditLog(db, actor, "holiday_set", "HolidayDate", row.id, `date=${input.date} kind=${input.kind}`);
+  return { date: row.date, kind: row.kind };
+}
+
+/** 月給者の月次入力: 承認済みの、法定時間外のみ対象の実績額。0円は「承認済みの0円」として未入力と区別する */
+export async function setOvertimeInput(db: Db, actor: Actor, input: { employeeId: string; targetMonth: string; amount: number }) {
+  requireRole(actor, "payroll");
+  const emp = await companyEmployee(db, actor, input.employeeId);
+  if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
+  if (!Number.isInteger(input.amount) || input.amount < 0 || input.amount > 10_000_000) throw new HttpError(400, "金額は0円以上の整数で入力してください");
+  const terms = await db.payTerm.findMany({ where: { employeeId: emp.id } });
+  const t = termAt(terms, monthRange(input.targetMonth).last);
+  if (!t || t.payType !== "monthly") throw new HttpError(400, "月給者のみ入力できます");
+  const data = { amount: input.amount, decidedById: actor.userId, decidedAt: new Date() };
+  const row = await db.monthlyOvertimeInput.upsert({
+    where: { employeeId_targetMonth: { employeeId: emp.id, targetMonth: input.targetMonth } },
+    create: { employeeId: emp.id, targetMonth: input.targetMonth, ...data },
+    update: data,
+  });
+  await auditLog(db, actor, "overtime_input_decide", "MonthlyOvertimeInput", row.id, `amount=${input.amount}`);
   return { id: row.id };
 }
 
@@ -138,16 +307,23 @@ export async function listDeductionSetup(db: Db, actor: Actor, targetMonth: stri
   const employees = await db.employee.findMany({
     where: { companyId: actor.companyId, status: "active" },
     orderBy: { employeeNumber: "asc" },
-    include: { payTerms: { orderBy: { effectiveFrom: "asc" } }, deductionDecisions: { where: { targetMonth } } },
+    include: { payTerms: { orderBy: { effectiveFrom: "asc" } }, deductionDecisions: { where: { targetMonth } }, overtimeInputs: { where: { targetMonth } } },
   });
+  const { last } = monthRange(targetMonth);
   return employees.map((e) => {
     const r = resolveDeductions(e, e.deductionDecisions);
+    const atEnd = termAt(e.payTerms, last);
     return {
       employeeId: e.id,
       name: e.name,
       employeeNumber: e.employeeNumber,
       required: requiredDeductionKinds(e),
-      payTerms: e.payTerms.map((t) => ({ effectiveFrom: t.effectiveFrom, payType: t.payType, hourlyWage: t.hourlyWage, monthlyAmount: t.monthlyAmount, commuteAllowance: t.commuteAllowance })),
+      payTerms: e.payTerms.map((t) => ({ effectiveFrom: t.effectiveFrom, payType: t.payType, hourlyWage: t.hourlyWage, monthlyAmount: t.monthlyAmount, commuteAllowance: t.commuteAllowance, fixedOvertimeAmount: t.fixedOvertimeAmount })),
+      /** 月末時点で月給者(月次の時間外対象額の入力対象) */
+      monthly: atEnd?.payType === "monthly",
+      fixedOvertimeAmount: atEnd?.payType === "monthly" ? atEnd.fixedOvertimeAmount : 0,
+      /** 承認済みの時間外対象額。null=未承認(0円の承認とは区別する) */
+      overtimeInput: e.overtimeInputs[0]?.amount ?? null,
       deductions: DEDUCTION_KINDS.map((k) => ({ kind: k, label: DEDUCTION_LABELS[k], status: r.status[k], amount: r.values[k] })),
     };
   });
@@ -155,24 +331,35 @@ export async function listDeductionSetup(db: Db, actor: Actor, targetMonth: stri
 
 // ---------------- 計算 ----------------
 
-/** 給与計算。承認済み勤怠(店長が締めた AttendanceRecord)だけを読む。 */
-export async function buildLines(db: Db, companyId: string, targetMonth: string): Promise<LineDraft[]> {
+/**
+ * 給与計算。承認済み勤怠(店長が締めた AttendanceRecord)だけを読む。
+ * 時給者は原本T01〜T06の規則(payEngine)で計算し、設定が足りなければ0円で確定せず「要確認」で止める。
+ */
+export async function buildLines(db: Db, companyId: string, targetMonth: string, ruleSet?: RuleSet): Promise<LineDraft[]> {
   const { first, last } = monthRange(targetMonth);
+  const rs = ruleSet ?? (await loadRuleSet(db, companyId));
+  // 週40時間の累計には、月初を含む週の前月分の勤務も使う(週の起算日は設定値)
+  const from = rs.rules ? lookbackStart(first, rs.rules.weekStartDay) : first;
   const employees = await db.employee.findMany({
     where: { companyId, status: "active" },
-    include: { payTerms: { orderBy: { effectiveFrom: "asc" } }, deductionDecisions: { where: { targetMonth } } },
+    include: {
+      payTerms: { orderBy: { effectiveFrom: "asc" } },
+      deductionDecisions: { where: { targetMonth } },
+      overtimeInputs: { where: { targetMonth } },
+    },
     orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
   });
   const ids = employees.map((e) => e.id);
   const [records, events] = await Promise.all([
-    db.attendanceRecord.findMany({ where: { employeeId: { in: ids }, workDate: { gte: first, lte: last }, store: { companyId } } }),
+    db.attendanceRecord.findMany({ where: { employeeId: { in: ids }, workDate: { gte: from, lte: last }, store: { companyId } } }),
     db.timeEvent.findMany({ where: { employeeId: { in: ids }, workDate: { gte: first, lte: last }, store: { companyId } }, select: { employeeId: true, storeId: true, workDate: true } }),
   ]);
 
   const lines: LineDraft[] = [];
   for (const e of employees) {
     const flags: Flag[] = [];
-    const mine = records.filter((r) => r.employeeId === e.id);
+    const all = records.filter((r) => r.employeeId === e.id);
+    const mine = all.filter((r) => r.workDate >= first);
 
     // 打刻はあるのに店長が締めていない日 → 要確認(給与へは採用しない)
     const unclosed = events.some(
@@ -183,16 +370,17 @@ export async function buildLines(db: Db, companyId: string, targetMonth: string)
     const terms = e.payTerms;
     const termEnd = termAt(terms, last);
     let payType = termEnd?.payType ?? "hourly";
-    let workDays = 0, workMinutes = 0, overtimeMinutes = 0, nightMinutes = 0;
-    let hourlyWage = 0, baseSalary = 0, overtimeAllowance = 0, nightAllowance = 0, commuteAllowance = 0;
+    let workDays = 0, workMinutes = 0, overtimeMinutes = 0, nightMinutes = 0, overtimeOver60Minutes = 0, holidayMinutes = 0;
+    let hourlyWage = 0, baseSalary = 0, overtimeAllowance = 0, overtimeOver60Allowance = 0, holidayAllowance = 0, nightAllowance = 0, commuteAllowance = 0;
+    let fixedOvertimeAmount = 0, overtimeTargetAmount = 0, fixedOvertimeExcess = 0, fixedOvertimePay = 0;
 
-    const days = summarizeDays(
-      mine.map((r) => {
-        const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes });
-        return { workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes };
-      })
-    );
-    workDays = days.filter((d) => d.workMinutes > 0).length;
+    const shifts = all.map((r) => {
+      const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson) });
+      return { workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed };
+    });
+    if (shifts.some((x) => x.assumed && x.workDate >= first)) flags.push({ code: "break_position_unknown" });
+    const monthDays = sumByDate(shifts.filter((x) => x.workDate >= first));
+    workDays = monthDays.filter((d) => d.workMinutes > 0).length;
 
     if (!termEnd) {
       flags.push({ code: "pay_term_missing" });
@@ -201,29 +389,50 @@ export async function buildLines(db: Db, companyId: string, targetMonth: string)
       if (m) {
         baseSalary = m.amount;
         commuteAllowance = m.commuteAllowance;
-        workMinutes = days.reduce((s, d) => s + d.workMinutes, 0);
-        nightMinutes = days.reduce((s, d) => s + d.nightMinutes, 0);
+        workMinutes = monthDays.reduce((s, d) => s + d.workMinutes, 0);
+        nightMinutes = monthDays.reduce((s, d) => s + d.nightMinutes, 0);
         if (m.midMonthChange) flags.push({ code: "monthly_term_changed" });
+        // 固定残業代(法定時間外のみ対象)。実績額は承認済みの月次入力。未承認は0円で確定せず止める
+        const input = e.overtimeInputs[0] ?? null;
+        if (m.fixedOvertimeAmount > 0 && !input) flags.push({ code: "overtime_target_unset" });
+        const fo = calcFixedOvertime(m.fixedOvertimeAmount, input?.amount ?? 0);
+        fixedOvertimeAmount = fo.fixedAmount;
+        overtimeTargetAmount = fo.targetAmount;
+        fixedOvertimeExcess = fo.excess;
+        fixedOvertimePay = fo.pay;
       }
     } else {
-      const hourlyDays: HourlyDay[] = [];
+      const engineDays: EngineDay[] = [];
       let missingTerm = false;
-      for (const d of days) {
+      for (const d of sumByDate(shifts)) {
+        if (d.workDate < first) {
+          engineDays.push({ ...d, wage: 0, lookback: true });
+          continue;
+        }
         const t = termAt(terms, d.workDate);
         if (!t || t.payType !== "hourly" || !t.hourlyWage) { missingTerm = true; continue; }
-        hourlyDays.push({ ...d, wage: t.hourlyWage });
+        engineDays.push({ ...d, wage: t.hourlyWage });
       }
       if (missingTerm) flags.push({ code: "pay_term_missing" });
-      const p = calcHourlyPay(hourlyDays);
-      workDays = p.workDays; workMinutes = p.workMinutes; overtimeMinutes = p.overtimeMinutes; nightMinutes = p.nightMinutes;
-      baseSalary = p.baseSalary; overtimeAllowance = p.overtimeAllowance; nightAllowance = p.nightAllowance;
+      if (!rs.rules) {
+        // 週の起算日・法定休日が未設定のまま割増を推定して0円で確定させない
+        if (mine.length > 0) flags.push({ code: "pay_rule_missing", kinds: rs.missing });
+        workMinutes = monthDays.reduce((s, d) => s + d.workMinutes, 0);
+        nightMinutes = monthDays.reduce((s, d) => s + d.nightMinutes, 0);
+      } else {
+        const p = calcHourlyPay(engineDays, rs.rules);
+        workDays = p.workDays; workMinutes = p.workMinutes; overtimeMinutes = p.overtimeMinutes; nightMinutes = p.nightMinutes;
+        overtimeOver60Minutes = p.overtimeOver60Minutes; holidayMinutes = p.holidayMinutes;
+        baseSalary = p.baseSalary; overtimeAllowance = p.overtimeAllowance; overtimeOver60Allowance = p.overtimeOver60Allowance;
+        holidayAllowance = p.holidayAllowance; nightAllowance = p.nightAllowance;
+      }
       hourlyWage = termEnd.hourlyWage ?? 0;
       if (workDays > 0) commuteAllowance = termEnd.commuteAllowance;
       payType = "hourly";
     }
     if (mine.length === 0 && payType === "hourly") flags.push({ code: "no_attendance" });
 
-    const totalPayment = baseSalary + overtimeAllowance + nightAllowance + commuteAllowance;
+    const totalPayment = baseSalary + overtimeAllowance + holidayAllowance + nightAllowance + fixedOvertimePay + commuteAllowance;
     const ded = resolveDeductions(e, e.deductionDecisions);
     if (ded.unset.length > 0) flags.push({ code: "deduction_unset", kinds: ded.unset });
     const d = {
@@ -244,8 +453,10 @@ export async function buildLines(db: Db, companyId: string, targetMonth: string)
       employeeName: e.name,
       employeeNumber: e.employeeNumber,
       payType,
-      workDays, workMinutes, overtimeMinutes, nightMinutes, hourlyWage,
-      baseSalary, overtimeAllowance, nightAllowance, commuteAllowance,
+      workDays, workMinutes, overtimeMinutes, nightMinutes, overtimeOver60Minutes, holidayMinutes, hourlyWage,
+      baseSalary, overtimeAllowance, overtimeOver60Allowance, holidayAllowance, nightAllowance,
+      fixedOvertimeAmount, overtimeTargetAmount, fixedOvertimeExcess, fixedOvertimePay,
+      commuteAllowance,
       totalPayment,
       ...d,
       otherDeductionLabel: ded.otherLabel,
@@ -289,7 +500,9 @@ export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: s
   if (!isValidDate(input.payDate)) throw new HttpError(400, "支給日が正しくありません");
   const prev = await latestFinalized(db, actor.companyId, input.targetMonth);
   const version = (prev?.version ?? 0) + 1;
-  const lines = await buildLines(db, actor.companyId, input.targetMonth);
+  const ruleSet = await loadRuleSet(db, actor.companyId);
+  const rulesJson = JSON.stringify(ruleSet.snapshot);
+  const lines = await buildLines(db, actor.companyId, input.targetMonth, ruleSet);
   const paid = paidThrough(prev);
   // 前の版で払った人が今回の計算対象から外れた場合も、差額が分かるよう行を残す
   const prevOnly = (prev?.lines ?? []).filter((p) => !lines.some((l) => l.employeeId === p.employeeId));
@@ -299,8 +512,8 @@ export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: s
       const t = tx as unknown as Db;
       let run = await t.payrollRun.findUnique({ where: { companyId_targetMonth_version: { companyId: actor.companyId, targetMonth: input.targetMonth, version } } });
       if (run && run.status === "finalized") throw new HttpError(409, "この版は既に確定されています");
-      if (!run) run = await t.payrollRun.create({ data: { companyId: actor.companyId, targetMonth: input.targetMonth, version, payDate: input.payDate } });
-      else await t.payrollRun.update({ where: { id: run.id }, data: { payDate: input.payDate } });
+      if (!run) run = await t.payrollRun.create({ data: { companyId: actor.companyId, targetMonth: input.targetMonth, version, payDate: input.payDate, rulesJson } });
+      else await t.payrollRun.update({ where: { id: run.id }, data: { payDate: input.payDate, rulesJson } });
       await t.payrollRunLine.deleteMany({ where: { runId: run.id } });
       for (const l of lines) {
         const paidBefore = paid.get(l.employeeId) ?? 0;
@@ -339,6 +552,7 @@ export async function getRun(db: Db, actor: Actor, runId: string) {
     status: run.status,
     payDate: run.payDate,
     finalizedAt: run.finalizedAt?.toISOString() ?? null,
+    rules: JSON.parse(run.rulesJson || "{}") as Record<string, unknown>,
     lines,
     summary: summarize(lines),
     blockingCount: flagged.length,
@@ -381,17 +595,9 @@ export async function finalizeRun(db: Db, actor: Actor, input: { runId: string }
   if (lines.some((l) => isBlocking(l.flags))) throw new HttpError(409, "要確認の従業員がいます。解消して再計算してから確定してください");
 
   // 画面に出した計算結果と、いま計算し直した結果が同じことを確認する
-  const fresh = await buildLines(db, actor.companyId, run.targetMonth);
+  const fresh = await buildLines(db, actor.companyId, run.targetMonth); // 規則は最新の設定を読み直す
   const stored = lines.filter((l) => fresh.some((f) => f.employeeId === l.employeeId));
-  const strip = (l: LineDraft | (typeof lines)[number]): LineDraft => ({
-    employeeId: l.employeeId, employeeName: l.employeeName, employeeNumber: l.employeeNumber, payType: l.payType,
-    workDays: l.workDays, workMinutes: l.workMinutes, overtimeMinutes: l.overtimeMinutes, nightMinutes: l.nightMinutes,
-    hourlyWage: l.hourlyWage, baseSalary: l.baseSalary, overtimeAllowance: l.overtimeAllowance, nightAllowance: l.nightAllowance,
-    commuteAllowance: l.commuteAllowance, totalPayment: l.totalPayment, healthInsurance: l.healthInsurance, careInsurance: l.careInsurance,
-    pensionInsurance: l.pensionInsurance, employmentInsurance: l.employmentInsurance, incomeTax: l.incomeTax, residentTax: l.residentTax,
-    otherDeduction: l.otherDeduction, otherDeductionLabel: l.otherDeductionLabel, totalDeduction: l.totalDeduction, netPayment: l.netPayment,
-    bankInfo: l.bankInfo, flags: l.flags,
-  });
+  const strip = (l: LineDraft | (typeof lines)[number]): LineDraft => Object.fromEntries(LINE_KEYS.map((k) => [k, l[k]])) as unknown as LineDraft;
   const byId = (a: LineDraft, b: LineDraft) => a.employeeId.localeCompare(b.employeeId);
   if (fingerprint(stored.map(strip).sort(byId)) !== fingerprint(fresh.map(strip).sort(byId))) {
     throw new HttpError(409, "計算後にデータが更新されました。再計算してから確定してください");

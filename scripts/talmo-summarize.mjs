@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 const [dir, before, after] = process.argv.slice(2);
 const j = JSON.parse(fs.readFileSync(path.join(dir, "vitest.json"), "utf8"));
-const groups = { "22ケース(tests/talmo/cases22)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() }, "T01〜T06(tests/talmo/calc-t01-t06)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() }, "既存回帰(上記以外)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() } };
+const groups = { "22ケース(tests/talmo/cases22)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() }, "T01〜T06(calc-t01-t06 純粋関数 + t01-t06-db 給与期間DB)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() }, "既存回帰(上記以外)": { pass: 0, fail: 0, skip: 0, files: 0, cases: new Set() } };
 for (const f of j.testResults) {
-  const g = f.name.includes("tests/talmo/cases22") ? "22ケース(tests/talmo/cases22)" : f.name.includes("tests/talmo/calc-t01-t06") ? "T01〜T06(tests/talmo/calc-t01-t06)" : "既存回帰(上記以外)";
+  const g = f.name.includes("tests/talmo/cases22") ? "22ケース(tests/talmo/cases22)" : (f.name.includes("tests/talmo/calc-t01-t06") || f.name.includes("tests/talmo/t01-t06-db")) ? "T01〜T06(calc-t01-t06 純粋関数 + t01-t06-db 給与期間DB)" : "既存回帰(上記以外)";
   groups[g].files++;
   for (const t of f.assertionResults) {
     if (t.status === "passed") groups[g].pass++;

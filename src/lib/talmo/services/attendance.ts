@@ -8,7 +8,7 @@ import {
   isUniqueViolation,
   requireEmployeeId,
 } from "../authz";
-import { daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
+import { type BreakInterval, daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
 
 export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction";
 /** 締めを止める(確認待ち)問題 */
@@ -23,6 +23,10 @@ export type DayRow = {
   clockIn: string | null;
   clockOut: string | null;
   breakMinutes: number;
+  /** 休憩の時間帯(打刻から)。null=時間帯が不明(修正申請で分数だけ指定) */
+  breaks: { start: string; end: string }[] | null;
+  /** 休憩の時間帯が不明なため、深夜時間を規則(通常時間帯から先に差し引く)で割り振った */
+  breakPositionAssumed: boolean;
   workMinutes: number;
   nightMinutes: number;
   overnight: boolean;
@@ -35,6 +39,26 @@ export type DayRow = {
 
 type Ev = { type: string; occurredAt: Date; workDate: string };
 
+/** AttendanceRecord.breaksJson → 休憩区間。null/不正は「時間帯が不明」 */
+export function parseBreaks(json: string | null): BreakInterval[] | null {
+  if (json == null) return null;
+  try {
+    const arr = JSON.parse(json) as unknown;
+    if (!Array.isArray(arr)) return null;
+    const out: BreakInterval[] = [];
+    for (const it of arr) {
+      if (!Array.isArray(it) || it.length !== 2) return null;
+      const start = new Date(String(it[0]));
+      const end = new Date(String(it[1]));
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+      out.push({ start, end });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /** 1出勤日のイベント列から実績を組み立てる(純粋関数) */
 export function sessionOf(events: Ev[]) {
   const sorted = [...events].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
@@ -42,14 +66,16 @@ export function sessionOf(events: Ev[]) {
   const clockOut = [...sorted].reverse().find((e) => e.type === "clock_out")?.occurredAt ?? null;
   let breakMs = 0;
   let openBreakAt: Date | null = null;
+  const breaks: BreakInterval[] = [];
   for (const e of sorted) {
     if (e.type === "break_start") openBreakAt = e.occurredAt;
     else if (e.type === "break_end" && openBreakAt) {
       breakMs += e.occurredAt.getTime() - openBreakAt.getTime();
+      breaks.push({ start: openBreakAt, end: e.occurredAt });
       openBreakAt = null;
     }
   }
-  return { clockIn, clockOut, breakMinutes: Math.round(breakMs / 60000), breakOpen: openBreakAt !== null };
+  return { clockIn, clockOut, breakMinutes: Math.round(breakMs / 60000), breaks, breakOpen: openBreakAt !== null };
 }
 
 /**
@@ -96,13 +122,17 @@ export async function computeStoreDays(db: Db, storeId: string, from: string, to
     let clockIn = sess.clockIn;
     let clockOut = sess.clockOut;
     let breakMinutes = sess.breakMinutes;
+    let breaks: BreakInterval[] | null = sess.breaks;
     let breakOpen = sess.breakOpen;
     let source: DayRow["source"] = clockIn ? "punch" : "none";
     if (approved) {
       clockIn = approved.proposedClockIn ?? clockIn;
       clockOut = approved.proposedClockOut ?? clockOut;
       breakMinutes = approved.proposedBreakMinutes ?? breakMinutes;
-      if (approved.proposedBreakMinutes != null) breakOpen = false;
+      if (approved.proposedBreakMinutes != null) {
+        breakOpen = false;
+        breaks = null; // 分数だけの申請: 休憩の時間帯は不明
+      }
       source = "correction";
     }
     if (record) {
@@ -110,6 +140,7 @@ export async function computeStoreDays(db: Db, storeId: string, from: string, to
       clockIn = record.startAt;
       clockOut = record.endAt;
       breakMinutes = record.breakMinutes;
+      breaks = parseBreaks(record.breaksJson);
       breakOpen = false;
       source = record.source === "correction" ? "correction" : "punch";
     }
@@ -122,10 +153,12 @@ export async function computeStoreDays(db: Db, storeId: string, from: string, to
 
     let workMinutes = 0;
     let nightMinutes = 0;
+    let breakPositionAssumed = false;
     if (clockIn && clockOut && clockOut > clockIn) {
-      const w = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes });
+      const w = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes, breaks });
       workMinutes = w.workMinutes;
       nightMinutes = w.nightMinutes;
+      breakPositionAssumed = w.breakPositionAssumed;
     }
     let diffMinutes: number | null = null;
     if (shift) {
@@ -141,6 +174,8 @@ export async function computeStoreDays(db: Db, storeId: string, from: string, to
       clockIn: clockIn?.toISOString() ?? null,
       clockOut: clockOut?.toISOString() ?? null,
       breakMinutes,
+      breaks: breaks ? breaks.map((b) => ({ start: b.start.toISOString(), end: b.end.toISOString() })) : null,
+      breakPositionAssumed,
       workMinutes,
       nightMinutes,
       overnight: !!(clockIn && clockOut && jstDateOf(clockIn) !== jstDateOf(clockOut)),
@@ -291,7 +326,14 @@ async function applyApprovedToClosedDay(db: Db, actor: Actor, correctionId: stri
   const endAt = c.proposedClockOut ?? record.endAt;
   await db.attendanceRecord.update({
     where: { id: record.id },
-    data: { startAt, endAt, breakMinutes: c.proposedBreakMinutes ?? record.breakMinutes, source: "correction" },
+    data: {
+      startAt,
+      endAt,
+      breakMinutes: c.proposedBreakMinutes ?? record.breakMinutes,
+      // 分数だけの修正は休憩の時間帯が不明になる。出退勤だけの修正は従来の時間帯を保つ
+      breaksJson: c.proposedBreakMinutes != null ? null : record.breaksJson,
+      source: "correction",
+    },
   });
   await auditLog(db, actor, "attendance_amend_after_close", "AttendanceRecord", record.id);
 }
@@ -334,6 +376,7 @@ export async function closeAttendance(db: Db, actor: Actor, input: { storeId: st
             startAt: new Date(r.clockIn!),
             endAt: new Date(r.clockOut!),
             breakMinutes: r.breakMinutes,
+            breaksJson: r.breaks ? JSON.stringify(r.breaks.map((b) => [b.start, b.end])) : null,
             source: r.source === "correction" ? "correction" : "punch",
           },
         });

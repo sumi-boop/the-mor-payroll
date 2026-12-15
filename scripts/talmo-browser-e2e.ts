@@ -34,6 +34,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // ---------- 日付 ----------
 const jstToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
 const month = jstToday.slice(0, 7);
+const ichiroOnLegalHoliday = new Date(`${jstToday}T00:00:00Z`).getUTCDay() === 0; // 試験用の法定休日=日曜
+const ICHIRO_TOTAL = ichiroOnLegalHoliday ? "15,960円" : "12,600円";
 const [yy, mm] = month.split("-").map(Number);
 const lastDay = new Date(Date.UTC(yy, mm, 0)).toISOString().slice(0, 10);
 const first = `${month}-01`;
@@ -201,7 +203,7 @@ async function teardown() {
 }
 
 // ---------- 給与担当: 1人分の条件・控除 ----------
-async function setupEmployee(name: string, term: { type: "hourly" | "monthly"; amount: string; commute: string }, deds: Record<string, { state: string; amount?: string }>) {
+async function setupEmployee(name: string, term: { type: "hourly" | "monthly"; amount: string; commute: string; fixedOvertime?: string; overtimeTarget?: string }, deds: Record<string, { state: string; amount?: string }>) {
   const S = `__h.section(${q(name)})`;
   await waitFor(S, `${name} のカード`);
   await ev(`${S}.scrollIntoView({block:'start'})`);
@@ -209,8 +211,17 @@ async function setupEmployee(name: string, term: { type: "hourly" | "monthly"; a
   await sleep(150);
   await ev(`__h.setVal(${S}.querySelector(${q(term.type === "hourly" ? "input[id^=t-w-]" : "input[id^=t-m-]")}), ${q(term.amount)})`);
   await ev(`__h.setVal(${S}.querySelector('input[id^=t-c-]'), ${q(term.commute)})`);
+  if (term.fixedOvertime) await ev(`__h.setVal(${S}.querySelector('input[id^=t-f-]'), ${q(term.fixedOvertime)})`);
   await clickText("条件を保存", S);
   await waitFor(`${S}.innerText.includes('給与条件を保存しました')`, `${name} 条件保存`);
+  if (term.overtimeTarget) {
+    // 固定残業代がある月給者は、月次の承認済み時間外対象額(法定時間外のみ)が未承認だと確定できない
+    await waitFor(`__h.section(${q(name)}).querySelector('[data-testid=ot-input]')`, `${name} の時間外実績額の入力欄`);
+    if (!(await ev<boolean>(`__h.section(${q(name)}).querySelector('[data-testid=ot-input]').innerText.includes('未承認')`))) throw new Error("時間外実績額が未承認と表示されない");
+    await ev(`__h.setVal(__h.section(${q(name)}).querySelector('[aria-label=${q(`${name}の法定時間外の実績額`)}]'), ${q(term.overtimeTarget)})`);
+    await clickText("承認して保存", `__h.section(${q(name)}).querySelector('[data-testid=ot-input]')`);
+    await waitFor(`__h.section(${q(name)}).innerText.includes('時間外の実績額を承認しました')`, `${name} 時間外実績額`);
+  }
   for (const [label, d] of Object.entries(deds)) {
     await ev(`__h.setVal(${S}.querySelector('[aria-label=${q(`${name} ${label}の承認`)}]'), ${q(d.state)})`);
     await sleep(120);
@@ -385,8 +396,30 @@ async function main() {
   }
   // 6. 給与担当
   await login("pay-a", "/talmo/payroll");
-  await check("給与担当: 未設定の控除が要確認として数えられる", async () => {
+  await check("給与担当: 計算ルール(週起算日・法定休日・丸め)と休日の指定を確認・設定できる", async () => {
     await setById("pay-month", month);
+    await waitFor(`document.querySelector('[data-testid=rule-status]')`, "計算ルールの状態");
+    await waitFor(bodyHas("設定済み"), "設定済み表示");
+    const sum = await ev<string>(`document.querySelector('[data-testid=rule-summary]').innerText`);
+    for (const t of ["基本賃金=時給×全実働時間", "週40時間超", "50%", "35%", "四捨五入"]) if (!sum.includes(t)) throw new Error(`計算ルールの説明に「${t}」が無い`);
+    const sel = (id: string) => ev<string>(`document.getElementById(${q(id)}).value`);
+    if ((await sel("rule-week")) !== "1" || (await sel("rule-holiday")) !== "weekday" || (await sel("rule-holiday-wd")) !== "0") throw new Error("保存済みの週起算日・法定休日が画面に出ない");
+    await shot("payroll-rules");
+    // 休日の個別指定(所定休日)を保存→一覧→取り消し。給与対象日と重ならない月末付近の日付を使う
+    const holDate = `${month}-28`;
+    await setById("hol-date", holDate);
+    await selectOptionText("hol-kind", "所定休日");
+    await clickText("この日を指定する");
+    await waitFor(`document.querySelector('[data-testid=holiday-list]').innerText.includes(${q(holDate)}) && document.querySelector('[data-testid=holiday-list]').innerText.includes('所定休日')`, "休日の一覧");
+    await clickText("取り消す");
+    await waitFor(`document.querySelector('[data-testid=holiday-list]').innerText.includes('個別の指定はありません')`, "休日の取り消し");
+    // 丸め・週起算日を画面から保存できる(同じ値で再保存)
+    await clickText("計算ルールを保存");
+    await waitFor(bodyHas("計算ルールを保存しました"), "計算ルール保存");
+    return "週=月曜 / 法定休日=日曜 / 四捨五入・月内合算 / 所定休日の指定と取消";
+  });
+  await check("給与担当: 未設定の控除が要確認として数えられる", async () => {
+    await clickText("条件・控除");
     await waitFor(`document.querySelector('[data-testid=unset-count]')`, "未設定件数");
     const n = await ev<string>(`document.querySelector('[data-testid=unset-count]').innerText`);
     if (Number(n) < 1) throw new Error("未設定が0件");
@@ -396,7 +429,7 @@ async function main() {
   await check("給与担当: 4名の給与条件と控除を承認(未設定→確認済み0円/適用なし/金額)", async () => {
     await setupEmployee("試験 一郎", { type: "hourly", amount: "1200", commute: "3000" }, { 所得税: { state: "amount", amount: "1200" }, 住民税: { state: "confirmed_zero" } });
     await setupEmployee("試験 二郎", { type: "hourly", amount: "1100", commute: "0" }, { 健康保険料: { state: "confirmed_zero" }, 厚生年金保険料: { state: "confirmed_zero" }, 雇用保険料: { state: "not_applicable" }, 所得税: { state: "confirmed_zero" }, 住民税: { state: "not_applicable" } });
-    await setupEmployee("試験 三郎", { type: "monthly", amount: "250000", commute: "10000" }, { 所得税: { state: "amount", amount: "5000" }, 住民税: { state: "confirmed_zero" } });
+    await setupEmployee("試験 三郎", { type: "monthly", amount: "250000", commute: "10000", fixedOvertime: "30000", overtimeTarget: "35000" }, { 所得税: { state: "amount", amount: "5000" }, 住民税: { state: "confirmed_zero" } });
     await setupEmployee("試験 四郎", { type: "hourly", amount: "1000", commute: "0" }, { 所得税: { state: "confirmed_zero" }, 住民税: { state: "confirmed_zero" } });
     const n = await ev<string>(`document.querySelector('[data-testid=unset-count]').innerText`);
     if (n !== "0") throw new Error(`未設定が残る: ${n}`);
@@ -412,8 +445,12 @@ async function main() {
     const rd = () => ev<typeof screen>(`(()=>{const t=id=>document.querySelector('[data-testid='+id+']').innerText.trim(); return {count:t('sum-count'),total:t('sum-total'),net:t('sum-net'),transfer:t('sum-transfer')}})()`);
     screen = await rd();
     await shot("payroll-draft");
-    // 試験一郎: 1日8h(9:00-18:00,休憩60分)=9,600円+通勤3,000円
-    if (!(await ev<boolean>(`[...document.querySelectorAll('[data-testid=run-line]')].some(l=>l.innerText.includes('試験 一郎') && l.innerText.includes('12,600円'))`))) throw new Error("試験一郎の総支給が12,600円でない");
+    // 試験一郎: 1日8h(9:00-18:00,休憩60分)=基本賃金9,600円+通勤3,000円。試験日が法定休日(日曜)なら休日割増35%(3,360円)が加わる
+    if (!(await ev<boolean>(`[...document.querySelectorAll('[data-testid=run-line]')].some(l=>l.innerText.includes('試験 一郎') && l.innerText.includes(${q(ICHIRO_TOTAL)}))`))) throw new Error(`試験一郎の総支給が${ICHIRO_TOTAL}でない`);
+    // 試験三郎(月給250,000円・固定残業代30,000円・承認済み時間外実績額35,000円・通勤10,000円): 総支給295,000円、内訳に超過5,000円
+    const saburo = await ev<string>(`(()=>{const l=[...document.querySelectorAll('[data-testid=run-line]')].find(l=>l.innerText.includes('試験 三郎')); l.querySelector('details').open=true; return l.innerText;})()`);
+    for (const t of ["295,000円", "固定残業代(固定分)", "30,000円", "固定残業代 超過分", "5,000円", "35,000円"]) if (!saburo.includes(t)) throw new Error(`試験三郎の支給内訳に「${t}」が無い: ${saburo}`);
+    await shot("payroll-breakdown");
     await clickText("この内容で確定する");
     await waitFor(bodyHas("確定しました"), "確定");
     const after = await rd();
@@ -440,6 +477,12 @@ async function main() {
     const screenTransfer = yenNum(screen.transfer.split("/")[1]);
     if (csvTotal !== tlTotal || tlTotal !== screenTransfer) throw new Error(`振込合計が不一致 csv=${csvTotal} 一覧=${tlTotal} 画面=${screenTransfer}`);
     if (csvRows.length !== Number(screen.transfer.split("件")[0])) throw new Error("振込件数が不一致");
+    // 明細PDF(試験三郎): 固定残業代の内訳と総支給・差引が画面と同じ
+    const saburoFile = files.find((f) => f.includes("試験 三郎"))!;
+    const pdfPath = path.join(OUT, "output-payslip-saburo.pdf");
+    fs.writeFileSync(pdfPath, await zip.files[saburoFile].async("nodebuffer"));
+    const pdfTxt = execFileSync("pdftotext", ["-layout", pdfPath, "-"], { encoding: "utf8" });
+    for (const t of ["固定残業代(固定分)", "固定残業代 超過分", "295,000円", "290,000円"]) if (!pdfTxt.includes(t)) throw new Error(`試験三郎の明細PDFに「${t}」が無い`);
     fs.writeFileSync(path.join(OUT, "output-payslips.zip"), zipRes.buf);
     fs.writeFileSync(path.join(OUT, "output-transfer.csv"), csvRes.buf);
     return `ZIP${files.length}件 / 振込${csvRows.length}件 ${csvTotal.toLocaleString()}円(画面・一覧・CSV一致)`;
@@ -448,7 +491,7 @@ async function main() {
   await login("emp-a1", "/talmo/employee");
   await check("従業員: 本人の確定済み明細だけを参照", async () => {
     await clickText("給与明細");
-    await waitFor(bodyHas("確定") && bodyHas("12,600円"), "明細");
+    await waitFor(bodyHas("確定") && bodyHas(ICHIRO_TOTAL), "明細");
     if (await ev<boolean>(bodyHas("試験 二郎"))) throw new Error("他人の明細が見える");
     const link = await ev<string>(`document.querySelector('a[href*=payslip-pdf]').getAttribute('href')`);
     const pdf = await fetchBin(link);

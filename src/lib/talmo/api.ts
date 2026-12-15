@@ -99,8 +99,20 @@ export const ROUTES: Record<string, Route> = {
   "GET payroll/setup": route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? "")),
   "POST payroll/pay-term": route(
     ["payroll"],
-    z.object({ employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(), monthlyAmount: z.number().int().nullish(), commuteAllowance: z.number().int().optional() }),
+    z.object({ employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(), monthlyAmount: z.number().int().nullish(), commuteAllowance: z.number().int().optional(), fixedOvertimeAmount: z.number().int().optional() }),
     ({ db, actor }, input) => pay.setPayTerm(db, actor, input)
+  ),
+  "GET payroll/rules": route(["payroll"], null, ({ db, actor, query }) => pay.getPayRules(db, actor, query.get("month") ?? "")),
+  "POST payroll/rules": route(
+    ["payroll"],
+    z.object({ weekStartDay: z.number().int(), holidayRule: z.string().max(20), legalHolidayWeekday: z.number().int().nullish(), roundingMode: z.string().max(20), roundingScope: z.string().max(20) }),
+    ({ db, actor }, input) => pay.setPayRule(db, actor, input)
+  ),
+  "POST payroll/holiday": route(["payroll"], z.object({ date, kind: z.string().max(20) }), ({ db, actor }, input) => pay.setHoliday(db, actor, input)),
+  "POST payroll/overtime-input": route(
+    ["payroll"],
+    z.object({ employeeId: id, targetMonth: month, amount: z.number().int() }),
+    ({ db, actor }, input) => pay.setOvertimeInput(db, actor, input)
   ),
   "POST payroll/deduction": route(
     ["payroll"],

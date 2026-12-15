@@ -71,6 +71,7 @@ model Employee {
   fixedShifts       FixedShift[]
   payTerms          PayTerm[]
   deductionDecisions DeductionDecision[]
+  overtimeInputs    MonthlyOvertimeInput[]
 
   @@index([nameNormalized])
   @@map("employees")
@@ -236,6 +237,8 @@ model Company {
   users       User[]
   employees   Employee[]
   payrollRuns PayrollRun[]
+  payRule     PayRule?
+  holidays    HolidayDate[]
 
   @@map("companies")
 }
@@ -446,6 +449,8 @@ model AttendanceRecord {
   startAt      DateTime
   endAt        DateTime
   breakMinutes Int             @default(0)
+  // 休憩の時間帯 [[開始ISO,終了ISO],...]。null=時間帯が不明(分数だけの修正など)。深夜時間の算出に使う
+  breaksJson   String?
   source       String          @default("punch") // punch | correction
   createdAt    DateTime        @default(now())
 
@@ -464,10 +469,56 @@ model PayTerm {
   hourlyWage       Int?
   monthlyAmount    Int?
   commuteAllowance Int      @default(0)
+  // 月給者の固定残業代(法定時間外のみ対象)。0=設定なし
+  fixedOvertimeAmount Int   @default(0)
   note             String?
 
   @@unique([employeeId, effectiveFrom])
   @@map("pay_terms")
+}
+
+// 法人ごとの給与計算ルール。null/行なし=未設定(推定せず、時給者の計算を要確認で止める)
+model PayRule {
+  id                  String   @id @default(cuid())
+  companyId           String   @unique
+  company             Company  @relation(fields: [companyId], references: [id])
+  weekStartDay        Int? // 週40時間の起算日 0=日 ... 6=土
+  holidayRule         String? // weekday(毎週の指定曜日が法定休日) | dates(日付指定の法定休日だけ)
+  legalHolidayWeekday Int? // holidayRule=weekday のときの曜日 0=日 ... 6=土
+  roundingMode        String   @default("round") // round(四捨五入) | floor(切捨て) | ceil(切上げ)
+  roundingScope       String   @default("month_item") // month_item(月内の項目ごとに合算後) | day_item(日ごと項目ごと)
+  updatedById         String
+  updatedAt           DateTime @updatedAt
+
+  @@map("pay_rules")
+}
+
+// 日付ごとの休日区分(曜日ルールより優先)。legal=法定休日 / scheduled=所定休日(法定ではない休み)
+model HolidayDate {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id])
+  date        String
+  kind        String // legal | scheduled
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, date])
+  @@map("holiday_dates")
+}
+
+// 月給者の月次入力: 承認済みの「法定時間外のみ対象の実績額」(固定残業代との比較に使う)。0円も承認済みとして区別する
+model MonthlyOvertimeInput {
+  id          String   @id @default(cuid())
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id])
+  targetMonth String
+  amount      Int
+  decidedById String
+  decidedAt   DateTime @default(now())
+
+  @@unique([employeeId, targetMonth])
+  @@map("monthly_overtime_inputs")
 }
 
 // 控除の承認状態。行が無い=未設定。
@@ -498,6 +549,7 @@ model PayrollRun {
   payDate       String
   finalizedAt   DateTime?
   finalizedById String?
+  rulesJson     String    @default("{}") // 計算に使った規則(週起算日・休日ルール・丸め)の記録
   createdAt     DateTime  @default(now())
 
   lines   PayrollRunLine[]
@@ -519,10 +571,18 @@ model PayrollRunLine {
   workMinutes         Int        @default(0)
   overtimeMinutes     Int        @default(0)
   nightMinutes        Int        @default(0)
+  overtimeOver60Minutes Int      @default(0) // 法定時間外のうち月60時間超(50%)の分
+  holidayMinutes      Int        @default(0) // 法定休日の労働(35%)
   hourlyWage          Int        @default(0)
-  baseSalary          Int        @default(0)
-  overtimeAllowance   Int        @default(0)
-  nightAllowance      Int        @default(0)
+  baseSalary          Int        @default(0) // 時給×全実働時間(月給者は月給)
+  overtimeAllowance   Int        @default(0) // 法定時間外の割増分のみ(25%分+月60時間超50%分)
+  overtimeOver60Allowance Int    @default(0) // うち月60時間超の50%分
+  holidayAllowance    Int        @default(0) // 法定休日の割増35%分
+  nightAllowance      Int        @default(0) // 深夜割増25%分
+  fixedOvertimeAmount Int        @default(0) // 月給条件の固定残業代(固定分)
+  overtimeTargetAmount Int       @default(0) // 承認済みの法定時間外のみ対象の実績額
+  fixedOvertimeExcess Int        @default(0) // 固定分を超えた額
+  fixedOvertimePay    Int        @default(0) // 支払う固定残業相当額(=固定分+超過)
   commuteAllowance    Int        @default(0)
   totalPayment        Int        @default(0)
   healthInsurance     Int        @default(0)

@@ -87,47 +87,94 @@ export function shiftInstants(date: string, startTime: string, endTime: string):
   return { startAt, endAt };
 }
 
-export type WorkSegment = { startAt: Date; endAt: Date; breakMinutes: number };
-export type WorkBreakdown = { grossMinutes: number; workMinutes: number; nightMinutes: number };
+export type BreakInterval = { start: Date; end: Date };
+export type WorkSegment = {
+  startAt: Date;
+  endAt: Date;
+  breakMinutes: number;
+  /** 休憩の時間帯(打刻から得た実際の区間)。省略/nullは「時間帯が不明」(分数だけ分かる) */
+  breaks?: BreakInterval[] | null;
+};
+export type WorkBreakdown = {
+  grossMinutes: number;
+  workMinutes: number;
+  nightMinutes: number;
+  /** 休憩の時間帯が分からず、規則で深夜/通常に割り振った(深夜割増に影響し得る)場合 true */
+  breakPositionAssumed: boolean;
+};
+
+function nightWindows(startDay: string, endDay: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (const day of eachDate(addDays(startDay, -1), endDay)) {
+    const base = parseJst(day, "00:00").getTime();
+    out.push([base, base + NIGHT_END_MIN * MIN], [base + NIGHT_START_MIN * MIN, base + DAY_MIN * MIN]);
+  }
+  return out;
+}
+
+function overlapMs(aS: number, aE: number, bS: number, bE: number): number {
+  return Math.max(0, Math.min(aE, bE) - Math.max(aS, bS));
+}
+
+/** 休憩区間を勤務区間に切り詰めて重なりを統合する */
+function mergeBreaks(breaks: BreakInterval[], startMs: number, endMs: number): [number, number][] {
+  const clipped = breaks
+    .map((b) => [Math.max(b.start.getTime(), startMs), Math.min(b.end.getTime(), endMs)] as [number, number])
+    .filter(([s, e]) => e > s)
+    .sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [s, e] of clipped) {
+    const last = merged[merged.length - 1];
+    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+    else merged.push([s, e]);
+  }
+  return merged;
+}
 
 /**
  * 1勤務の労働分・深夜分を求める。
- * - 休憩は「通常時間帯→深夜帯」の順に差し引く(深夜割増の過大計上を避ける取り決め)
+ * - 休憩の時間帯が分かる場合(打刻の休憩開始・終了)は、その区間そのものを差し引く。
+ *   深夜帯に入る休憩は深夜時間からも差し引く(例: 21:00-翌02:00・休憩23:00-23:30 → 実働270分・深夜210分)
+ * - 休憩の時間帯が分からない場合(分数だけの修正申請など)は、通常時間帯→深夜帯の順に差し引く取り決めとし、
+ *   breakPositionAssumed を立てて画面に注記する(深夜割増を減らさない側)
  * - 日またぎ勤務は開始日の勤務として1件にまとめ、時間を分断しない
  */
 export function workBreakdown(seg: WorkSegment): WorkBreakdown {
   const startMs = seg.startAt.getTime();
   const endMs = seg.endAt.getTime();
   const grossMinutes = Math.max(0, Math.round((endMs - startMs) / MIN));
-  const breakMinutes = Math.min(Math.max(0, Math.trunc(seg.breakMinutes)), grossMinutes);
+  const windows = nightWindows(jstDateOf(seg.startAt), jstDateOf(seg.endAt));
 
   let nightGross = 0;
-  const startDay = jstDateOf(seg.startAt);
-  const endDay = jstDateOf(seg.endAt);
-  for (const day of eachDate(addDays(startDay, -1), endDay)) {
-    const base = parseJst(day, "00:00").getTime();
-    const windows: [number, number][] = [
-      [base, base + NIGHT_END_MIN * MIN],
-      [base + NIGHT_START_MIN * MIN, base + DAY_MIN * MIN],
-    ];
-    for (const [ws, we] of windows) {
-      const overlap = Math.min(endMs, we) - Math.max(startMs, ws);
-      if (overlap > 0) nightGross += Math.round(overlap / MIN);
-    }
+  for (const [ws, we] of windows) {
+    const o = overlapMs(startMs, endMs, ws, we);
+    if (o > 0) nightGross += Math.round(o / MIN);
   }
 
+  if (seg.breaks) {
+    const merged = mergeBreaks(seg.breaks, startMs, endMs);
+    const breakMs = merged.reduce((s, [a, b]) => s + (b - a), 0);
+    let nightBreakMs = 0;
+    for (const [a, b] of merged) for (const [ws, we] of windows) nightBreakMs += overlapMs(a, b, ws, we);
+    const breakMinutes = Math.min(Math.round(breakMs / MIN), grossMinutes);
+    const workMinutes = grossMinutes - breakMinutes;
+    const nightMinutes = Math.min(workMinutes, Math.max(0, nightGross - Math.round(nightBreakMs / MIN)));
+    return { grossMinutes, workMinutes, nightMinutes, breakPositionAssumed: false };
+  }
+
+  const breakMinutes = Math.min(Math.max(0, Math.trunc(seg.breakMinutes)), grossMinutes);
   const dayGross = grossMinutes - nightGross;
   const breakFromDay = Math.min(breakMinutes, dayGross);
   const nightMinutes = Math.max(0, nightGross - (breakMinutes - breakFromDay));
-  return { grossMinutes, workMinutes: grossMinutes - breakMinutes, nightMinutes };
+  // 割り振りの影響が出るのは、休憩があり、かつ深夜帯と通常帯の両方に勤務がある場合だけ
+  const assumed = breakMinutes > 0 && nightGross > 0 && dayGross > 0;
+  return { grossMinutes, workMinutes: grossMinutes - breakMinutes, nightMinutes, breakPositionAssumed: assumed };
 }
 
-export type DayWork = { workDate: string; workMinutes: number; nightMinutes: number; overtimeMinutes: number };
+export type DayTotal = { workDate: string; workMinutes: number; nightMinutes: number };
 
-/** 同じ暦日の勤務(店舗応援を含む)を本人単位で合算し、1日8時間超を時間外とする */
-export function summarizeDays(
-  entries: { workDate: string; workMinutes: number; nightMinutes: number }[]
-): DayWork[] {
+/** 同じ暦日の勤務(店舗応援を含む)を本人単位で合算する。時間外の判定は payEngine が行う */
+export function sumByDate(entries: DayTotal[]): DayTotal[] {
   const byDate = new Map<string, { work: number; night: number }>();
   for (const e of entries) {
     const cur = byDate.get(e.workDate) ?? { work: 0, night: 0 };
@@ -137,10 +184,10 @@ export function summarizeDays(
   }
   return [...byDate.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([workDate, v]) => ({
-      workDate,
-      workMinutes: v.work,
-      nightMinutes: v.night,
-      overtimeMinutes: Math.max(0, v.work - DAILY_REGULAR_MINUTES),
-    }));
+    .map(([workDate, v]) => ({ workDate, workMinutes: v.work, nightMinutes: v.night }));
+}
+
+/** date を含む週の起算日(startDay: 0=日 ... 6=土) */
+export function weekStartOf(date: string, startDay: number): string {
+  return addDays(date, -((weekdayOf(date) - startDay + 7) % 7));
 }

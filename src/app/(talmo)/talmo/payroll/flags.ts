@@ -7,4 +7,7 @@ export const FLAG_LABELS: Record<string, string> = {
   deduction_exceeds_payment: "控除が総支給額を超過",
   bank_missing: "振込先が未登録",
   no_attendance: "承認済み勤怠なし(0円)",
+  pay_rule_missing: "給与計算ルールが未設定",
+  overtime_target_unset: "固定残業代の時間外実績額が未承認",
+  break_position_unknown: "休憩の時間帯が不明(通常時間帯から控除)",
 };

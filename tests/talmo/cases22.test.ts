@@ -245,8 +245,10 @@ describe("C13 日またぎ・深夜勤務の時間保持", () => {
     expect(board.rows).toHaveLength(1);
     expect(board.rows[0]).toMatchObject({ workDate: "2026-12-05", overnight: true, breakMinutes: 59, issues: [] });
     expect(board.rows[0].workMinutes).toBe(540 - 59);
-    // 休憩は通常時間帯(20:00-22:00の120分)から差し引くため、深夜は420分のまま
-    expect(board.rows[0].nightMinutes).toBe(420);
+    // 原本T01: 休憩の時間帯そのものを差し引く。23:00-23:59の休憩は深夜帯内なので、深夜は420-59=361分
+    // (旧候補は「休憩は通常時間帯から先に差し引く」として420分としていたが、原本T01(深夜210分)と不一致のため是正)
+    expect(board.rows[0].nightMinutes).toBe(361);
+    expect(board.rows[0].breakPositionAssumed).toBe(false);
     await att.closeAttendance(db, w.mgr1, { storeId: w.d.store1.id, periodStart: "2026-12-01", periodEnd: "2026-12-31" });
     const rec = await db.attendanceRecord.findFirstOrThrow({});
     expect(rec.workDate).toBe("2026-12-05");
@@ -268,8 +270,9 @@ describe("C14 店舗応援を法人内で本人に集約", () => {
     const lines = run.lines.filter((l) => l.employeeId === w.d.emp1.id);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ workMinutes: 600, overtimeMinutes: 120, workDays: 1 });
-    // 1200円: 通常480分=9,600 + 時間外120分×1.25=3,000 + 通勤3,000
-    expect(lines[0]).toMatchObject({ baseSalary: 9600, overtimeAllowance: 3000, totalPayment: 15600 });
+    // 1200円(原本の内訳): 基本賃金=全実働600分×1200円/60=12,000 + 時間外割増25%=120分分の600 + 通勤3,000 = 15,600
+    // (旧候補は基本9,600+時間外3,000(1.25倍込み)だった。総額は同じ15,600円)
+    expect(lines[0]).toMatchObject({ baseSalary: 12000, overtimeAllowance: 600, totalPayment: 15600 });
   });
 });
 
