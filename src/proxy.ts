@@ -25,8 +25,12 @@ export async function proxy(request: NextRequest) {
   const session = await decryptSession(token);
 
   if (!session) {
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: "認証が必要です" }, { status: 401 });
+    }
+
     const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("next", pathname);
+    loginUrl.searchParams.set("next", pathname + request.nextUrl.search);
     return NextResponse.redirect(loginUrl);
   }
 
