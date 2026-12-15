@@ -5,9 +5,19 @@
 
 export const TARGET_MONTH_COOKIE = "mor_target_month";
 
+const MONTH_PATTERN = /^(\d{4})-(\d{2})$/;
+
 export function currentMonth(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+export function isValidTargetMonth(value: string | undefined | null): value is string {
+  if (!value) return false;
+  const match = MONTH_PATTERN.exec(value);
+  if (!match) return false;
+  const month = Number(match[2]);
+  return month >= 1 && month <= 12;
 }
 
 /**
@@ -19,6 +29,7 @@ export function currentMonth(): string {
  */
 export function rememberTargetMonth(month: string) {
   if (typeof document === "undefined") return;
+  if (!isValidTargetMonth(month)) return;
   const maxAgeSeconds = 60 * 60 * 24 * 180; // 180日
   document.cookie = `${TARGET_MONTH_COOKIE}=${month}; path=/; max-age=${maxAgeSeconds}; samesite=lax`;
 }

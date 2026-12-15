@@ -3,7 +3,15 @@ import { cn } from "@/lib/utils";
 
 function Table({ className, ...props }: React.ComponentProps<"table">) {
   return (
-    <div className="relative w-full overflow-x-auto">
+    <div
+      className="relative w-full overflow-x-auto"
+      tabIndex={0}
+      role="region"
+      aria-label="表。狭い画面では横方向にスクロールできます"
+    >
+      <p className="border-b border-border bg-secondary/50 px-3 py-1.5 text-[11px] text-muted-foreground md:hidden">
+        ← 表は左右にスクロールできます →
+      </p>
       <table className={cn("w-full caption-bottom text-sm", className)} {...props} />
     </div>
   );

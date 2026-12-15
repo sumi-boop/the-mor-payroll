@@ -1,7 +1,5 @@
 import { cookies } from "next/headers";
-import { TARGET_MONTH_COOKIE, currentMonth } from "./targetMonth";
-
-const MONTH_PATTERN = /^\d{4}-\d{2}$/;
+import { TARGET_MONTH_COOKIE, currentMonth, isValidTargetMonth } from "./targetMonth";
 
 /**
  * 対象年月の解決ルール(優先順):
@@ -14,10 +12,10 @@ const MONTH_PATTERN = /^\d{4}-\d{2}$/;
  * targetMonth.ts の rememberTargetMonth() でCookieを更新する。
  */
 export async function resolveTargetMonth(explicitMonth?: string): Promise<string> {
-  if (explicitMonth) return explicitMonth;
+  if (isValidTargetMonth(explicitMonth)) return explicitMonth;
   const store = await cookies();
   const cookieMonth = store.get(TARGET_MONTH_COOKIE)?.value;
-  if (cookieMonth && MONTH_PATTERN.test(cookieMonth)) {
+  if (isValidTargetMonth(cookieMonth)) {
     return cookieMonth;
   }
   return currentMonth();

@@ -79,8 +79,8 @@ git push -u origin main
 
 | キー | 値 |
 | --- | --- |
-| `ADMIN_LOGIN_ID` | `hotmor` |
-| `ADMIN_PASSWORD` | `hotmor818` |
+| `ADMIN_LOGIN_ID` | 任意の管理者ID（Gitや文書に記録しない） |
+| `ADMIN_PASSWORD` | 12文字以上の強い初期パスワード（Gitや文書に記録しない） |
 
 保存すると自動的に再デプロイが始まります(数分かかります)。
 
@@ -89,7 +89,7 @@ git push -u origin main
 ## 5. 動作確認する
 
 1. Renderのサービス画面上部に表示されているURL(`https://the-mor-payroll-xxxx.onrender.com` のような形式)をクリック
-2. ログイン画面が表示されたら、`hotmor` / `hotmor818` でログインする
+2. ログイン画面が表示されたら、Renderの環境変数に設定した管理者IDと初期パスワードでログインする
 3. ダッシュボードが表示されれば成功です
 
 このURLを、アクセスしてほしい社内の方だけに共有してください。アプリ自体にログイン機能があるため、ID・パスワードを知らない人はログインできません。

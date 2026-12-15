@@ -25,7 +25,7 @@ export default async function HistoryPage() {
       take: 30,
     }),
     prisma.auditLog.findMany({
-      where: { action: { in: ["payroll_confirm", "payroll_unconfirm", "csv_import"] } },
+      where: { action: { in: ["payroll_confirm", "payroll_unconfirm", "csv_import", "password_change"] } },
       include: { user: true },
       orderBy: { createdAt: "desc" },
       take: 50,
@@ -166,6 +166,7 @@ function actionLabel(action: string): string {
     payroll_confirm: "給与明細確定",
     payroll_unconfirm: "確定解除",
     csv_import: "CSV取込",
+    password_change: "パスワード変更",
   };
   return labels[action] ?? action;
 }

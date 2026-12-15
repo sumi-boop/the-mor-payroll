@@ -1,14 +1,21 @@
 import Link from "next/link";
+import { ArrowRight, CheckCircle2, CircleAlert, CircleDashed } from "lucide-react";
 import { prisma } from "@/lib/db";
 import { calcTotalDeduction, calcNetPayment, evaluateWarnings, hasBlockingErrors } from "@/lib/payroll/calc";
 import { formatYen, formatMonth, formatDateJp } from "@/lib/format";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { resolveTargetMonth } from "@/lib/targetMonth.server";
+import { TargetMonthForm } from "../target-month-form";
 
-function currentMonth() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-}
+type WorkflowStatus = "not-started" | "needs-attention" | "complete";
+
+type WorkflowStep = {
+  title: string;
+  description: string;
+  status: WorkflowStatus;
+  href: string;
+  action: string;
+};
 
 export default async function DashboardPage({
   searchParams,
@@ -16,9 +23,9 @@ export default async function DashboardPage({
   searchParams: Promise<{ month?: string }>;
 }) {
   const sp = await searchParams;
-  const targetMonth = sp.month ?? currentMonth();
+  const targetMonth = await resolveTargetMonth(sp.month);
 
-  const [records, deductions, recentPdfs] = await Promise.all([
+  const [records, deductions, recentPdfs, activeEmployees] = await Promise.all([
     prisma.payrollRecord.findMany({
       where: { targetMonth },
       include: { employee: true },
@@ -29,6 +36,10 @@ export default async function DashboardPage({
       include: { employee: true },
       orderBy: { pdfGeneratedAt: "desc" },
       take: 5,
+    }),
+    prisma.employee.findMany({
+      where: { status: "active" },
+      select: { id: true },
     }),
   ]);
 
@@ -79,6 +90,98 @@ export default async function DashboardPage({
     if (hasBlockingErrors(warnings)) errorCount++;
   }
 
+  const confirmedCount = records.filter((record) => record.isConfirmed).length;
+  const activeEmployeeIds = new Set(activeEmployees.map((employee) => employee.id));
+  const activeEmployeesWithPayroll = records.filter((record) => activeEmployeeIds.has(record.employeeId)).length;
+  const pdfCount = records.filter((record) => record.isConfirmed && record.pdfGeneratedAt).length;
+  const recordsWithConfirmedDeductions = records.filter((record) => {
+    if (record.isConfirmed) return true;
+    const deduction = deductionMap.get(record.employeeId);
+    return Boolean(
+      deduction?.residentTaxConfirmed &&
+        deduction.socialInsuranceConfirmed &&
+        deduction.incomeTaxConfirmed
+    );
+  }).length;
+  const missingBankInfoCount = records.filter(
+    (record) => record.isConfirmed && !record.employee.bankInfo?.trim()
+  ).length;
+
+  const workflow: WorkflowStep[] = [
+    {
+      title: "従業員情報を確認",
+      description:
+        activeEmployees.length === 0
+          ? "給与対象の従業員がまだ登録されていません。"
+          : `在籍中の従業員は${activeEmployees.length}名です。`,
+      status: activeEmployees.length > 0 ? "complete" : "not-started",
+      href: "/employees",
+      action: activeEmployees.length > 0 ? "従業員マスタを確認" : "従業員を登録",
+    },
+    {
+      title: "勤怠・支給データを入力",
+      description:
+        records.length === 0
+          ? "CSV取込または正社員給与入力が必要です。"
+          : `${activeEmployeesWithPayroll}/${activeEmployees.length}名の在籍者を入力済みです。`,
+      status:
+        records.length === 0
+          ? "not-started"
+          : activeEmployees.length > 0 && activeEmployeesWithPayroll === activeEmployees.length
+            ? "complete"
+            : "needs-attention",
+      href: `/import?month=${targetMonth}`,
+      action: records.length === 0 ? "給与データを入力" : "取込内容を確認",
+    },
+    {
+      title: "月別控除を入力・確認",
+      description:
+        records.length === 0
+          ? "給与データ入力後に控除を設定します。"
+          : `${recordsWithConfirmedDeductions}/${records.length}名の控除確認が完了しています。`,
+      status:
+        records.length === 0
+          ? "not-started"
+          : recordsWithConfirmedDeductions === records.length
+            ? "complete"
+            : "needs-attention",
+      href: `/deductions?month=${targetMonth}`,
+      action: "控除を確認",
+    },
+    {
+      title: "給与明細を確認・確定",
+      description:
+        records.length === 0
+          ? "給与データが入力されると確認できます。"
+          : `${confirmedCount}/${records.length}名を確定済みです。`,
+      status:
+        records.length === 0
+          ? "not-started"
+          : confirmedCount === records.length
+            ? "complete"
+            : "needs-attention",
+      href: `/payroll?month=${targetMonth}`,
+      action: confirmedCount === records.length && records.length > 0 ? "確定内容を確認" : "給与明細を確認",
+    },
+    {
+      title: "PDF作成・振込先確認",
+      description:
+        confirmedCount === 0
+          ? "明細の確定後にPDFと振込先を確認します。"
+          : `${pdfCount}/${confirmedCount}名のPDFを作成済み${missingBankInfoCount ? `・振込先未登録${missingBankInfoCount}名` : ""}です。`,
+      status:
+        confirmedCount === 0
+          ? "not-started"
+          : pdfCount === confirmedCount && missingBankInfoCount === 0
+            ? "complete"
+            : "needs-attention",
+      href: `/payroll/transfer-list?month=${targetMonth}`,
+      action: "PDF・振込先を確認",
+    },
+  ];
+
+  const nextStep = workflow.find((step) => step.status !== "complete") ?? workflow[4];
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -86,22 +189,35 @@ export default async function DashboardPage({
           <h1 className="text-xl font-bold text-navy">ダッシュボード</h1>
           <p className="text-sm text-muted-foreground">{formatMonth(targetMonth)}の状況</p>
         </div>
-        <form className="flex items-end gap-2">
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-medium">対象年月</label>
-            <Input type="month" name="month" defaultValue={targetMonth} className="w-48" />
-          </div>
-          <button
-            type="submit"
-            className="h-10 rounded-md border border-border bg-card px-4 text-sm hover:bg-secondary"
-          >
-            表示
-          </button>
-        </form>
+        <TargetMonthForm targetMonth={targetMonth} />
       </div>
 
+      <section aria-labelledby="monthly-workflow-title" className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 id="monthly-workflow-title" className="text-lg font-bold text-navy">
+              今月の給与処理
+            </h2>
+            <p className="text-sm text-muted-foreground">上から順に進めると給与処理が完了します。</p>
+          </div>
+          <Link
+            href={nextStep.href}
+            className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            次にすること: {nextStep.action}
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          {workflow.map((step, index) => (
+            <WorkflowCard key={step.title} step={step} index={index + 1} />
+          ))}
+        </div>
+      </section>
+
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-        <StatCard label="従業員数" value={`${records.length}人`} />
+        <StatCard label="在籍従業員数" value={`${activeEmployees.length}人`} />
+        <StatCard label="給与データ入力済み" value={`${activeEmployeesWithPayroll}人`} />
         <StatCard label="総支給額" value={formatYen(totalPayment)} variant="result" />
         <StatCard label="控除合計" value={formatYen(totalDeduction)} variant="result" />
         <StatCard label="差引支給額合計" value={formatYen(netPayment)} variant="result" />
@@ -110,7 +226,7 @@ export default async function DashboardPage({
       </div>
 
       <div className="flex flex-wrap gap-3">
-        <Link href="/import" className="text-sm text-primary underline">
+        <Link href={`/import?month=${targetMonth}`} className="text-sm text-primary underline">
           CSV取込へ →
         </Link>
         <Link href={`/payroll?month=${targetMonth}`} className="text-sm text-primary underline">
@@ -145,6 +261,37 @@ export default async function DashboardPage({
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+function WorkflowCard({ step, index }: { step: WorkflowStep; index: number }) {
+  const statusLabel =
+    step.status === "complete" ? "完了" : step.status === "needs-attention" ? "要確認" : "未着手";
+  const statusClass =
+    step.status === "complete"
+      ? "border-result-field-border bg-result-field"
+      : step.status === "needs-attention"
+        ? "border-warn-field-border bg-warn-field"
+        : "border-border bg-card";
+  const Icon =
+    step.status === "complete" ? CheckCircle2 : step.status === "needs-attention" ? CircleAlert : CircleDashed;
+
+  return (
+    <Link href={step.href} className={`group flex min-h-44 flex-col rounded-lg border p-4 transition-shadow hover:shadow-md ${statusClass}`}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-muted-foreground">STEP {index}</span>
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-navy">
+          <Icon className="h-4 w-4" aria-hidden="true" />
+          {statusLabel}
+        </span>
+      </div>
+      <h3 className="mt-3 font-semibold text-navy">{step.title}</h3>
+      <p className="mt-2 flex-1 text-xs leading-5 text-muted-foreground">{step.description}</p>
+      <span className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-primary group-hover:underline">
+        {step.action}
+        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+      </span>
+    </Link>
   );
 }
 

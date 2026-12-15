@@ -3,7 +3,7 @@
  * 実行: npm run db:seed
  *
  * 環境変数 ADMIN_LOGIN_ID / ADMIN_PASSWORD が指定されていればそれを使用し、
- * 指定がなければ既定値(admin / ChangeMe123!)を使用する。
+ * ローカル開発で指定がなければ既定値を使用する。本番環境では両方必須。
  * 本番運用前に必ずパスワードを変更すること。
  */
 import "dotenv/config";
@@ -22,6 +22,13 @@ function resolveDbUrl(): string {
 async function main() {
   const adapter = new PrismaBetterSQLite3({ url: resolveDbUrl() });
   const prisma = new PrismaClient({ adapter });
+
+  if (
+    (process.env.NODE_ENV === "production" || process.env.RENDER === "true") &&
+    (!process.env.ADMIN_LOGIN_ID || !process.env.ADMIN_PASSWORD)
+  ) {
+    throw new Error("本番環境では ADMIN_LOGIN_ID と ADMIN_PASSWORD の設定が必須です。");
+  }
 
   const loginId = process.env.ADMIN_LOGIN_ID ?? "admin";
   const password = process.env.ADMIN_PASSWORD ?? "ChangeMe123!";

@@ -1,6 +1,14 @@
 import { ImportWizard } from "./import-wizard";
+import { resolveTargetMonth } from "@/lib/targetMonth.server";
 
-export default function ImportPage() {
+export default async function ImportPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ month?: string }>;
+}) {
+  const sp = await searchParams;
+  const targetMonth = await resolveTargetMonth(sp.month);
+
   return (
     <div className="flex flex-col gap-4">
       <div>
@@ -9,7 +17,7 @@ export default function ImportPage() {
           人件費CSVをアップロードして、従業員ごとの勤怠・支給データを取り込みます。
         </p>
       </div>
-      <ImportWizard />
+      <ImportWizard initialMonth={targetMonth} />
     </div>
   );
 }

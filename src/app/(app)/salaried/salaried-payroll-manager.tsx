@@ -49,6 +49,7 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
   const [savingAll, setSavingAll] = useState(false);
   const [statusById, setStatusById] = useState<Record<string, Status>>({});
   const [saveAllStatus, setSaveAllStatus] = useState<Status | null>(null);
+  const [dirtyIds, setDirtyIds] = useState<Set<string>>(new Set());
 
   async function load() {
     setLoading(true);
@@ -71,6 +72,7 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
     setPayDate(foundPayDate);
     setStatusById({});
     setSaveAllStatus(null);
+    setDirtyIds(new Set());
     setLoading(false);
   }
 
@@ -81,13 +83,26 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetMonth]);
 
+  useEffect(() => {
+    function warnBeforeUnload(event: BeforeUnloadEvent) {
+      if (dirtyIds.size === 0) return;
+      event.preventDefault();
+    }
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [dirtyIds]);
+
   function handleMonthChange(month: string) {
+    if (dirtyIds.size > 0 && !window.confirm("未保存の変更があります。保存せずに対象年月を変更しますか？")) {
+      return;
+    }
     rememberTargetMonth(month);
     router.push(`/salaried?month=${month}`);
   }
 
   function updateRow(employeeId: string, patch: Partial<Row>) {
     setRows((prev) => ({ ...prev, [employeeId]: { ...prev[employeeId], ...patch } }));
+    setDirtyIds((prev) => new Set(prev).add(employeeId));
   }
 
   async function saveOne(employeeId: string): Promise<boolean> {
@@ -126,6 +141,11 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
       )
     );
     setStatusById((prev) => ({ ...prev, [employeeId]: { message: "保存しました", tone: "ok" } }));
+    setDirtyIds((prev) => {
+      const next = new Set(prev);
+      next.delete(employeeId);
+      return next;
+    });
     return true;
   }
 
@@ -160,7 +180,7 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
     let success = 0;
     let failed = 0;
     for (const item of items) {
-      if (item.isConfirmed) continue;
+      if (item.isConfirmed || !dirtyIds.has(item.employeeId)) continue;
       try {
         const ok = await saveOne(item.employeeId);
         if (ok) success++;
@@ -183,27 +203,32 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="grid grid-cols-1 items-end gap-3 sm:flex sm:flex-wrap">
         <div className="flex flex-col gap-1.5">
-          <label className="text-sm font-medium">対象年月</label>
+          <label htmlFor="salaried-target-month" className="text-sm font-medium">対象年月</label>
           <Input
+            id="salaried-target-month"
             type="month"
             value={targetMonth}
             onChange={(e) => handleMonthChange(e.target.value)}
-            className="w-48"
+            className="w-full sm:w-48"
           />
         </div>
         <div className="flex flex-col gap-1.5">
-          <label className="text-sm font-medium">支給日</label>
+          <label htmlFor="salaried-pay-date" className="text-sm font-medium">支給日</label>
           <Input
+            id="salaried-pay-date"
             type="date"
             value={payDate}
-            onChange={(e) => setPayDate(e.target.value)}
-            className="w-48"
+            onChange={(e) => {
+              setPayDate(e.target.value);
+              setDirtyIds(new Set(items.filter((item) => !item.isConfirmed).map((item) => item.employeeId)));
+            }}
+            className="w-full sm:w-48"
           />
         </div>
-        <Button onClick={handleSaveAll} disabled={busy || items.length === 0}>
-          {savingAll ? "全員分を保存中..." : "全員分を保存"}
+        <Button className="w-full sm:w-auto" onClick={handleSaveAll} disabled={busy || items.length === 0 || dirtyIds.size === 0}>
+          {savingAll ? "変更を保存中..." : `変更を保存${dirtyIds.size ? ` (${dirtyIds.size}件)` : ""}`}
         </Button>
       </div>
       {saveAllStatus && (
@@ -212,11 +237,11 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
         </p>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <Table>
+      <div className="rounded-lg border border-border bg-card">
+        <Table className="min-w-[900px]">
           <TableHeader>
             <TableRow>
-              <TableHead>氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
               <TableHead>出勤日数</TableHead>
               <TableHead>基本給</TableHead>
               <TableHead>通勤手当</TableHead>
@@ -241,7 +266,10 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
                 const status = statusById[item.employeeId];
                 return (
                   <TableRow key={item.employeeId} className={item.isConfirmed ? "bg-result-field" : undefined}>
-                    <TableCell className="font-medium">{item.name}</TableCell>
+                    <TableCell className="sticky left-0 bg-card font-medium">
+                      {item.name}
+                      {dirtyIds.has(item.employeeId) && <Badge variant="warn" className="ml-1">未保存</Badge>}
+                    </TableCell>
                     <TableCell>
                       <Input
                         type="number"
@@ -321,9 +349,9 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
                       <Button
                         size="sm"
                         onClick={() => handleSave(item.employeeId)}
-                        disabled={busy || item.isConfirmed}
+                        disabled={busy || item.isConfirmed || !dirtyIds.has(item.employeeId)}
                       >
-                        {savingId === item.employeeId ? "保存中" : "保存"}
+                        {savingId === item.employeeId ? "保存中" : dirtyIds.has(item.employeeId) ? "保存" : "保存済み"}
                       </Button>
                     </TableCell>
                   </TableRow>

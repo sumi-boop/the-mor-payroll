@@ -16,14 +16,8 @@ export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   if (isPublicPath(pathname)) {
-    // ログイン済みならログイン画面から一覧へ
-    if (pathname === "/login") {
-      const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
-      const session = await decryptSession(token);
-      if (session) {
-        return NextResponse.redirect(new URL("/dashboard", request.url));
-      }
-    }
+    // パスワード変更後など、署名は有効でも認証情報が失効したCookieを持つ場合がある。
+    // /login は常に表示可能にし、新しいログインでCookieを更新できるようにする。
     return NextResponse.next();
   }
 

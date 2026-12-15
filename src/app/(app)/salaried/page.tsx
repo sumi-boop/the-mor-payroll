@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { SalariedPayrollManager } from "./salaried-payroll-manager";
+import { EmptyState } from "@/components/empty-state";
 
 export default async function SalariedPayrollPage({
   searchParams,
@@ -24,9 +25,11 @@ export default async function SalariedPayrollPage({
         </p>
       </div>
       {employees.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          雇用形態が「正社員」の従業員がまだ登録されていません。従業員マスタで雇用形態を「正社員」に設定してください。
-        </p>
+        <EmptyState
+          title="正社員が登録されていません"
+          description="従業員マスタで対象者の雇用形態を「正社員」に設定すると、ここで給与を入力できます。"
+          actions={[{ href: "/employees", label: "従業員マスタを開く" }]}
+        />
       ) : (
         <SalariedPayrollManager targetMonth={targetMonth} />
       )}

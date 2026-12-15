@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/table";
 import { formatYen, formatMonth } from "@/lib/format";
 import { rememberTargetMonth } from "@/lib/targetMonth";
+import { EmptyState } from "@/components/empty-state";
 
 type Warning = { code: string; message: string; severity: "error" | "warning" };
 
@@ -71,6 +72,7 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Item | null>(null);
+  const [unconfirmTarget, setUnconfirmTarget] = useState<Item | null>(null);
 
   async function load() {
     setLoading(true);
@@ -145,12 +147,21 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
   async function doUnconfirm(recordId: string) {
     setBusy(true);
     try {
-      await fetch("/api/payroll/unconfirm", {
+      const res = await fetch("/api/payroll/unconfirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ recordId }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMessage(data.error ?? "確定解除に失敗しました");
+        return;
+      }
+      setMessage("確定を解除しました。内容を確認し、必要に応じて再確定してください。");
+      setUnconfirmTarget(null);
       await load();
+    } catch {
+      setMessage("通信エラーのため確定解除できませんでした");
     } finally {
       setBusy(false);
     }
@@ -215,10 +226,11 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div className="flex flex-col gap-1.5">
-          <label className="text-sm font-medium">対象年月</label>
+          <label htmlFor="payroll-target-month" className="text-sm font-medium">対象年月</label>
           <Input
+            id="payroll-target-month"
             type="month"
             value={targetMonth}
             onChange={(e) => {
@@ -226,10 +238,10 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
               rememberTargetMonth(e.target.value);
               router.replace(`/payroll?month=${e.target.value}`);
             }}
-            className="w-48"
+            className="w-full sm:w-48"
           />
         </div>
-        <div className="flex gap-2">
+        <div className="grid w-full grid-cols-1 gap-2 sm:w-auto sm:grid-cols-2">
           <Button
             variant="outline"
             disabled={selected.size === 0}
@@ -262,8 +274,18 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
         <div className="rounded-md border border-border bg-secondary p-3 text-sm">{message}</div>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <Table>
+      {!loading && items.length === 0 ? (
+        <EmptyState
+          title="この月の給与データがありません"
+          description="アルバイト等はCSV取込、正社員は正社員給与入力から勤怠・支給データを登録してください。"
+          actions={[
+            { href: `/import?month=${targetMonth}`, label: "CSVを取り込む" },
+            { href: `/salaried?month=${targetMonth}`, label: "正社員給与を入力", variant: "outline" },
+          ]}
+        />
+      ) : (
+      <div className="rounded-lg border border-border bg-card">
+        <Table className="min-w-[760px]">
           <TableHeader>
             <TableRow>
               <TableHead>
@@ -286,13 +308,6 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
               <TableRow>
                 <TableCell colSpan={8} className="py-8 text-center text-muted-foreground">
                   読み込み中...
-                </TableCell>
-              </TableRow>
-            )}
-            {!loading && items.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={8} className="py-8 text-center text-muted-foreground">
-                  この月のデータがありません。CSV取込を行ってください。
                 </TableCell>
               </TableRow>
             )}
@@ -352,7 +367,7 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
                             size="sm"
                             variant="ghost"
                             disabled={busy}
-                            onClick={() => doUnconfirm(item.record.id)}
+                            onClick={() => setUnconfirmTarget(item)}
                           >
                             確定解除
                           </Button>
@@ -379,6 +394,7 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
           </TableBody>
         </Table>
       </div>
+      )}
 
       <Dialog open={confirmDialogOpen} onOpenChange={setConfirmDialogOpen}>
         <DialogContent>
@@ -447,6 +463,30 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
               onClick={() => deleteTarget && doDelete(deleteTarget.record.id)}
             >
               {busy ? "削除中..." : "削除する"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!unconfirmTarget} onOpenChange={(open) => !open && setUnconfirmTarget(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>給与明細の確定解除</DialogTitle>
+            <DialogDescription>
+              {unconfirmTarget?.record.employee.name}さんの{formatMonth(targetMonth)}分の確定を解除します。
+              解除後は控除・支給額を再確認し、給与明細をもう一度確定してください。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setUnconfirmTarget(null)}>
+              キャンセル
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={busy}
+              onClick={() => unconfirmTarget && doUnconfirm(unconfirmTarget.record.id)}
+            >
+              {busy ? "解除中..." : "確定を解除する"}
             </Button>
           </DialogFooter>
         </DialogContent>

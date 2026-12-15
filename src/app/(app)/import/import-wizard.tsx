@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/select";
 import { formatYen, formatMonth } from "@/lib/format";
 import { formatMinutesAsHM } from "@/lib/csv/parseValue";
+import { rememberTargetMonth } from "@/lib/targetMonth";
 
 type Candidate = { id: string; name: string; status: string };
 
@@ -67,14 +68,9 @@ type PreviewResponse = {
   rows: PreviewRow[];
 };
 
-function todayMonth() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-}
-
-export function ImportWizard() {
+export function ImportWizard({ initialMonth }: { initialMonth: string }) {
   const [file, setFile] = useState<File | null>(null);
-  const [targetMonth, setTargetMonth] = useState(todayMonth());
+  const [targetMonth, setTargetMonth] = useState(initialMonth);
   const [payDate, setPayDate] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -212,16 +208,20 @@ export function ImportWizard() {
       <div className="rounded-lg border border-border bg-card p-5">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <Label>対象年月</Label>
+            <Label htmlFor="import-target-month">対象年月</Label>
             <Input
+              id="import-target-month"
               type="month"
               value={targetMonth}
-              onChange={(e) => setTargetMonth(e.target.value)}
+              onChange={(e) => {
+                setTargetMonth(e.target.value);
+                rememberTargetMonth(e.target.value);
+              }}
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <Label>支給日</Label>
-            <Input type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} />
+            <Label htmlFor="import-pay-date">支給日</Label>
+            <Input id="import-pay-date" type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} />
           </div>
         </div>
 
@@ -297,8 +297,8 @@ export function ImportWizard() {
             )}
           </div>
 
-          <div className="overflow-x-auto rounded-lg border border-border bg-card">
-            <Table>
+          <div className="rounded-lg border border-border bg-card">
+            <Table className="min-w-[980px]">
               <TableHeader>
                 <TableRow>
                   <TableHead>#</TableHead>
@@ -405,7 +405,7 @@ export function ImportWizard() {
                   <> / 確定済みのため反映できなかったもの {commitResult.conflicts}件(確定解除が必要です)</>
                 )}
                 <div className="mt-2">
-                  <a href="/payroll" className="underline text-primary">
+                  <a href={`/payroll?month=${preview.targetMonth ?? targetMonth}`} className="underline text-primary">
                     給与計算確認画面で確認する →
                   </a>
                 </div>

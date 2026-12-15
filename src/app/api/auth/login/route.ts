@@ -3,7 +3,7 @@ import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { verifyPassword } from "@/lib/auth/password";
-import { createSession } from "@/lib/auth/session";
+import { createSession, credentialFingerprint } from "@/lib/auth/session";
 import { recordAuditLog } from "@/lib/audit";
 
 const LoginSchema = z.object({
@@ -51,6 +51,7 @@ export async function POST(request: NextRequest) {
     loginId: user.loginId,
     name: user.name,
     role: user.role,
+    credentialVersion: await credentialFingerprint(user.passwordHash),
   });
 
   await recordAuditLog({

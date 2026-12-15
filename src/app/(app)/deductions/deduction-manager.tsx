@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -122,12 +122,32 @@ export function DeductionManager({
   const [saveAllMessage, setSaveAllMessage] = useState<string | null>(null);
   const [estimatingAll, setEstimatingAll] = useState(false);
   const [estimateAllMessage, setEstimateAllMessage] = useState<string | null>(null);
+  const [dirtyIds, setDirtyIds] = useState<Set<string>>(new Set());
 
   const anyRowBusy = savingId !== null || estimating !== null || savingAll || estimatingAll;
 
   function updateRow(employeeId: string, patch: Partial<Row>) {
     setRows((prev) => ({ ...prev, [employeeId]: { ...prev[employeeId], ...patch } }));
+    setDirtyIds((prev) => new Set(prev).add(employeeId));
   }
+
+  function markSaved(employeeId: string, row: Row) {
+    setRows((prev) => ({ ...prev, [employeeId]: row }));
+    setDirtyIds((prev) => {
+      const next = new Set(prev);
+      next.delete(employeeId);
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    function warnBeforeUnload(event: BeforeUnloadEvent) {
+      if (dirtyIds.size === 0) return;
+      event.preventDefault();
+    }
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [dirtyIds]);
 
   // 確認チェックボックス(住民税・社保・所得税)は、他の入力項目と違い
   // トグルした瞬間にその行の内容をまるごと保存する。
@@ -151,7 +171,7 @@ export function DeductionManager({
       });
       const data = await res.json();
       if (res.ok) {
-        updateRow(employeeId, data.deduction);
+        markSaved(employeeId, data.deduction);
         setConfirmStatus((prev) => ({ ...prev, [employeeId]: { message: "保存しました", tone: "ok" } }));
       } else {
         setRows((prev) => ({ ...prev, [employeeId]: previousRow }));
@@ -182,8 +202,19 @@ export function DeductionManager({
       });
       const data = await res.json();
       if (res.ok) {
-        updateRow(employeeId, data.deduction);
+        markSaved(employeeId, data.deduction);
+        setConfirmStatus((prev) => ({ ...prev, [employeeId]: { message: "保存しました", tone: "ok" } }));
+      } else {
+        setConfirmStatus((prev) => ({
+          ...prev,
+          [employeeId]: { message: data.error ?? "保存に失敗しました", tone: "error" },
+        }));
       }
+    } catch {
+      setConfirmStatus((prev) => ({
+        ...prev,
+        [employeeId]: { message: "通信エラーのため保存できませんでした", tone: "error" },
+      }));
     } finally {
       setSavingId(null);
     }
@@ -207,6 +238,9 @@ export function DeductionManager({
   }
 
   function handleMonthChange(month: string) {
+    if (dirtyIds.size > 0 && !window.confirm("未保存の変更があります。保存せずに対象年月を変更しますか？")) {
+      return;
+    }
     rememberTargetMonth(month);
     router.push(`/deductions?month=${month}`);
   }
@@ -296,11 +330,15 @@ export function DeductionManager({
 
   // 表示中の全従業員の入力内容(金額・確認チェック)を1行ずつまとめて保存する。
   async function handleSaveAll() {
+    if (dirtyIds.size === 0) {
+      setSaveAllMessage("未保存の変更はありません");
+      return;
+    }
     setSavingAll(true);
     setSaveAllMessage(null);
     let success = 0;
     let failed = 0;
-    for (const emp of employees) {
+    for (const emp of employees.filter((employee) => dirtyIds.has(employee.id))) {
       const row = rows[emp.id];
       try {
         const res = await fetch("/api/deductions", {
@@ -310,7 +348,7 @@ export function DeductionManager({
         });
         const data = await res.json();
         if (res.ok) {
-          updateRow(emp.id, data.deduction);
+          markSaved(emp.id, data.deduction);
           success++;
         } else {
           failed++;
@@ -329,24 +367,25 @@ export function DeductionManager({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="grid grid-cols-1 items-end gap-3 sm:flex sm:flex-wrap">
         <div className="flex flex-col gap-1.5">
-          <label className="text-sm font-medium">対象年月</label>
+          <label htmlFor="deductions-target-month" className="text-sm font-medium">対象年月</label>
           <Input
+            id="deductions-target-month"
             type="month"
             value={targetMonth}
             onChange={(e) => handleMonthChange(e.target.value)}
-            className="w-48"
+            className="w-full sm:w-48"
           />
         </div>
-        <Button variant="outline" onClick={handleCopyPrevious} disabled={copying}>
+        <Button className="w-full sm:w-auto" variant="outline" onClick={handleCopyPrevious} disabled={copying}>
           {copying ? "コピー中..." : "前月の控除額をコピー"}
         </Button>
-        <Button variant="outline" onClick={handleEstimateAll} disabled={anyRowBusy || employees.length === 0}>
+        <Button className="w-full sm:w-auto" variant="outline" onClick={handleEstimateAll} disabled={anyRowBusy || employees.length === 0}>
           {estimatingAll ? "全員分を自動計算中..." : "全員分の所得税を自動計算"}
         </Button>
-        <Button onClick={handleSaveAll} disabled={anyRowBusy || employees.length === 0}>
-          {savingAll ? "全員分を保存中..." : "全員分を保存"}
+        <Button className="w-full sm:w-auto" onClick={handleSaveAll} disabled={anyRowBusy || employees.length === 0 || dirtyIds.size === 0}>
+          {savingAll ? "変更を保存中..." : `変更を保存${dirtyIds.size ? ` (${dirtyIds.size}件)` : ""}`}
         </Button>
       </div>
 
@@ -360,10 +399,10 @@ export function DeductionManager({
       )}
 
       <div className="rounded-lg border border-border bg-card">
-        <Table>
+        <Table className="min-w-[1440px]">
           <TableHeader>
             <TableRow>
-              <TableHead className="sticky left-0 bg-secondary">氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
               {FIELD_KEYS.map((key) => (
                 <TableHead key={key}>{FIELD_LABELS[key]}</TableHead>
               ))}
@@ -379,8 +418,11 @@ export function DeductionManager({
               const total = calcTotalDeduction(row);
               return (
                 <TableRow key={emp.id}>
-                  <TableCell className="sticky left-0 bg-card font-medium">
-                    {emp.name}
+                  <TableCell className="sticky left-0 z-10 bg-card font-medium">
+                    <span>{emp.name}</span>
+                    {dirtyIds.has(emp.id) && (
+                      <Badge variant="warn" className="ml-1">未保存</Badge>
+                    )}
                     {emp.socialInsurance && (
                       <Badge variant="outline" className="ml-1">社保</Badge>
                     )}
@@ -483,9 +525,9 @@ export function DeductionManager({
                     <Button
                       size="sm"
                       onClick={() => handleSave(emp.id)}
-                      disabled={savingId === emp.id || savingAll || estimatingAll}
+                      disabled={savingId === emp.id || savingAll || estimatingAll || !dirtyIds.has(emp.id)}
                     >
-                      {savingId === emp.id ? "保存中" : "保存"}
+                      {savingId === emp.id ? "保存中" : dirtyIds.has(emp.id) ? "保存" : "保存済み"}
                     </Button>
                   </TableCell>
                 </TableRow>

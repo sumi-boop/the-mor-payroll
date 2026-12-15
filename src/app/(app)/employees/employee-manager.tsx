@@ -203,10 +203,10 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
         <Button onClick={openNew}>+ 従業員を追加</Button>
       </div>
       <div className="rounded-lg border border-border bg-card">
-        <Table>
+        <Table className="min-w-[900px]">
           <TableHeader>
             <TableRow>
-              <TableHead>氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
               <TableHead>従業員番号</TableHead>
               <TableHead>在籍状況</TableHead>
               <TableHead>雇用形態</TableHead>
@@ -220,7 +220,7 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
           <TableBody>
             {visibleEmployees.map((emp) => (
               <TableRow key={emp.id}>
-                <TableCell className="font-medium">{emp.name}</TableCell>
+                <TableCell className="sticky left-0 z-10 bg-card font-medium">{emp.name}</TableCell>
                 <TableCell>{emp.employeeNumber ?? "-"}</TableCell>
                 <TableCell>
                   <Badge variant={emp.status === "active" ? "success" : "secondary"}>
@@ -257,7 +257,7 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
       </div>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="max-w-2xl px-4 sm:px-6">
           <DialogHeader>
             <DialogTitle>{editingId ? "従業員情報を編集" : "従業員を追加"}</DialogTitle>
           </DialogHeader>
@@ -449,7 +449,7 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
               />
             </Field>
           </div>
-          <DialogFooter>
+          <DialogFooter className="sticky -bottom-6 -mx-4 border-t border-border bg-card px-4 py-4 sm:-mx-6 sm:px-6">
             <Button variant="outline" onClick={() => setOpen(false)}>
               キャンセル
             </Button>

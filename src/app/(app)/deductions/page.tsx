@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { DeductionManager } from "./deduction-manager";
+import { EmptyState } from "@/components/empty-state";
 
 export default async function DeductionsPage({
   searchParams,
@@ -24,16 +25,22 @@ export default async function DeductionsPage({
           住民税・社会保険料・所得税は管理者が確認してから確定してください。
         </p>
       </div>
-      <DeductionManager
-        // targetMonth が変わるたびにコンポーネントを作り直し、
-        // 内部の入力状態(rows)を新しい月のデータで初期化し直す。
-        // key を付けないと、対象年月を切り替えても画面上は前の月の
-        // 入力内容が残ったままになり、手動リロードしないと更新されない。
-        key={targetMonth}
-        targetMonth={targetMonth}
-        employees={employees}
-        deductions={deductions}
-      />
+      {employees.length === 0 ? (
+        <EmptyState
+          title="控除を設定する従業員がいません"
+          description="在籍中の従業員を登録すると、健康保険・所得税・住民税などを月ごとに設定できます。"
+          actions={[{ href: "/employees", label: "従業員を登録" }]}
+        />
+      ) : (
+        <DeductionManager
+          // targetMonth が変わるたびにコンポーネントを作り直し、
+          // 内部の入力状態(rows)を新しい月のデータで初期化し直す。
+          key={targetMonth}
+          targetMonth={targetMonth}
+          employees={employees}
+          deductions={deductions}
+        />
+      )}
     </div>
   );
 }

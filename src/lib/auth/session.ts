@@ -20,7 +20,15 @@ export type SessionPayload = {
   loginId: string;
   name: string;
   role: string;
+  credentialVersion: string;
 };
+
+export async function credentialFingerprint(passwordHash: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(passwordHash));
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
 
 export async function encryptSession(payload: SessionPayload, expiresAt: Date) {
   return new SignJWT({ ...payload })
@@ -42,13 +50,15 @@ export async function decryptSession(
       typeof payload.userId === "string" &&
       typeof payload.loginId === "string" &&
       typeof payload.name === "string" &&
-      typeof payload.role === "string"
+      typeof payload.role === "string" &&
+      typeof payload.credentialVersion === "string"
     ) {
       return {
         userId: payload.userId,
         loginId: payload.loginId,
         name: payload.name,
         role: payload.role,
+        credentialVersion: payload.credentialVersion,
       };
     }
     return null;

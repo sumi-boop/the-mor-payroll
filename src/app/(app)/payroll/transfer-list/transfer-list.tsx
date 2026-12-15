@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/table";
 import { formatYen, formatMonth } from "@/lib/format";
 import { rememberTargetMonth } from "@/lib/targetMonth";
+import { EmptyState } from "@/components/empty-state";
 
 type Row = {
   employeeId: string;
@@ -66,9 +67,14 @@ export function TransferList({
       </div>
 
       {rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          {formatMonth(targetMonth)}に確定済みの給与明細はまだありません。「給与計算確認」画面で明細を確定すると、ここに表示されます。
-        </p>
+        <EmptyState
+          title="確定済みの給与明細がありません"
+          description={`${formatMonth(targetMonth)}の給与明細を確定すると、振込先と差引支給額をここで確認できます。`}
+          actions={[
+            { href: `/payroll?month=${targetMonth}`, label: "給与計算確認へ" },
+            { href: `/import?month=${targetMonth}`, label: "CSV取込へ", variant: "outline" },
+          ]}
+        />
       ) : (
         <>
           {missingBankInfoCount > 0 && (
