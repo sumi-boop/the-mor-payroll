@@ -19,7 +19,7 @@ export const testPrisma = client(need("TALMO_TEST_ADMIN_URL"));
 /** アプリ通常ロール talmo_app。サービス・API・repositoryはこの接続で実行する(RLSが必ず効く)。 */
 export const appPrisma = client(need("TALMO_TEST_APP_URL"), 20);
 
-/** バッチ・移行ロール talmo_batch(BYPASSRLS)。バックアップ/移行相当の権限確認用 */
+/** バッチ・移行ロール talmo_batch(NOBYPASSRLS。検証済みの system コンテキスト内でだけテナント表を読み書きし、legacy表は法人コンテキストの外で使う) */
 export const batchPrisma = client(need("TALMO_TEST_BATCH_URL"), 4);
 
 /** 生のSQL(RLS・権限の直接試験)用。呼び出し側が接続を閉じる */

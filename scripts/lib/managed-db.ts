@@ -1,0 +1,640 @@
+/**
+ * マネージドPostgreSQL(Render等)向けの bootstrap と事後検証。ローカル使い捨て用の scripts/lib/local-db.ts とは別系統。
+ *
+ * 前提(確認済み): 管理ロールは NOSUPERUSER / CREATEROLE / NOBYPASSRLS。BYPASSRLS を持つロールは作れない。
+ * 方針:
+ *  - 既定は計画(読み取り専用トランザクションで現状を調べるだけ)。--apply と強い確認値が揃わない限り何も書かない。
+ *  - DROP / TRUNCATE / DELETE は一切発行しない。想定外の既存テーブルがあれば止まる(空DB か 期待どおり適用済みのDBだけ許可)。
+ *  - パスワードは環境変数からだけ読み、SCRAM-SHA-256 の検証子にしてからSQLへ渡す(平文はサーバに送らない)。出力・ログに出さない。
+ *  - 接続URL全体は出さない(ホスト/DB名だけ)。
+ *  - 既存ロールの属性は ALTER で直さない(BYPASSRLS等の変更はsuperuser限定のため)。逸脱していれば止めて人が判断する。
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { Client } from "pg";
+import { DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, LOOPBACK_HOSTS } from "./local-db";
+
+export const APP_ROLE = "talmo_app";
+export const BATCH_ROLE = "talmo_batch";
+
+export const TENANT_TABLES = [
+  "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
+  "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs",
+  "time_events", "attendance_corrections", "attendance_closes", "attendance_records",
+  "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions",
+  "payroll_runs", "payroll_run_lines", "payroll_outputs", "audit_logs",
+] as const;
+/** 外部キーの親から子の順(読込もこの順) */
+export const LEGACY_TABLES = [
+  "users", "employees", "employee_monthly_deductions", "payroll_imports", "payroll_records", "payroll_snapshots", "audit_logs",
+] as const;
+export const PUBLIC_TABLES = ["companies", ...TENANT_TABLES];
+
+export interface Check {
+  id: string;
+  ok: boolean;
+  detail: string;
+}
+
+// ---------------------------------------------------------------------------
+// 接続先・秘密情報の取り扱い
+// ---------------------------------------------------------------------------
+
+export interface Target {
+  url: URL;
+  host: string;
+  database: string;
+}
+
+/** URLを検証する。ホストとDB名は呼び出し側が明示した期待値と一致しなければ止める(取り違え防止) */
+export function parseTarget(raw: string | undefined, label: string, expect: { host?: string; database?: string }): Target {
+  if (!raw) throw new Error(`${label} が未設定です`);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${label} はURLとして解釈できません`);
+  }
+  if (!/^postgres(ql)?:$/.test(url.protocol)) throw new Error(`${label} はPostgreSQLのURLではありません`);
+  const host = url.hostname;
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!database) throw new Error(`${label} にDB名がありません`);
+  if (!expect.host || !expect.database) throw new Error("--expect-host と --expect-database は必須です(接続先の取り違え防止)");
+  if (host !== expect.host) throw new Error(`${label} のホストが --expect-host と一致しません`);
+  if (database !== expect.database) throw new Error(`${label} のDB名が --expect-database と一致しません`);
+  if (!LOOPBACK_HOSTS.has(host)) {
+    const mode = url.searchParams.get("sslmode");
+    if (!mode || !["require", "verify-ca", "verify-full"].includes(mode)) {
+      throw new Error(`${label} はローカル以外のため sslmode=require 以上が必要です`);
+    }
+  }
+  return { url, host, database };
+}
+
+export const describeTarget = (t: Target) => `${t.host}/${t.database}`;
+
+export function urlFor(t: Target, user: string, password: string): string {
+  const u = new URL(t.url.toString());
+  u.username = user;
+  u.password = password;
+  return u.toString();
+}
+
+/** 出力へ出す前に、秘密値と接続URLの資格情報を伏せる */
+export function redact(text: string, secrets: Array<string | undefined>): string {
+  let out = text.replace(/(postgres(?:ql)?:\/\/)[^\s/@]*@/gi, "$1***@");
+  for (const s of secrets) {
+    if (s && s.length >= 4) out = out.split(s).join("***");
+  }
+  return out;
+}
+
+export function secretsOf(...urls: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const raw of urls) {
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.password) out.push(decodeURIComponent(u.password), u.password);
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+export const BOOTSTRAP_ACK_ENV = "TALMO_MANAGED_BOOTSTRAP_ACK";
+export const bootstrapAck = (t: Target) => `APPLY-TALMO-MANAGED-BOOTSTRAP:${describeTarget(t)}`;
+
+const LOCAL_DEFAULTS = new Set([DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD]);
+
+/** 環境変数のパスワードを検証する(値は返すが、メッセージには含めない) */
+export function readRolePasswords(env: NodeJS.ProcessEnv, adminPassword: string): { app?: string; batch?: string; problems: string[] } {
+  const problems: string[] = [];
+  const app = env.TALMO_APP_DB_PASSWORD;
+  const batch = env.TALMO_BATCH_DB_PASSWORD;
+  for (const [name, v] of [["TALMO_APP_DB_PASSWORD", app], ["TALMO_BATCH_DB_PASSWORD", batch]] as const) {
+    if (!v) problems.push(`${name} が未設定です`);
+    else {
+      if (v.length < 32) problems.push(`${name} は32文字以上にしてください`);
+      if (LOCAL_DEFAULTS.has(v) || /local_only/i.test(v)) problems.push(`${name} にローカル試験用の既定値は使えません`);
+      if (v === adminPassword) problems.push(`${name} が管理ロールのパスワードと同じです`);
+    }
+  }
+  if (app && batch && app === batch) problems.push("TALMO_APP_DB_PASSWORD と TALMO_BATCH_DB_PASSWORD は別の値にしてください");
+  return { app, batch, problems };
+}
+
+/** PostgreSQL の SCRAM-SHA-256 検証子。平文パスワードをサーバ(とそのログ)へ送らないために使う */
+export function scramVerifier(password: string, iterations = 4096): string {
+  const salt = crypto.randomBytes(16);
+  const salted = crypto.pbkdf2Sync(Buffer.from(password.normalize("NFKC"), "utf8"), salt, iterations, 32, "sha256");
+  const hmac = (key: Buffer, msg: string) => crypto.createHmac("sha256", key).update(msg).digest();
+  const stored = crypto.createHash("sha256").update(hmac(salted, "Client Key")).digest();
+  const server = hmac(salted, "Server Key");
+  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${stored.toString("base64")}:${server.toString("base64")}`;
+}
+
+// ---------------------------------------------------------------------------
+// 現状の検査(読み取り専用)
+// ---------------------------------------------------------------------------
+
+export interface RepoMigration {
+  name: string;
+  checksum: string;
+}
+
+export function repoMigrations(root = process.cwd()): RepoMigration[] {
+  const dir = path.join(root, "prisma", "migrations");
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => ({
+      name: d.name,
+      checksum: crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, d.name, "migration.sql"))).digest("hex"),
+    }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); // 照合順序に依存しない(DB側は COLLATE "C")
+}
+
+/** LOGINロールを作る(無ければ)/パスワードだけ更新する(あれば)。属性(BYPASSRLS等)は既定のNOのまま作り、既存ロールの属性は変更しない */
+export async function ensureLoginRole(admin: Client, name: string, password: string, exists: boolean): Promise<void> {
+  if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error("不正なロール名です");
+  const verifier = admin.escapeLiteral(scramVerifier(password));
+  // CREATE ROLE の既定は NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS。
+  // 非スーパーユーザーは ALTER ROLE でこれらの属性を(NOであっても)指定できないため、明示せず既定に任せ、事後条件で検証する
+  if (exists) await admin.query(`ALTER ROLE "${name}" LOGIN PASSWORD ${verifier}`);
+  else await admin.query(`CREATE ROLE "${name}" LOGIN PASSWORD ${verifier}`);
+}
+
+export interface RoleAttrs {
+  rolname: string;
+  rolcanlogin: boolean;
+  rolsuper: boolean;
+  rolcreatedb: boolean;
+  rolcreaterole: boolean;
+  rolreplication: boolean;
+  rolbypassrls: boolean;
+}
+
+export interface Inspection {
+  serverVersionNum: number;
+  currentUser: string;
+  admin: RoleAttrs;
+  canCreateInDatabase: boolean;
+  canCreateInPublic: boolean;
+  userRelations: string[];
+  existingHelperSchemas: string[];
+  roles: Record<string, RoleAttrs | undefined>;
+  history: Array<{ migration_name: string; checksum: string; finished: boolean; rolledBack: boolean }> | null;
+  state: "pristine" | "migrated" | "unexpected";
+  blockers: string[];
+}
+
+const ROLE_COLS = "rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls";
+const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard"];
+
+export function expectedRelations(): string[] {
+  return [
+    ...PUBLIC_TABLES.map((t) => `public.${t}`),
+    "public._prisma_migrations",
+    ...LEGACY_TABLES.map((t) => `legacy.${t}`),
+    "app_private.tenant_secret",
+  ].sort();
+}
+
+/** 読み取り専用トランザクションの中で呼ぶこと */
+export async function inspectTarget(c: Client, migrations: RepoMigration[]): Promise<Inspection> {
+  const blockers: string[] = [];
+  const ver = Number((await c.query("SHOW server_version_num")).rows[0].server_version_num);
+  const me = (await c.query(`SELECT ${ROLE_COLS} FROM pg_roles WHERE rolname = current_user`)).rows[0] as RoleAttrs;
+  const priv = (
+    await c.query(
+      `SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS db_create,
+              has_schema_privilege(current_user, 'public', 'CREATE') AS pub_create`,
+    )
+  ).rows[0];
+  const rels = (
+    await c.query(
+      `SELECT n.nspname || '.' || c.relname AS rel FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r','p','v','m','f','S')
+         AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'
+       ORDER BY 1`,
+    )
+  ).rows.map((r) => r.rel as string);
+  const schemas = (await c.query(`SELECT nspname FROM pg_namespace WHERE nspname = ANY($1)`, [HELPER_SCHEMAS])).rows.map((r) => r.nspname as string);
+  const roleRows = (await c.query(`SELECT ${ROLE_COLS} FROM pg_roles WHERE rolname = ANY($1)`, [[APP_ROLE, BATCH_ROLE]])).rows as RoleAttrs[];
+  const roles: Record<string, RoleAttrs | undefined> = {};
+  for (const r of roleRows) roles[r.rolname] = r;
+
+  let history: Inspection["history"] = null;
+  if (rels.includes("public._prisma_migrations")) {
+    history = (
+      await c.query(
+        `SELECT migration_name, checksum, finished_at IS NOT NULL AS finished, rolled_back_at IS NOT NULL AS "rolledBack"
+         FROM public._prisma_migrations ORDER BY migration_name COLLATE "C"`,
+      )
+    ).rows;
+  }
+
+  if (ver < 150000) blockers.push(`PostgreSQL 15以上が必要です(接続先: ${ver})`);
+  if (me.rolname === APP_ROLE || me.rolname === BATCH_ROLE) blockers.push("管理接続に talmo_app / talmo_batch は使えません");
+  if (!me.rolsuper && !me.rolcreaterole) blockers.push("接続ロールにCREATEROLEがありません(ロールを作成・更新できません)");
+  if (!priv.db_create) blockers.push("接続ロールにこのDBのCREATE権限がありません(スキーマを作れません)");
+  if (!priv.pub_create) blockers.push("接続ロールにpublicスキーマのCREATE権限がありません");
+
+  for (const name of [APP_ROLE, BATCH_ROLE]) {
+    const r = roles[name];
+    if (!r) continue;
+    const bad = (["rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls"] as const).filter((k) => r[k]);
+    if (bad.length) blockers.push(`既存ロール ${name} に想定外の属性があります(${bad.join(", ")})。自動では直しません。管理者が確認してください`);
+  }
+
+  // 状態の判定: 空 / 期待どおり適用済み / それ以外(停止)
+  let state: Inspection["state"] = "unexpected";
+  if (rels.length === 0 && schemas.length === 0) {
+    state = "pristine";
+  } else {
+    const want = expectedRelations();
+    const extra = rels.filter((r) => !want.includes(r));
+    const missing = want.filter((r) => !rels.includes(r));
+    const names = migrations.map((m) => m.name);
+    const histOk =
+      !!history &&
+      history.length === migrations.length &&
+      history.every((h, i) => h.migration_name === names[i] && h.checksum === migrations[i].checksum && h.finished && !h.rolledBack);
+    if (extra.length === 0 && missing.length === 0 && histOk) state = "migrated";
+    else {
+      blockers.push(
+        `想定外の既存オブジェクトがあります(余分 ${extra.length} / 不足 ${missing.length} / migration履歴${histOk ? "一致" : "不一致または未適用"})。空のDBか、期待どおり適用済みのDBだけ許可します`,
+      );
+      if (extra.length) blockers.push(`余分なオブジェクト(最大10件): ${extra.slice(0, 10).join(", ")}`);
+    }
+  }
+
+  return {
+    serverVersionNum: ver,
+    currentUser: me.rolname,
+    admin: me,
+    canCreateInDatabase: priv.db_create,
+    canCreateInPublic: priv.pub_create,
+    userRelations: rels,
+    existingHelperSchemas: schemas,
+    roles,
+    history,
+    state,
+    blockers,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 事後条件(読み取り専用)
+// ---------------------------------------------------------------------------
+
+export interface PostconditionInput {
+  admin: Client;
+  migrations: RepoMigration[];
+  /** ロール本人としてのログイン試験(接続・DDL不可・RLS)用。無ければその項目は失敗扱い */
+  appUrl?: string;
+  batchUrl?: string;
+  /** エラー文面から伏せる値 */
+  secrets?: string[];
+}
+
+const ok = (id: string, detail: string): Check => ({ id, ok: true, detail });
+const ng = (id: string, detail: string): Check => ({ id, ok: false, detail });
+const cmp = (id: string, cond: boolean, good: string, bad: string): Check => (cond ? ok(id, good) : ng(id, bad));
+
+/**
+ * pg は text[] を JS配列にするが、name[] などは未パースの "{a,b}" 文字列で返す。どちらも同じ文字列配列へ正規化する。
+ * 解釈できない値は例外(黙って空配列にしてポリシー比較を弱めない)。
+ */
+export function normalizePgTextArray(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map((x) => String(x)).sort();
+  if (typeof v !== "string" || v.length < 2 || !v.startsWith("{") || !v.endsWith("}")) throw new Error("PostgreSQLの配列値を解釈できません");
+  const body = v.slice(1, -1);
+  if (body === "") return [];
+  const out: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"|([^,"]+)/g;
+  let consumed = 0;
+  for (let m = re.exec(body); m; m = re.exec(body)) {
+    if (m.index !== consumed) throw new Error("PostgreSQLの配列値を解釈できません");
+    out.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, "$1") : m[2]);
+    consumed = re.lastIndex + 1; // 区切りのカンマ
+  }
+  if (consumed - 1 !== body.length) throw new Error("PostgreSQLの配列値を解釈できません");
+  return out.sort();
+}
+
+export async function checkPostconditions(input: PostconditionInput): Promise<Check[]> {
+  const { admin, migrations } = input;
+  const checks: Check[] = [];
+  const q = async (text: string, params: unknown[] = []) => (await admin.query(text, params)).rows;
+
+  // 1. migration履歴
+  {
+    let rows: Array<{ migration_name: string; checksum: string; finished: boolean; rolledBack: boolean }> = [];
+    try {
+      rows = await q(`SELECT migration_name, checksum, finished_at IS NOT NULL AS finished, rolled_back_at IS NOT NULL AS "rolledBack" FROM public._prisma_migrations ORDER BY migration_name COLLATE "C"`);
+    } catch {
+      /* 表が無い */
+    }
+    const good =
+      rows.length === migrations.length && rows.every((h, i) => h.migration_name === migrations[i].name && h.checksum === migrations[i].checksum && h.finished && !h.rolledBack);
+    checks.push(cmp("migration-history", good, `${rows.length}件すべて完了・checksum一致`, `履歴がリポジトリと一致しません(DB ${rows.length}件 / リポジトリ ${migrations.length}件)`));
+  }
+
+  // 2. 表の構成と所有者
+  const me = (await q(`SELECT current_user AS u`))[0].u as string;
+  {
+    const rels = await q(
+      `SELECT n.nspname || '.' || c.relname AS rel, pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy','app_private','app_auth','app_guard') ORDER BY 1`,
+    );
+    const names = rels.map((r) => r.rel as string).sort();
+    checks.push(cmp("tables", JSON.stringify(names) === JSON.stringify(expectedRelations()), `${names.length}表が期待どおり`, "表の構成が期待と一致しません"));
+    const wrongOwner = rels.filter((r) => r.owner !== me).length;
+    checks.push(cmp("table-ownership", wrongOwner === 0, `全${rels.length}表の所有者は管理ロール(${me})`, `${wrongOwner}表の所有者が管理ロールではありません`));
+    const procs = await q(
+      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private') AND pg_get_userbyid(p.proowner) <> current_user`,
+    );
+    checks.push(cmp("function-ownership", procs[0].n === 0, "補助スキーマの関数の所有者は管理ロール", `${procs[0].n}個の関数の所有者が管理ロールではありません`));
+    const owned = await q(
+      `SELECT (SELECT count(*) FROM pg_class WHERE relowner IN (SELECT oid FROM pg_roles WHERE rolname = ANY($1)))
+            + (SELECT count(*) FROM pg_namespace WHERE nspowner IN (SELECT oid FROM pg_roles WHERE rolname = ANY($1)))
+            + (SELECT count(*) FROM pg_proc WHERE proowner IN (SELECT oid FROM pg_roles WHERE rolname = ANY($1))) AS n`,
+      [[APP_ROLE, BATCH_ROLE]],
+    );
+    checks.push(cmp("app-batch-own-nothing", Number(owned[0].n) === 0, "talmo_app / talmo_batch は何も所有しない", "アプリ/バッチのロールがオブジェクトを所有しています"));
+  }
+
+  // 3. ロール属性
+  {
+    const rows = (await q(`SELECT ${ROLE_COLS} FROM pg_roles WHERE rolname = ANY($1) ORDER BY rolname`, [[APP_ROLE, BATCH_ROLE]])) as RoleAttrs[];
+    for (const name of [APP_ROLE, BATCH_ROLE]) {
+      const r = rows.find((x) => x.rolname === name);
+      if (!r) {
+        checks.push(ng(`role:${name}`, "ロールがありません"));
+        continue;
+      }
+      const flags = (["rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls"] as const).filter((k) => r[k]);
+      checks.push(cmp(`role:${name}`, r.rolcanlogin && flags.length === 0, "LOGIN / NOSUPERUSER / NOCREATEDB / NOCREATEROLE / NOREPLICATION / NOBYPASSRLS", `属性が不正です(login=${r.rolcanlogin}, ${flags.join(",") || "-"})`));
+    }
+    const mem = await q(`SELECT count(*)::int AS n FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = ANY($1)`, [[APP_ROLE, BATCH_ROLE]]);
+    checks.push(cmp("role-memberships", mem[0].n === 0, "talmo_app / talmo_batch は他ロールのメンバーではない", "他のロールのメンバーになっています"));
+  }
+
+  // 4. RLS とポリシー
+  {
+    const rls = await q(
+      `SELECT n.nspname || '.' || c.relname AS rel, c.relrowsecurity AS on, c.relforcerowsecurity AS forced FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relname <> '_prisma_migrations' ORDER BY 1`,
+    );
+    const off = rls.filter((r) => !r.on).length;
+    checks.push(cmp("rls-enabled", rls.length === PUBLIC_TABLES.length + LEGACY_TABLES.length && off === 0, `全${rls.length}表でRLS有効`, `RLS無効の表が${off}、または表の数が不一致(${rls.length})`));
+    const pol = await q(
+      `SELECT n.nspname || '.' || c.relname AS rel, p.polname, p.polcmd, 0 = ANY(p.polroles) AS pub,
+              ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles
+       FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace ORDER BY 1, 2`,
+    );
+    const expected: Array<[string, string, string]> = [];
+    for (const t of TENANT_TABLES) expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
+    expected.push(["public.companies", "tenant_isolation", APP_ROLE], ["public.companies", "tenant_isolation_batch", BATCH_ROLE]);
+    for (const t of LEGACY_TABLES) expected.push([`legacy.${t}`, "legacy_only_outside_tenant", APP_ROLE], [`legacy.${t}`, "legacy_batch_outside_tenant", BATCH_ROLE]);
+    const got = pol.map((p) => `${p.rel}|${p.polname}|${normalizePgTextArray(p.roles).join(",")}`).sort();
+    const want = expected.map(([r, n, role]) => `${r}|${n}|${role}`).sort();
+    checks.push(cmp("rls-policies", JSON.stringify(got) === JSON.stringify(want), `ポリシー${got.length}件が期待どおり(各表 app用+batch用)`, `ポリシーが期待と一致しません(DB ${got.length}件 / 期待 ${want.length}件)`));
+    checks.push(cmp("rls-no-public-policy", pol.every((p) => !p.pub), "PUBLIC向けのポリシーなし", "PUBLIC向けのポリシーがあります"));
+    const companies = pol.filter((p) => p.rel === "public.companies").every((p) => p.polcmd === "r");
+    checks.push(cmp("rls-companies-select-only", companies, "companiesのポリシーはSELECTのみ", "companiesに書込ポリシーがあります"));
+  }
+
+  // 5. 権限(最小権限・DDL不可・バイパス不可)
+  {
+    const assertions: Array<[string, string, boolean]> = [];
+    for (const r of [APP_ROLE, BATCH_ROLE]) {
+      assertions.push(
+        [`${r}: DBにCREATE不可`, `has_database_privilege('${r}', current_database(), 'CREATE')`, false],
+        [`${r}: public にCREATE不可`, `has_schema_privilege('${r}', 'public', 'CREATE')`, false],
+        [`${r}: legacy にCREATE不可`, `has_schema_privilege('${r}', 'legacy', 'CREATE')`, false],
+        [`${r}: app_private に触れない`, `has_schema_privilege('${r}', 'app_private', 'USAGE') OR has_table_privilege('${r}', 'app_private.tenant_secret', 'SELECT')`, false],
+        [`${r}: migration履歴に触れない`, `has_table_privilege('${r}', 'public._prisma_migrations', 'SELECT,INSERT,UPDATE,DELETE')`, false],
+        [`${r}: tenant_proof を実行不可`, `has_function_privilege('${r}', 'app_auth.tenant_proof(text)', 'EXECUTE')`, false],
+        [`${r}: companiesを変更不可`, `has_table_privilege('${r}', 'public.companies', 'INSERT,UPDATE,DELETE')`, false],
+      );
+    }
+    assertions.push(
+      ["app: migration_history を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.migration_history()', 'EXECUTE')`, false],
+      ["batch: migration_history を実行可(読み取り専用の履歴確認)", `has_function_privilege('${BATCH_ROLE}', 'app_auth.migration_history()', 'EXECUTE')`, true],
+      ["app: enter_tenant_system を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.enter_tenant_system(text)', 'EXECUTE')`, false],
+      ["batch: enter_tenant_system を実行可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.enter_tenant_system(text)', 'EXECUTE')`, true],
+      ["app: 監査ログは追記のみ", `has_table_privilege('${APP_ROLE}', 'public.audit_logs', 'UPDATE,DELETE')`, false],
+    );
+    const failed: string[] = [];
+    for (const [label, expr, want] of assertions) {
+      const v = (await q(`SELECT (${expr}) AS v`))[0].v as boolean;
+      if (v !== want) failed.push(label);
+    }
+    checks.push(cmp("privileges", failed.length === 0, `権限${assertions.length}項目が最小権限どおり`, `権限の逸脱: ${failed.join(" / ")}`));
+    const bad = await q(
+      `SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       CROSS JOIN unnest(ARRAY['talmo_app','talmo_batch']) AS r(rolname) CROSS JOIN unnest(ARRAY['TRUNCATE','REFERENCES','TRIGGER']) AS p(priv)
+       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy') AND has_table_privilege(r.rolname, c.oid, p.priv)`,
+    );
+    checks.push(cmp("no-truncate-references-trigger", bad[0].n === 0, "どの表にも TRUNCATE / REFERENCES / TRIGGER 権限なし", `${bad[0].n}件の権限が過剰です`));
+  }
+
+  // 6. ロール本人としての接続試験
+  for (const [name, url] of [[APP_ROLE, input.appUrl], [BATCH_ROLE, input.batchUrl]] as const) {
+    if (!url) {
+      checks.push(ng(`login:${name}`, "接続URL(パスワード)が与えられていません"));
+      continue;
+    }
+    const c = new Client({ connectionString: url, connectionTimeoutMillis: 15000 });
+    try {
+      await c.connect();
+      const who = (await c.query(`SELECT current_user AS u, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass`)).rows[0];
+      checks.push(cmp(`login:${name}`, who.u === name && who.bypass === false, `${name} として接続でき、RLSを迂回しない`, `接続ロールが想定と違うか、RLSを迂回できます(${who.u})`));
+
+      await c.query("BEGIN");
+      let ddlBlocked = false;
+      try {
+        await c.query("CREATE TABLE public.talmo_ddl_probe (x int)");
+      } catch (e) {
+        ddlBlocked = (e as { code?: string }).code === "42501";
+      }
+      await c.query("ROLLBACK");
+      checks.push(cmp(`no-ddl:${name}`, ddlBlocked, "CREATE TABLE は permission denied", "DDLが実行できてしまいます(または想定外のエラー)"));
+
+      // 法人コンテキストが無ければ、テナント表は0行(バイパスしていないこと)
+      let visible = 0;
+      for (const t of PUBLIC_TABLES) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
+      checks.push(cmp(`rls-fail-closed:${name}`, visible === 0, "法人コンテキスト無しではテナント表が0行", `法人コンテキスト無しで${visible}行が見えます`));
+
+      if (name === BATCH_ROLE) {
+        await c.query("BEGIN");
+        let rejected = false;
+        try {
+          await c.query(`SELECT app_auth.enter_tenant_system('talmo-nonexistent-company')`);
+        } catch (e) {
+          rejected = (e as { code?: string }).code === "42501";
+        }
+        await c.query("ROLLBACK");
+        checks.push(cmp("batch-system-context-verified", rejected, "存在しない法人へは system コンテキストに入れない", "存在しない法人でもsystemコンテキストに入れてしまいます"));
+      }
+    } catch (e) {
+      checks.push(ng(`login:${name}`, `接続または試験に失敗: ${redact(e instanceof Error ? e.message : String(e), input.secrets ?? [])}`));
+    } finally {
+      await c.end().catch(() => undefined);
+    }
+  }
+
+  return checks;
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap 本体
+// ---------------------------------------------------------------------------
+
+export interface BootstrapOptions {
+  adminUrl: string | undefined;
+  expectHost: string | undefined;
+  expectDatabase: string | undefined;
+  apply: boolean;
+  ack: string | undefined;
+  env: NodeJS.ProcessEnv;
+  log: (line: string) => void;
+  /** prisma migrate deploy の実行(試験で差し替え可)。標準出力は返さず、秘密値を含めない要約だけ返す */
+  migrate?: (adminUrl: string) => Promise<string>;
+  root?: string;
+}
+
+export interface BootstrapResult {
+  mode: "plan" | "apply";
+  exitCode: number;
+  state?: Inspection["state"];
+  blockers: string[];
+  checks: Check[];
+}
+
+export function runPrismaMigrateDeploy(root: string, secrets: string[]) {
+  return (adminUrl: string) =>
+    new Promise<string>((resolve, reject) => {
+      execFile("npx", ["prisma", "migrate", "deploy"], { cwd: root, env: { ...process.env, DATABASE_URL: adminUrl }, timeout: 300000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const text = redact(`${stdout}\n${stderr}`, secrets);
+        const summary = text
+          .split("\n")
+          .filter((l) => /migration|applied|No pending|Error|error/i.test(l) && !/Datasource|postgres(ql)?:\/\//i.test(l))
+          .slice(-12)
+          .join("\n");
+        if (err) reject(new Error(`prisma migrate deploy が失敗しました\n${summary}`));
+        else resolve(summary);
+      });
+    });
+}
+
+export async function runManagedBootstrap(o: BootstrapOptions): Promise<BootstrapResult> {
+  const root = o.root ?? process.cwd();
+  const target = parseTarget(o.adminUrl, "管理接続URL", { host: o.expectHost, database: o.expectDatabase });
+  const adminPassword = decodeURIComponent(target.url.password);
+  const pw = readRolePasswords(o.env, adminPassword);
+  const secrets = [...secretsOf(o.adminUrl), pw.app, pw.batch, adminPassword].filter((x): x is string => !!x);
+  const migrations = repoMigrations(root);
+  const mode = o.apply ? "apply" : "plan";
+  const log = (l: string) => o.log(redact(l, secrets));
+  const result: BootstrapResult = { mode, exitCode: 0, blockers: [], checks: [] };
+
+  log(`[managed-bootstrap] モード: ${mode === "plan" ? "計画(書込なし)" : "適用"} / 接続先: ${describeTarget(target)}`);
+
+  if (o.apply) {
+    const want = bootstrapAck(target);
+    if (o.ack !== want) {
+      log(`[managed-bootstrap] 拒否: ${BOOTSTRAP_ACK_ENV} が必要です。値は「${want}」(接続先に結び付いています)`);
+      result.blockers.push("確認値が未設定または不一致");
+      result.exitCode = 3;
+      return result;
+    }
+  }
+
+  const admin = new Client({ connectionString: o.adminUrl, connectionTimeoutMillis: 20000 });
+  await admin.connect();
+  try {
+    // 読み取り専用で現状を調べる
+    await admin.query("BEGIN READ ONLY");
+    const insp = await inspectTarget(admin, migrations);
+    await admin.query("ROLLBACK");
+    result.state = insp.state;
+    result.blockers = [...insp.blockers, ...pw.problems];
+
+    log(`[managed-bootstrap] サーバ: PostgreSQL ${Math.floor(insp.serverVersionNum / 10000)} / 管理ロール: ${insp.currentUser}`);
+    log(`[managed-bootstrap] 管理ロール属性: superuser=${insp.admin.rolsuper} createrole=${insp.admin.rolcreaterole} bypassrls=${insp.admin.rolbypassrls}(BYPASSRLSは不要・使わない)`);
+    log(`[managed-bootstrap] DB状態: ${insp.state}(ユーザーテーブル ${insp.userRelations.length})`);
+    for (const r of [APP_ROLE, BATCH_ROLE]) log(`[managed-bootstrap] ロール ${r}: ${insp.roles[r] ? "既存(パスワードのみ更新)" : "未作成(LOGIN, NOBYPASSRLS で作成)"}`);
+    log(`[managed-bootstrap] パスワード環境変数: ${pw.problems.length ? "不備あり" : "OK(値は表示しません)"}`);
+
+    if (result.blockers.length) {
+      for (const b of result.blockers) log(`[managed-bootstrap] 停止要因: ${b}`);
+      result.exitCode = 2;
+      return result;
+    }
+
+    const steps = [
+      "ロール talmo_app / talmo_batch を作成または更新(LOGIN・NOBYPASSRLS・パスワードはSCRAM検証子)",
+      insp.state === "pristine" ? `prisma migrate deploy(${migrations.length}件)` : "migrationは適用済みのためスキップ",
+      "事後条件の検証(履歴・所有者・ロール属性・RLS/ポリシー・権限・接続)",
+    ];
+    steps.forEach((s, i) => log(`[managed-bootstrap] 手順${i + 1}: ${s}`));
+
+    if (!o.apply) {
+      log("[managed-bootstrap] 計画のみ。何も変更していません。適用するには --apply と確認値を指定してください");
+      return result;
+    }
+
+    // 適用。同時実行を防ぐロック(セッション)。DROP/TRUNCATE/DELETE は発行しない
+    const got = (await admin.query(`SELECT pg_try_advisory_lock(hashtext('talmo_managed_bootstrap')) AS l`)).rows[0].l;
+    if (!got) throw new Error("別のbootstrapが実行中です");
+    for (const [name, password] of [[APP_ROLE, pw.app!], [BATCH_ROLE, pw.batch!]] as const) {
+      await ensureLoginRole(admin, name, password, !!insp.roles[name]);
+      log(`[managed-bootstrap] ロール ${name}: ${insp.roles[name] ? "パスワード更新" : "作成"}`);
+    }
+    if (insp.state === "pristine") {
+      const migrate = o.migrate ?? runPrismaMigrateDeploy(root, secrets);
+      const out = await migrate(o.adminUrl!);
+      log(`[managed-bootstrap] migrate deploy 完了\n${out}`);
+    }
+
+    result.checks = await verifyTarget(target, o.adminUrl!, pw.app!, pw.batch!, migrations, secrets);
+    for (const c of result.checks) log(`[managed-bootstrap] ${c.ok ? "OK  " : "NG  "} ${c.id}: ${c.detail}`);
+    if (result.checks.some((c) => !c.ok)) {
+      result.exitCode = 4;
+      log("[managed-bootstrap] 事後条件に失敗がありました。アプリを接続しないでください(DBは変更したまま。削除はしません)");
+    } else {
+      log("[managed-bootstrap] 事後条件はすべて合格");
+    }
+    return result;
+  } finally {
+    await admin.query("ROLLBACK").catch(() => undefined);
+    await admin.end().catch(() => undefined);
+  }
+}
+
+/** 管理ロールの読み取り専用トランザクション + ロール本人の接続で事後条件を調べる */
+export async function verifyTarget(target: Target, adminUrl: string, appPassword: string | undefined, batchPassword: string | undefined, migrations: RepoMigration[], secrets: string[]): Promise<Check[]> {
+  const admin = new Client({ connectionString: adminUrl, connectionTimeoutMillis: 20000 });
+  await admin.connect();
+  try {
+    await admin.query("BEGIN READ ONLY");
+    const checks = await checkPostconditions({
+      admin,
+      migrations,
+      appUrl: appPassword ? urlFor(target, APP_ROLE, appPassword) : undefined,
+      batchUrl: batchPassword ? urlFor(target, BATCH_ROLE, batchPassword) : undefined,
+      secrets,
+    });
+    await admin.query("ROLLBACK");
+    return checks;
+  } finally {
+    await admin.end().catch(() => undefined);
+  }
+}

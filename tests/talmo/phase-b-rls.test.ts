@@ -90,7 +90,8 @@ describe("DBロールの分離(アプリ通常ロール / バッチ・移行ロ�
       const app = role.rows.find((r) => r.rolname === "talmo_app");
       const batch = role.rows.find((r) => r.rolname === "talmo_batch");
       expect(app).toMatchObject({ rolsuper: false, rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false });
-      expect(batch).toMatchObject({ rolsuper: false, rolbypassrls: true });
+      // マネージドPostgreSQL(Render等)の管理ロールは BYPASSRLS を付与できない。バッチも NOBYPASSRLS で運用する
+      expect(batch).toMatchObject({ rolsuper: false, rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false });
       const owned = await c.query(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname IN ('public','legacy') AND tableowner = 'talmo_app'`);
       expect(owned.rows[0].n).toBe(0);
       // アプリ接続のロールが app であることを確認(管理ロールで接続していない)
@@ -117,11 +118,28 @@ describe("DBロールの分離(アプリ通常ロール / バッチ・移行ロ�
     });
   });
 
-  it("talmo_batch は RLS を越える(バックアップ・移行・法人単位削除用)。アプリの通常接続ではない", async () => {
+  it("talmo_batch も RLS を越えない(NOBYPASSRLS)。検証済みの system コンテキストに入った1法人の行だけ読み書きできる", async () => {
     await seedBusyWorld();
     await withClient("batch", async (c) => {
-      const r = await c.query(`SELECT count(DISTINCT "companyId")::int AS n FROM employees`);
-      expect(r.rows[0].n).toBe(2);
+      // コンテキスト無し: 2法人のデータがあっても0行(全法人横断の読取はできない)
+      expect((await c.query(`SELECT count(*)::int AS n FROM employees`)).rows[0].n).toBe(0);
+      // 偽造したコンテキスト(proof なし)も0行
+      await c.query("BEGIN");
+      await c.query(`SELECT set_config('app.company_id', $1, true)`, [w.d.companyA.id]);
+      expect((await c.query(`SELECT count(*)::int AS n FROM employees`)).rows[0].n).toBe(0);
+      await c.query("ROLLBACK");
+      // system コンテキスト: 自法人の行だけ
+      await c.query("BEGIN");
+      await c.query(`SELECT app_auth.enter_tenant_system($1)`, [w.d.companyA.id]);
+      const r = await c.query(`SELECT count(DISTINCT "companyId")::int AS n, min("companyId") AS c FROM employees`);
+      expect(r.rows[0]).toEqual({ n: 1, c: w.d.companyA.id });
+      // 他法人への切替・他法人の行の書込は拒否
+      await denied(c, `SELECT app_auth.enter_tenant_system($1)`, [w.d.companyB.id], /tenant switch/);
+      expect((await c.query(`UPDATE employees SET name = name WHERE "companyId" = $1`, [w.d.companyB.id])).rowCount).toBe(0);
+      // 法人マスタは変更不可・移行履歴にも触れない
+      await denied(c, `UPDATE companies SET name = 'x'`, [], /permission denied/);
+      await denied(c, `SELECT * FROM _prisma_migrations`, [], /permission denied/);
+      await c.query("ROLLBACK");
     });
     await withClient("app", async (c) => {
       const r = await c.query(`SELECT count(*)::int AS n FROM employees`);

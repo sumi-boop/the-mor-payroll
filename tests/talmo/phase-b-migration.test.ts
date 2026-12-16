@@ -57,19 +57,26 @@ describe("migration の適用とロールバック(空のDB)", () => {
     const applied = await state();
     expect(applied.tables).toBe(32); // companies + テナント表24 + legacy 7
     expect(applied.rls).toBe(32);
-    expect(applied.policies).toBe(32);
+    expect(applied.policies).toBe(64); // app用32 + batch用32(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)
     expect(applied.helperSchemas).toBe(3);
     expect(applied.triggers).toBe(38); // 法人不変24 + 同法人参照12 + loginId重複2
 
-    // ロールバック(2/2): RLS・トリガー・関数・権限を外す。表は残る
+    // ロールバック(3/3 → 2/2): batch用ポリシー、続いてRLS・トリガー・関数・権限を外す。表は残る
+    await exec(adminUrl, sql("prisma/rollback/20261216000400_phase_b_migration_history_probe.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261216000300_phase_b_batch_no_bypass.down.sql"));
+    expect((await state()).policies).toBe(32);
     await exec(adminUrl, sql("prisma/rollback/20261216000200_phase_b_rls_roles.down.sql"));
     expect(await state()).toEqual({ rls: 0, policies: 0, helperSchemas: 0, triggers: 0, tables: 32 });
 
     // 再適用(SQLファイルそのもの)で元の状態に戻る
     await exec(adminUrl, sql("prisma/migrations/20261216000200_phase_b_rls_roles/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261216000300_phase_b_batch_no_bypass/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261216000400_phase_b_migration_history_probe/migration.sql"));
     expect(await state()).toEqual(applied);
 
     // baselineまで戻す(全データ削除)
+    await exec(adminUrl, sql("prisma/rollback/20261216000400_phase_b_migration_history_probe.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261216000300_phase_b_batch_no_bypass.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261216000200_phase_b_rls_roles.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261216000100_phase_b_postgres_baseline.down.sql"));
     expect(await state()).toEqual({ rls: 0, policies: 0, helperSchemas: 0, triggers: 0, tables: 0 });
@@ -80,6 +87,9 @@ describe("migration の適用とロールバック(空のDB)", () => {
     expect(text).toMatch(/role talmo_app が未作成です/);
     expect(text).not.toMatch(/CREATE ROLE/i);
     expect(sql("prisma/ops/roles.sql")).toMatch(/NOBYPASSRLS/);
+    const code = (rel: string) => sql(rel).split("\n").filter((l) => !l.trim().startsWith("--")).join("\n");
+    expect(code("prisma/ops/roles.sql")).not.toMatch(/(?<!NO)BYPASSRLS/); // どのロールにもBYPASSRLSを付与しない(コメント行を除く)
+    expect(code("prisma/migrations/20261216000300_phase_b_batch_no_bypass/migration.sql")).not.toMatch(/CREATE ROLE|ALTER ROLE|BYPASSRLS/i);
     expect(sql("prisma/ops/roles.sql")).not.toMatch(/PASSWORD/i);
   });
 });

@@ -1,5 +1,42 @@
-# 【停止中・プレースホルダー】Phase B ではデプロイを作成しません。
-# 外部DB契約前の停止点のため、旧SQLite版の構成は削除しました。PostgreSQL版のデプロイ構成は未決定です。
-# 決裁項目は docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md §12 を参照してください。
-# このファイルを Render Blueprint として誤って適用しても、リソースは作成されません。
-services: []
+# Render Blueprint: 既存サービス the-mor-payroll(starter / singapore / 永続ディスク the-mor-payroll-data を /data に1GB)を
+# PostgreSQL版へ切り替えるための定義。サービス名・プラン・リージョン・ディスクは既存のまま(変更しない・削除しない)。
+#
+# - 実行時に管理ロールの DATABASE_URL は使わない(この定義にも置かない)。アプリは APP_DATABASE_URL(talmo_app)だけを使う。
+# - 値は sync:false(Renderのダッシュボードで運用者が設定。ここには書かない)。
+# - 起動は scripts/talmo-start.ts(切替ラッパー)。初回だけ不変バックアップ(/data)を移行・検証し、以後は毎回、読み取り専用で
+#   起動前確認(移行元SHA・接続・migration履歴・legacy表定義。データ完全一致は要求しない)をしてから Next を起動する。SQLiteファイルは削除・上書きしない。
+# - 手順(旧prod.dbと不変バックアップの比較、環境変数、スモーク、旧サービスの保持)は
+#   docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md §7。この定義の適用自体も承認後にだけ行う。
+services:
+  - type: web
+    runtime: node
+    name: the-mor-payroll
+    plan: starter
+    region: singapore
+    buildCommand: npm ci && npx prisma generate && npm run build
+    startCommand: npx tsx scripts/talmo-start.ts
+    disk:
+      name: the-mor-payroll-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: APP_DATABASE_URL
+        sync: false
+      - key: TALMO_BATCH_DATABASE_URL
+        sync: false
+      - key: TALMO_EXPECT_DB_HOST
+        sync: false
+      - key: TALMO_EXPECT_DB_NAME
+        sync: false
+      - key: TALMO_SOURCE_SQLITE_PATH
+        sync: false
+      - key: TALMO_SOURCE_SHA256
+        sync: false
+      - key: TALMO_LEGACY_MIGRATION_ACK
+        sync: false
+      - key: TALMO_CUTOVER_MARKER_PATH
+        sync: false
