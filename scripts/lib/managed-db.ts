@@ -188,7 +188,9 @@ export interface Inspection {
   existingHelperSchemas: string[];
   roles: Record<string, RoleAttrs | undefined>;
   history: Array<{ migration_name: string; checksum: string; finished: boolean; rolledBack: boolean }> | null;
-  state: "pristine" | "migrated" | "unexpected";
+  state: "pristine" | "migrated" | "upgradeable" | "unexpected";
+  /** upgradeable のとき、未適用のmigration名(リポジトリ順) */
+  pending: string[];
   blockers: string[];
 }
 
@@ -253,6 +255,7 @@ export async function inspectTarget(c: Client, migrations: RepoMigration[]): Pro
 
   // 状態の判定: 空 / 期待どおり適用済み / それ以外(停止)
   let state: Inspection["state"] = "unexpected";
+  let pending: string[] = [];
   if (rels.length === 0 && schemas.length === 0) {
     state = "pristine";
   } else {
@@ -264,10 +267,19 @@ export async function inspectTarget(c: Client, migrations: RepoMigration[]): Pro
       !!history &&
       history.length === migrations.length &&
       history.every((h, i) => h.migration_name === names[i] && h.checksum === migrations[i].checksum && h.finished && !h.rolledBack);
+    // 追補(upgradeable): DBの履歴がリポジトリ列の「厳密な先頭一致」(順序・名前・checksum一致、完了済み、ロールバックなし)で、未適用が1件以上
+    const prefixOk =
+      !!history &&
+      history.length > 0 &&
+      history.length < migrations.length &&
+      history.every((h, i) => h.migration_name === names[i] && h.checksum === migrations[i].checksum && h.finished && !h.rolledBack);
     if (extra.length === 0 && missing.length === 0 && histOk) state = "migrated";
-    else {
+    else if (extra.length === 0 && missing.length === 0 && prefixOk) {
+      state = "upgradeable";
+      pending = migrations.slice(history!.length).map((m) => m.name);
+    } else {
       blockers.push(
-        `想定外の既存オブジェクトがあります(余分 ${extra.length} / 不足 ${missing.length} / migration履歴${histOk ? "一致" : "不一致または未適用"})。空のDBか、期待どおり適用済みのDBだけ許可します`,
+        `想定外の既存オブジェクトがあります(余分 ${extra.length} / 不足 ${missing.length} / migration履歴${histOk ? "一致" : "不一致(余分・欠落・順序違い・checksum不一致・未完了・ロールバック済み・先頭一致でない)または未適用"})。空のDB、期待どおり適用済みのDB、または履歴が厳密な先頭一致の追補可能なDBだけ許可します`,
       );
       if (extra.length) blockers.push(`余分なオブジェクト(最大10件): ${extra.slice(0, 10).join(", ")}`);
     }
@@ -284,6 +296,7 @@ export async function inspectTarget(c: Client, migrations: RepoMigration[]): Pro
     roles,
     history,
     state,
+    pending,
     blockers,
   };
 }
@@ -570,6 +583,7 @@ export async function runManagedBootstrap(o: BootstrapOptions): Promise<Bootstra
     log(`[managed-bootstrap] サーバ: PostgreSQL ${Math.floor(insp.serverVersionNum / 10000)} / 管理ロール: ${insp.currentUser}`);
     log(`[managed-bootstrap] 管理ロール属性: superuser=${insp.admin.rolsuper} createrole=${insp.admin.rolcreaterole} bypassrls=${insp.admin.rolbypassrls}(BYPASSRLSは不要・使わない)`);
     log(`[managed-bootstrap] DB状態: ${insp.state}(ユーザーテーブル ${insp.userRelations.length})`);
+    if (insp.state === "upgradeable") log(`[managed-bootstrap] 未適用のmigration(${insp.pending.length}件): ${insp.pending.join(", ")}`);
     for (const r of [APP_ROLE, BATCH_ROLE]) log(`[managed-bootstrap] ロール ${r}: ${insp.roles[r] ? "既存(パスワードのみ更新)" : "未作成(LOGIN, NOBYPASSRLS で作成)"}`);
     log(`[managed-bootstrap] パスワード環境変数: ${pw.problems.length ? "不備あり" : "OK(値は表示しません)"}`);
 
@@ -581,7 +595,11 @@ export async function runManagedBootstrap(o: BootstrapOptions): Promise<Bootstra
 
     const steps = [
       "ロール talmo_app / talmo_batch を作成または更新(LOGIN・NOBYPASSRLS・パスワードはSCRAM検証子)",
-      insp.state === "pristine" ? `prisma migrate deploy(${migrations.length}件)` : "migrationは適用済みのためスキップ",
+      insp.state === "pristine"
+        ? `prisma migrate deploy(${migrations.length}件)`
+        : insp.state === "upgradeable"
+          ? `prisma migrate deploy(未適用 ${insp.pending.length}件のみ: ${insp.pending.join(", ")})`
+          : "migrationは適用済みのためスキップ",
       "事後条件の検証(履歴・所有者・ロール属性・RLS/ポリシー・権限・接続)",
     ];
     steps.forEach((s, i) => log(`[managed-bootstrap] 手順${i + 1}: ${s}`));
@@ -598,7 +616,7 @@ export async function runManagedBootstrap(o: BootstrapOptions): Promise<Bootstra
       await ensureLoginRole(admin, name, password, !!insp.roles[name]);
       log(`[managed-bootstrap] ロール ${name}: ${insp.roles[name] ? "パスワード更新" : "作成"}`);
     }
-    if (insp.state === "pristine") {
+    if (insp.state === "pristine" || insp.state === "upgradeable") {
       const migrate = o.migrate ?? runPrismaMigrateDeploy(root, secrets);
       const out = await migrate(o.adminUrl!);
       log(`[managed-bootstrap] migrate deploy 完了\n${out}`);

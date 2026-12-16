@@ -18,6 +18,7 @@ const base = () => assertLocalDisposableUrl(process.env.DATABASE_URL).toString()
 const ADMIN_ROLE = "talmo_render_admin";
 const DB = "talmo_managed_check";
 const DIRTY_DB = "talmo_managed_dirty";
+const UPG_DB = "talmo_managed_upgrade";
 const strong = () => crypto.randomBytes(24).toString("hex"); // 48文字
 const adminPassword = strong();
 const appPassword = strong();
@@ -84,7 +85,7 @@ beforeAll(async () => {
     // 既存ロール(globalSetupがローカル試験用に作成済み)を、このロールが管理できるようにする(PostgreSQL 16+ の CREATEROLE の仕様)
     for (const r of ["talmo_app", "talmo_batch"]) await c.query(`GRANT ${r} TO ${ADMIN_ROLE} WITH ADMIN OPTION`);
   });
-  for (const db of [DB, DIRTY_DB]) {
+  for (const db of [DB, DIRTY_DB, UPG_DB]) {
     await recreateDatabase(base(), db);
     await su((c) => c.query(`ALTER DATABASE ${db} OWNER TO ${ADMIN_ROLE}`));
   }
@@ -95,6 +96,7 @@ afterEach(() => vi.restoreAllMocks());
 afterAll(async () => {
   await dropDatabase(base(), DB);
   await dropDatabase(base(), DIRTY_DB);
+  await dropDatabase(base(), UPG_DB);
   await su(async (c) => {
     // ローカル試験用の状態へ戻す(他の試験ファイルが使う既定パスワード)
     await c.query(`ALTER ROLE talmo_app NOSUPERUSER NOBYPASSRLS PASSWORD '${DEFAULT_LOCAL_APP_PASSWORD}'`);
@@ -363,6 +365,136 @@ describe("適用(Render相当: CREATEROLEあり・BYPASSRLSなし)", () => {
     expect(text).toContain("migrate deploy 完了");
     expect(text).toContain("事後条件はすべて合格");
     noSecrets(firstLines);
+  });
+});
+
+describe("既存DBへの追補(upgradeable): 履歴が厳密な先頭一致で、未適用が1件以上のときだけ", () => {
+  const last = repoMigrations()[repoMigrations().length - 1].name;
+  const first = repoMigrations()[0].name;
+  const q = (sql: string) => su((c) => c.query(sql), UPG_DB);
+  const history = () => su(async (c) => (await c.query(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM _prisma_migrations ORDER BY migration_name COLLATE "C"`)).rows, UPG_DB);
+
+  /** 最後のmigrationだけ未適用の状態にする(試験用の準備。最後のmigrationは関数の追加だけ) */
+  const downgrade = async () => {
+    await q(`DELETE FROM _prisma_migrations WHERE migration_name = '${last}'`);
+    await q(`DROP FUNCTION IF EXISTS app_auth.migration_history()`);
+  };
+  /** 履歴表を丸ごと退避して、tamper後に元へ戻す */
+  const withTamper = async (tamper: string, fn: () => Promise<void>) => {
+    const rows = await su(async (c) => (await c.query(`SELECT * FROM _prisma_migrations`)).rows, UPG_DB);
+    await q(tamper);
+    try {
+      await fn();
+    } finally {
+      await su(async (c) => {
+        await c.query(`DELETE FROM _prisma_migrations`);
+        for (const r of rows) {
+          await c.query(`INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [r.id, r.checksum, r.finished_at, r.migration_name, r.logs, r.rolled_back_at, r.started_at, r.applied_steps_count]);
+        }
+      }, UPG_DB);
+    }
+  };
+
+  beforeAll(async () => {
+    const r = await runManagedBootstrap(applyOptions(UPG_DB));
+    expect(r.exitCode).toBe(0);
+  }, 180000);
+
+  it("計画: 先頭一致なら upgradeable。未適用名を表示し、書込は0(履歴もロールも変わらない)", async () => {
+    await downgrade();
+    const beforeHist = await history();
+    const beforeRoles = await verifiers();
+    const seen = recordStatements();
+    const o = options(UPG_DB);
+    const r = await runManagedBootstrap(o);
+    expect(r).toMatchObject({ mode: "plan", exitCode: 0, state: "upgradeable", blockers: [] });
+    expect(o.lines.join("\n")).toContain(last);
+    expect(o.lines.join("\n")).toContain("未適用のmigration(1件)");
+    expect(seen.filter((s) => /^\s*(CREATE|ALTER|DROP|GRANT|REVOKE|INSERT|UPDATE|DELETE|TRUNCATE|COMMIT)\b/i.test(s))).toEqual([]);
+    expect(await history()).toEqual(beforeHist);
+    expect(await verifiers()).toEqual(beforeRoles);
+    noSecrets(o.lines);
+  });
+
+  it("適用: 既存ロールのパスワードを更新し、未適用だけを migrate deploy で適用し、全事後条件を再検証する", async () => {
+    await downgrade();
+    const before = await history();
+    const o = applyOptions(UPG_DB);
+    const r = await runManagedBootstrap(o);
+    expect(r.exitCode, o.lines.join("\n")).toBe(0);
+    expect(r.state).toBe("upgradeable");
+    expect(r.checks.filter((c) => !c.ok)).toEqual([]);
+    const after = await history();
+    expect(after.map((x) => x.migration_name)).toEqual(repoMigrations().map((m) => m.name));
+    // 既に適用済みの行は再適用されていない(同じ checksum・完了時刻)
+    expect(after.slice(0, before.length)).toEqual(before);
+    expect(o.lines.join("\n")).toContain("ロール talmo_app: パスワード更新");
+    noSecrets(o.lines);
+    // 追補後は fully applied として扱われる(冪等)
+    const again = await runManagedBootstrap(applyOptions(UPG_DB, { migrate: vi.fn(async () => { throw new Error("呼ばれてはならない"); }) }));
+    expect(again).toMatchObject({ exitCode: 0, state: "migrated" });
+  }, 180000);
+
+  const cases: Array<[string, () => string]> = [
+    ["checksum不一致", () => `UPDATE _prisma_migrations SET checksum = repeat('0', 64) WHERE migration_name = '${first}'`],
+    ["未完了", () => `UPDATE _prisma_migrations SET finished_at = NULL WHERE migration_name = '${first}'`],
+    ["rolled_back", () => `UPDATE _prisma_migrations SET rolled_back_at = now() WHERE migration_name = '${first}'`],
+    ["余分なmigration", () => `INSERT INTO _prisma_migrations (id, checksum, migration_name, started_at, finished_at, applied_steps_count) VALUES ('x-extra', repeat('1', 64), '99999999999999_extra', now(), now(), 1)`],
+    ["途中欠落・順序違い(先頭一致でない)", () => `DELETE FROM _prisma_migrations WHERE migration_name = '${repoMigrations()[1].name}'`],
+    ["既存テーブルの余分", () => `CREATE TABLE public.surprise_upgrade (id int)`],
+    ["既存テーブルの不足", () => `ALTER TABLE legacy.audit_logs RENAME TO audit_logs_x`],
+  ];
+  it.each(cases)("拒否: %s は計画も適用も停止し、何も変更しない(自動修復しない)", async (label, tamper) => {
+    await downgrade();
+    const isDdl = /^(CREATE|ALTER)/.test(tamper());
+    const restore = label === "既存テーブルの余分" ? `DROP TABLE public.surprise_upgrade` : label === "既存テーブルの不足" ? `ALTER TABLE legacy.audit_logs_x RENAME TO audit_logs` : null;
+    const run = async () => {
+      const beforeRoles = await verifiers();
+      const beforeHist = await history();
+      for (const apply of [false, true]) {
+        const migrate = vi.fn(async () => "");
+        const o = apply ? applyOptions(UPG_DB, { migrate }) : options(UPG_DB);
+        const r = await runManagedBootstrap(o);
+        expect(r.exitCode, label).toBe(2);
+        expect(r.state, label).toBe("unexpected");
+        expect(migrate, label).not.toHaveBeenCalled();
+        noSecrets(o.lines);
+      }
+      expect(await verifiers()).toEqual(beforeRoles);
+      expect(await history()).toEqual(beforeHist);
+    };
+    if (isDdl) {
+      await q(tamper());
+      try {
+        await run();
+      } finally {
+        await q(restore!);
+      }
+    } else {
+      await withTamper(tamper(), run);
+    }
+  });
+
+  it("拒否: 既存ロールの属性逸脱(BYPASSRLS)があれば、先頭一致でも停止する", async () => {
+    await downgrade();
+    await su((c) => c.query(`ALTER ROLE talmo_batch BYPASSRLS`));
+    try {
+      const r = await runManagedBootstrap(applyOptions(UPG_DB));
+      expect(r.exitCode).toBe(2);
+      expect(r.blockers.join("\n")).toMatch(/talmo_batch.*rolbypassrls/);
+    } finally {
+      await su((c) => c.query(`ALTER ROLE talmo_batch NOBYPASSRLS`));
+    }
+  });
+
+  it("全件適用済み(migrated)・空(pristine)は従来どおり: 追補の対象にならない", async () => {
+    // 追補を適用して全件済みにした後は migrated(upgradeable ではない)
+    await downgrade();
+    expect((await runManagedBootstrap(applyOptions(UPG_DB))).exitCode).toBe(0);
+    const full = await runManagedBootstrap(options(UPG_DB));
+    expect(full).toMatchObject({ exitCode: 0, state: "migrated", blockers: [] });
+    // 空のDBは pristine のまま(追補判定は履歴が1件以上ある場合だけ)
+    expect(await relations(DIRTY_DB)).not.toContain("public._prisma_migrations");
   });
 });
 

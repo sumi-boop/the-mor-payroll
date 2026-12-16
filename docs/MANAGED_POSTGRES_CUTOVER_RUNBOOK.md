@@ -56,7 +56,8 @@ npm run db:managed:bootstrap -- --url-env DATABASE_URL --expect-host <host> --ex
 計画の合格条件(終了コード0。2なら停止要因を読み、解消するまで先へ進まない):
 
 - 管理ロールの属性表示(`createrole=true` / `bypassrls=false`)、PostgreSQL 15以上
-- **DB状態が `pristine`(空)**。想定外の既存テーブル・スキーマがあれば停止する(空のDB、または期待どおり適用済みのDBだけ許可。DROP/TRUNCATE/DELETEは発行しない)
+- **DB状態が `pristine`(空)、`migrated`(全件適用済み)、または `upgradeable`(追補可能)**。想定外の既存テーブル・スキーマがあれば停止する(DROP/TRUNCATE/DELETEは発行しない)。
+  `upgradeable` は、DBの `_prisma_migrations` がリポジトリのmigration列の**厳密な先頭一致**(順序・名前・checksumが一致、全件完了、ロールバックなし)で、未適用が1件以上、かつ既存テーブルの余分・不足が0、ロール属性の逸脱がないときだけ。計画は未適用のmigration名を表示し、適用は未適用分だけを `prisma migrate deploy` で適用して全事後条件を再検証する。余分なmigration・途中欠落・順序違い・checksum不一致・未完了・ロールバック済みは**停止**(自動修復しない)
 - ロール `talmo_app` / `talmo_batch` が未作成、または想定どおり(属性逸脱なし)
 - パスワード環境変数が有効(値は表示されない)
 
