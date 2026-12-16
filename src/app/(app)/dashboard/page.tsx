@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { ArrowRight, CheckCircle2, CircleAlert, CircleDashed } from "lucide-react";
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { calcTotalDeduction, calcNetPayment, evaluateWarnings, hasBlockingErrors } from "@/lib/payroll/calc";
 import { formatYen, formatMonth, formatDateJp } from "@/lib/format";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,7 +39,7 @@ export default async function DashboardPage({
       take: 5,
     }),
     prisma.employee.findMany({
-      where: { status: "active" },
+      where: { ...LEGACY_SCOPE, status: "active" },
       select: { id: true },
     }),
   ]);

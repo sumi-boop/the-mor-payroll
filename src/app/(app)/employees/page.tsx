@@ -1,8 +1,9 @@
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { EmployeeManager } from "./employee-manager";
 
 export default async function EmployeesPage() {
-  const employees = await prisma.employee.findMany({ orderBy: { name: "asc" } });
+  const employees = await prisma.employee.findMany({ where: LEGACY_SCOPE, orderBy: { name: "asc" } });
 
   const serializable = employees.map((e) => ({
     ...e,

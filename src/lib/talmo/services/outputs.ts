@@ -5,14 +5,12 @@ import { formatDateJp, formatMonth } from "@/lib/format";
 import type { PayslipData } from "@/lib/pdf/payslipDocument";
 import { payslipFileName, renderPayslipPdf } from "@/lib/pdf/renderPayslip";
 import { summarize } from "./payroll";
+import { tenantDb } from "../tenant";
 
 type LineRow = Awaited<ReturnType<typeof loadFinalized>>["lines"][number];
 
 async function loadFinalized(db: Db, companyId: string, runId: string) {
-  const run = await db.payrollRun.findFirst({
-    where: { id: runId, companyId },
-    include: { lines: { orderBy: [{ employeeNumber: "asc" }, { employeeName: "asc" }] }, company: { select: { name: true } } },
-  });
+  const run = await tenantDb(db, { companyId }).payrollRuns.getForOutput(runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
   if (run.status !== "finalized") throw new HttpError(409, "確定前の給与期間からは出力できません");
   return run;
@@ -76,10 +74,7 @@ async function recordOutput(db: Db, actor: Actor, runId: string, kind: string, l
 /** 本人の確定済み明細PDF。他人の明細・未確定の明細は存在も伏せて404 */
 export async function myPayslipPdf(db: Db, actor: Actor, lineId: string) {
   requireRole(actor, "employee", "manager");
-  const line = await db.payrollRunLine.findFirst({
-    where: { id: lineId, employeeId: actor.employeeId ?? "__none__", run: { status: "finalized", companyId: actor.companyId } },
-    include: { run: { include: { company: { select: { name: true } } } } },
-  });
+  const line = await tenantDb(db, actor).payrollRunLines.getFinalized(lineId, { employeeId: actor.employeeId ?? "__none__" });
   if (!line) throw new HttpError(404, "明細が見つかりません");
   const pdf = await renderPayslipPdf([payslipDataOf(line, line.run, line.run.company.name)]);
   return { body: pdf, contentType: "application/pdf", fileName: payslipFileName(formatMonth(line.run.targetMonth), line.employeeName) };
@@ -87,10 +82,7 @@ export async function myPayslipPdf(db: Db, actor: Actor, lineId: string) {
 
 export async function payslipPdfByLine(db: Db, actor: Actor, lineId: string) {
   requireRole(actor, "payroll");
-  const line = await db.payrollRunLine.findFirst({
-    where: { id: lineId, run: { status: "finalized", companyId: actor.companyId } },
-    include: { run: { include: { company: { select: { name: true } } } } },
-  });
+  const line = await tenantDb(db, actor).payrollRunLines.getFinalized(lineId);
   if (!line) throw new HttpError(404, "明細が見つかりません");
   const pdf = await renderPayslipPdf([payslipDataOf(line, line.run, line.run.company.name)]);
   await recordOutput(db, actor, line.runId, "payslip_pdf", 1, line.netPayment, sha256(pdf));

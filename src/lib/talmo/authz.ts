@@ -73,24 +73,31 @@ export async function employeeStoreIds(db: Db, employeeId: string, companyId: st
   return rows.map((r) => r.storeId);
 }
 
-export async function assertEmployeeInStore(db: Db, employeeId: string, storeId: string) {
-  const row = await db.employeeStore.findUnique({
-    where: { employeeId_storeId: { employeeId, storeId } },
+/**
+ * 従業員が、その法人の店舗に所属しているか。companyIdは必須(呼び出し側の前提に依存しない)。
+ * 従業員・店舗・所属リンクのどれかが別法人なら、存在有無を悟らせないよう同じ403にする。
+ */
+export async function assertEmployeeInStore(db: Db, companyId: string, employeeId: string, storeId: string) {
+  if (!companyId) throw new HttpError(403, "この操作を行う権限がありません");
+  const row = await db.employeeStore.findFirst({
+    where: { employeeId, storeId, employee: { companyId }, store: { companyId } },
+    select: { id: true },
   });
   if (!row) throw new HttpError(403, "この店舗に所属していない従業員です");
 }
 
 export async function auditLog(
   db: Db,
-  actor: Pick<Actor, "userId">,
+  actor: Pick<Actor, "userId" | "companyId">,
   action: string,
   targetType: string,
   targetId: string,
   detail?: string
 ) {
-  // 個人情報・金額・口座は detail に入れない
+  if (!actor.companyId) throw new HttpError(403, "この操作を行う権限がありません");
+  // 個人情報・金額・口座は detail に入れない。TALMOの監査は必ず法人を持つ
   await db.auditLog.create({
-    data: { userId: actor.userId, action, targetType, targetId, detail },
+    data: { userId: actor.userId, companyId: actor.companyId, action, targetType, targetId, detail },
   });
 }
 

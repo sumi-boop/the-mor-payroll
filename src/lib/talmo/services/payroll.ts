@@ -7,6 +7,7 @@ import {
   isUniqueViolation,
   requireRole,
 } from "../authz";
+import { tenantDb } from "../tenant";
 import { calcNetPayment, calcTotalDeduction } from "@/lib/payroll/calc";
 import {
   DEDUCTION_KINDS,
@@ -103,7 +104,7 @@ export function isBlocking(flags: Flag[]): boolean {
 // ---------------- 入力(給与担当) ----------------
 
 async function companyEmployee(db: Db, actor: Actor, employeeId: string) {
-  const emp = await db.employee.findFirst({ where: { id: employeeId, companyId: actor.companyId } });
+  const emp = await tenantDb(db, actor).employees.get(employeeId);
   if (!emp) throw new HttpError(404, "従業員が見つかりません");
   return emp;
 }
@@ -304,11 +305,7 @@ export async function setDeduction(
 export async function listDeductionSetup(db: Db, actor: Actor, targetMonth: string) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
-  const employees = await db.employee.findMany({
-    where: { companyId: actor.companyId, status: "active" },
-    orderBy: { employeeNumber: "asc" },
-    include: { payTerms: { orderBy: { effectiveFrom: "asc" } }, deductionDecisions: { where: { targetMonth } }, overtimeInputs: { where: { targetMonth } } },
-  });
+  const employees = await tenantDb(db, actor).employees.activeForPay(targetMonth);
   const { last } = monthRange(targetMonth);
   return employees.map((e) => {
     const r = resolveDeductions(e, e.deductionDecisions);
@@ -340,15 +337,7 @@ export async function buildLines(db: Db, companyId: string, targetMonth: string,
   const rs = ruleSet ?? (await loadRuleSet(db, companyId));
   // 週40時間の累計には、月初を含む週の前月分の勤務も使う(週の起算日は設定値)
   const from = rs.rules ? lookbackStart(first, rs.rules.weekStartDay) : first;
-  const employees = await db.employee.findMany({
-    where: { companyId, status: "active" },
-    include: {
-      payTerms: { orderBy: { effectiveFrom: "asc" } },
-      deductionDecisions: { where: { targetMonth } },
-      overtimeInputs: { where: { targetMonth } },
-    },
-    orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
-  });
+  const employees = await tenantDb(db, { companyId }).employees.activeForPay(targetMonth);
   const ids = employees.map((e) => e.id);
   const [records, events] = await Promise.all([
     db.attendanceRecord.findMany({ where: { employeeId: { in: ids }, workDate: { gte: from, lte: last }, store: { companyId } } }),
@@ -479,11 +468,7 @@ function lineToCreate(runId: string, l: LineDraft, extra: { paidBefore: number; 
 }
 
 async function latestFinalized(db: Db, companyId: string, targetMonth: string) {
-  return db.payrollRun.findFirst({
-    where: { companyId, targetMonth, status: "finalized" },
-    orderBy: { version: "desc" },
-    include: { lines: true },
-  });
+  return tenantDb(db, { companyId }).payrollRuns.latestFinalized(targetMonth);
 }
 
 /** 前の確定版までに振込対象にした額(従業員別) */
@@ -538,10 +523,7 @@ export type RunView = Awaited<ReturnType<typeof getRun>>;
 
 export async function getRun(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
-  const run = await db.payrollRun.findFirst({
-    where: { id: runId, companyId: actor.companyId },
-    include: { lines: { orderBy: [{ employeeNumber: "asc" }, { employeeName: "asc" }] } },
-  });
+  const run = await tenantDb(db, actor).payrollRuns.getWithLines(runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
   const lines = run.lines.map((l) => ({ ...l, flags: JSON.parse(l.flagsJson) as Flag[] }));
   const flagged = lines.filter((l) => isBlocking(l.flags));
@@ -573,11 +555,7 @@ export function summarize(lines: { totalPayment: number; totalDeduction: number;
 export async function listRuns(db: Db, actor: Actor, targetMonth: string) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
-  const runs = await db.payrollRun.findMany({
-    where: { companyId: actor.companyId, targetMonth },
-    orderBy: { version: "asc" },
-    include: { lines: true },
-  });
+  const runs = await tenantDb(db, actor).payrollRuns.list(targetMonth);
   return runs.map((r) => ({ id: r.id, version: r.version, status: r.status, payDate: r.payDate, finalizedAt: r.finalizedAt?.toISOString() ?? null, summary: summarize(r.lines) }));
 }
 
@@ -587,7 +565,7 @@ export async function listRuns(db: Db, actor: Actor, targetMonth: string) {
  */
 export async function finalizeRun(db: Db, actor: Actor, input: { runId: string }) {
   requireRole(actor, "payroll");
-  const run = await db.payrollRun.findFirst({ where: { id: input.runId, companyId: actor.companyId }, include: { lines: true } });
+  const run = await tenantDb(db, actor).payrollRuns.getWithLines(input.runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
   if (run.status === "finalized") return { ...(await getRun(db, actor, run.id)), alreadyFinalized: true };
 

@@ -11,6 +11,7 @@ datasource db {
 // ============ users (管理者) ============
 model User {
   id           String   @id @default(cuid())
+  // loginIdは全体一意を維持(ログイン画面が法人を入力させないため。Phase Bで法人コード導入時に再判断。docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_A.md)
   loginId      String   @unique
   name         String
   passwordHash String
@@ -38,7 +39,9 @@ model Employee {
   name               String
   nameNormalized     String // 照合用に正規化した氏名
   kana               String?
-  employeeNumber     String?   @unique
+  // 従業員番号は法人内一意(@@unique([companyId, employeeNumber]))。
+  // 旧給与アプリ(companyId=null)はSQLiteのNULL非重複扱いでDB一意が効かないため、旧APIが null法人内で重複確認する
+  employeeNumber     String?
   postalCode         String?
   address            String?
   birthDate          DateTime?
@@ -73,7 +76,9 @@ model Employee {
   deductionDecisions DeductionDecision[]
   overtimeInputs    MonthlyOvertimeInput[]
 
+  @@unique([companyId, employeeNumber])
   @@index([nameNormalized])
+  @@index([companyId, status])
   @@map("employees")
 }
 
@@ -216,10 +221,15 @@ model AuditLog {
   targetId  String?
   detail    String? // 個人情報(住所・金額等)を含まない要約のみ
   ipAddress String?
+  // TALMO: 操作した法人。旧給与アプリ(単一テナント)の記録はnull。TALMOの記録は必ず法人を持つ
+  companyId String?
+  company   Company? @relation(fields: [companyId], references: [id])
   createdAt DateTime @default(now())
 
   @@index([action])
   @@index([createdAt])
+  @@index([companyId, createdAt])
+  @@index([companyId, action])
   @@map("audit_logs")
 }
 
@@ -239,6 +249,7 @@ model Company {
   payrollRuns PayrollRun[]
   payRule     PayRule?
   holidays    HolidayDate[]
+  auditLogs   AuditLog[]
 
   @@map("companies")
 }

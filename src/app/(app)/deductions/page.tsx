@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { DeductionManager } from "./deduction-manager";
 import { EmptyState } from "@/components/empty-state";
@@ -12,7 +13,7 @@ export default async function DeductionsPage({
   const targetMonth = await resolveTargetMonth(sp.month);
 
   const [employees, deductions] = await Promise.all([
-    prisma.employee.findMany({ where: { status: "active" }, orderBy: { name: "asc" } }),
+    prisma.employee.findMany({ where: { ...LEGACY_SCOPE, status: "active" }, orderBy: { name: "asc" } }),
     prisma.monthlyDeduction.findMany({ where: { targetMonth } }),
   ]);
 

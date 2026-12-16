@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { SalariedPayrollInputSchema } from "@/lib/validation/salariedPayroll";
 import { recordAuditLog } from "@/lib/audit";
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
   }
 
   const employees = await prisma.employee.findMany({
-    where: { employmentType: "full_time", status: "active" },
+    where: { ...LEGACY_SCOPE, employmentType: "full_time", status: "active" },
     orderBy: { name: "asc" },
   });
 
@@ -74,7 +75,7 @@ export async function PUT(request: NextRequest) {
   }
   const data = parsed.data;
 
-  const employee = await prisma.employee.findUnique({ where: { id: data.employeeId } });
+  const employee = await prisma.employee.findFirst({ where: { id: data.employeeId, ...LEGACY_SCOPE } });
   if (!employee) {
     return NextResponse.json({ error: "従業員が見つかりません" }, { status: 404 });
   }

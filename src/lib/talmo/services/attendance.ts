@@ -9,6 +9,7 @@ import {
   requireEmployeeId,
 } from "../authz";
 import { type BreakInterval, daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
+import { tenantDb } from "../tenant";
 
 export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction";
 /** 締めを止める(確認待ち)問題 */
@@ -198,7 +199,7 @@ export async function getAttendanceBoard(db: Db, actor: Actor, input: { storeId:
     where: { storeId: input.storeId, status: "pending" },
     orderBy: { createdAt: "asc" },
   });
-  const names = await db.employee.findMany({ where: { id: { in: pending.map((p) => p.employeeId) } }, select: { id: true, name: true } });
+  const names = await tenantDb(db, actor).employees.names(pending.map((p) => p.employeeId));
   const closes = await db.attendanceClose.findMany({ where: { storeId: input.storeId }, orderBy: { periodStart: "desc" }, take: 6 });
   return {
     rows,
@@ -297,7 +298,7 @@ export async function decideCorrection(
   input: { id: string; decision: string; note?: string }
 ) {
   if (input.decision !== "approve" && input.decision !== "reject") throw new HttpError(400, "操作が正しくありません");
-  const corr = await db.attendanceCorrection.findUnique({ where: { id: input.id } });
+  const corr = await tenantDb(db, actor).attendanceCorrections.get(input.id);
   if (!corr) throw new HttpError(403, "この店舗の操作を行う権限がありません");
   assertStoreManager(actor, corr.storeId);
   const note = input.note?.trim() || null;

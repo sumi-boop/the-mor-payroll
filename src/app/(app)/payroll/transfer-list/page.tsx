@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { TransferList } from "./transfer-list";
 
@@ -15,7 +16,7 @@ export default async function TransferListPage({
       where: { targetMonth, isConfirmed: true },
       include: { employee: true },
     }),
-    prisma.employee.count({ where: { status: "active" } }),
+    prisma.employee.count({ where: { ...LEGACY_SCOPE, status: "active" } }),
   ]);
 
   const rows = records

@@ -15,7 +15,9 @@ export default async function setup() {
     if (fs.existsSync(p)) fs.rmSync(p);
   }
 
-  execSync("npx prisma db push --accept-data-loss --skip-generate", {
+  // スキーマ変更(AuditLog.companyId・Employeeの法人内一意など)を試験DBとPrismaクライアントの両方へ反映する。
+  // --skip-generate を付けないため、古い生成済みクライアントのまま試験が走ることはない
+  execSync("npx prisma db push --accept-data-loss", {
     cwd: process.cwd(),
     env: { ...process.env, DATABASE_URL: `file:${testDbPath}` },
     stdio: "inherit",

@@ -18,18 +18,20 @@ import {
   shiftInstants,
   weekdayOf,
 } from "../time";
+import { tenantDb } from "../tenant";
 
 const MAX_PERIOD_DAYS = 31;
 
-async function loadPeriod(db: Db, periodId: string) {
-  const period = await db.shiftPeriod.findUnique({ where: { id: periodId }, include: { store: true } });
+/** 自法人の店舗のシフト期間。別法人・存在しないものは同じ404 */
+async function loadPeriod(db: Db, actor: Actor, periodId: string) {
+  const period = await tenantDb(db, actor).shiftPeriods.get(periodId);
   if (!period) throw new HttpError(404, "シフト期間が見つかりません");
   return period;
 }
 
-/** 店長: 担当店舗のシフト期間。存在しない/担当外はどちらも403 */
+/** 店長: 担当店舗のシフト期間。存在しない/担当外/別法人はどれも403 */
 async function managerPeriod(db: Db, actor: Actor, periodId: string) {
-  const period = await db.shiftPeriod.findUnique({ where: { id: periodId }, include: { store: true } });
+  const period = await tenantDb(db, actor).shiftPeriods.get(periodId);
   if (!period || actor.role !== "manager" || !actor.managedStoreIds.includes(period.storeId)) {
     throw new HttpError(403, "この店舗の操作を行う権限がありません");
   }
@@ -108,7 +110,7 @@ export async function submitPreferences(
   input: { periodId: string; items: PreferenceInput[] }
 ) {
   const employeeId = requireEmployeeId(actor);
-  const period = await loadPeriod(db, input.periodId);
+  const period = await loadPeriod(db, actor, input.periodId);
   // 自分が所属・応援する店舗の期間だけ(他店舗は存在も伏せて404)
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   if (!storeIds.includes(period.storeId)) throw new HttpError(404, "シフト期間が見つかりません");
@@ -238,7 +240,7 @@ export async function saveAssignment(
     throw new HttpError(400, "期間外の日付です");
   }
   if (!isValidTime(input.startTime) || !isValidTime(input.endTime)) throw new HttpError(400, "時刻が正しくありません");
-  await assertEmployeeInStore(db, input.employeeId, period.storeId);
+  await assertEmployeeInStore(db, actor.companyId, input.employeeId, period.storeId);
   const published = period.status === "published";
   const reason = input.reason?.trim();
   if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
@@ -347,10 +349,7 @@ export async function publishPeriod(db: Db, actor: Actor, input: { periodId: str
 export async function listChangeLogs(db: Db, actor: Actor, periodId: string) {
   await managerPeriod(db, actor, periodId);
   const logs = await db.shiftChangeLog.findMany({ where: { periodId }, orderBy: { createdAt: "asc" } });
-  const emp = await db.employee.findMany({
-    where: { id: { in: logs.map((l) => l.employeeId).filter((x): x is string => !!x) } },
-    select: { id: true, name: true },
-  });
+  const emp = await tenantDb(db, actor).employees.names(logs.map((l) => l.employeeId).filter((x): x is string => !!x));
   const names = new Map(emp.map((e) => [e.id, e.name]));
   return logs.map((l) => ({
     id: l.id,
@@ -367,10 +366,7 @@ export async function listChangeLogs(db: Db, actor: Actor, periodId: string) {
 
 export async function listManagerStores(db: Db, actor: Actor) {
   requireRole(actor, "manager");
-  const stores = await db.store.findMany({
-    where: { id: { in: actor.managedStoreIds }, companyId: actor.companyId },
-    orderBy: { name: "asc" },
-  });
+  const stores = await tenantDb(db, actor).stores.listByIds(actor.managedStoreIds);
   const periods = await db.shiftPeriod.findMany({
     where: { storeId: { in: stores.map((s) => s.id) } },
     orderBy: { startDate: "desc" },

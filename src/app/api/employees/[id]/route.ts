@@ -5,6 +5,7 @@ import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { EmployeeInputSchema } from "@/lib/validation/employee";
 import { recordAuditLog } from "@/lib/audit";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 
 export async function GET(
   _request: NextRequest,
@@ -14,7 +15,7 @@ export async function GET(
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;
-  const employee = await prisma.employee.findUnique({ where: { id } });
+  const employee = await prisma.employee.findFirst({ where: { id, ...LEGACY_SCOPE } });
   if (!employee) {
     return NextResponse.json({ error: "従業員が見つかりません" }, { status: 404 });
   }
@@ -39,9 +40,17 @@ export async function PATCH(
   }
   const data = parsed.data;
 
-  const existing = await prisma.employee.findUnique({ where: { id } });
+  const existing = await prisma.employee.findFirst({ where: { id, ...LEGACY_SCOPE } });
   if (!existing) {
     return NextResponse.json({ error: "従業員が見つかりません" }, { status: 404 });
+  }
+  if (data.employeeNumber) {
+    // 旧アプリ(法人なし)の従業員番号の重複確認(NULL法人はDB一意制約の対象外のため)
+    const dup = await prisma.employee.findFirst({
+      where: { ...LEGACY_SCOPE, employeeNumber: data.employeeNumber, id: { not: id } },
+      select: { id: true },
+    });
+    if (dup) return NextResponse.json({ error: "この従業員番号は既に使われています" }, { status: 409 });
   }
 
   const employee = await prisma.employee.update({

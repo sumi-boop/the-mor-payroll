@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { SalariedPayrollManager } from "./salaried-payroll-manager";
 import { EmptyState } from "@/components/empty-state";
@@ -12,7 +13,7 @@ export default async function SalariedPayrollPage({
   const targetMonth = await resolveTargetMonth(sp.month);
 
   const employees = await prisma.employee.findMany({
-    where: { employmentType: "full_time", status: "active" },
+    where: { ...LEGACY_SCOPE, employmentType: "full_time", status: "active" },
     orderBy: { name: "asc" },
   });
 
