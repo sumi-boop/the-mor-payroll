@@ -9,7 +9,7 @@ export const DEMO_PASSWORD = "Demo-Pass-1234!";
 
 export type Demo = Awaited<ReturnType<typeof seedDemo>>;
 
-export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = {}) {
+export async function seedDemo(db: Pick<PrismaClient, "company" | "store" | "employee" | "employeeStore" | "user" | "storeManager" | "payRule" | "fixedShift">, opts: { realHash?: boolean } = {}) {
   // 自動テストでは速度のためダミーのハッシュ値を使う(ログインしない)
   const hash = opts.realHash ? await bcrypt.hash(DEMO_PASSWORD, 10) : "dummy-hash-not-for-login";
   const bank = (n: string, kana: string) => `ダミー銀行 ダミー支店 普通 000${n} ${kana}`;
@@ -31,13 +31,13 @@ export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = 
   const emp4 = await mkEmp(companyA.id, "試験 四郎", "T-A004");
   const empB = await mkEmp(companyB.id, "別法人 花子", "T-B001");
 
-  const link = (employeeId: string, storeId: string, kind: string) => db.employeeStore.create({ data: { employeeId, storeId, kind } });
-  await link(emp1.id, store1.id, "primary");
-  await link(emp1.id, store2.id, "support");
-  await link(emp2.id, store1.id, "primary");
-  await link(emp3.id, store2.id, "primary");
-  await link(emp4.id, store1.id, "primary");
-  await link(empB.id, storeB.id, "primary");
+  const link = (employeeId: string, storeId: string, kind: string, companyId: string) => db.employeeStore.create({ data: { companyId, employeeId, storeId, kind } });
+  await link(emp1.id, store1.id, "primary", companyA.id);
+  await link(emp1.id, store2.id, "support", companyA.id);
+  await link(emp2.id, store1.id, "primary", companyA.id);
+  await link(emp3.id, store2.id, "primary", companyA.id);
+  await link(emp4.id, store1.id, "primary", companyA.id);
+  await link(empB.id, storeB.id, "primary", companyB.id);
 
   const mkUser = (loginId: string, name: string, role: string, companyId: string, employeeId?: string) =>
     db.user.create({ data: { loginId, name, passwordHash: hash, role, companyId, employeeId } });
@@ -51,9 +51,9 @@ export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = 
   const mgrB = await mkUser("mgr-b1", "別法人 店長(試験)", "manager", companyB.id);
   const payA = await mkUser("pay-a", "給与担当A(試験)", "payroll", companyA.id);
   const payB = await mkUser("pay-b", "給与担当B(試験)", "payroll", companyB.id);
-  await db.storeManager.create({ data: { userId: mgr1.id, storeId: store1.id } });
-  await db.storeManager.create({ data: { userId: mgr2.id, storeId: store2.id } });
-  await db.storeManager.create({ data: { userId: mgrB.id, storeId: storeB.id } });
+  await db.storeManager.create({ data: { companyId: companyA.id, userId: mgr1.id, storeId: store1.id } });
+  await db.storeManager.create({ data: { companyId: companyA.id, userId: mgr2.id, storeId: store2.id } });
+  await db.storeManager.create({ data: { companyId: companyB.id, userId: mgrB.id, storeId: storeB.id } });
 
   // 給与計算ルール(架空の試験設定): 週の起算日=月曜、法定休日=毎週日曜、四捨五入・月内の項目ごとに合算後に1回
   for (const [companyId, userId] of [[companyA.id, payA.id], [companyB.id, payB.id]]) {
@@ -63,7 +63,7 @@ export async function seedDemo(db: PrismaClient, opts: { realHash?: boolean } = 
   }
 
   // 固定勤務: 試験二郎は本店の月曜 10:00-19:00
-  await db.fixedShift.create({ data: { employeeId: emp2.id, storeId: store1.id, weekday: 1, startTime: "10:00", endTime: "19:00" } });
+  await db.fixedShift.create({ data: { companyId: companyA.id, employeeId: emp2.id, storeId: store1.id, weekday: 1, startTime: "10:00", endTime: "19:00" } });
 
   return {
     companyA, companyB, store1, store2, storeB,

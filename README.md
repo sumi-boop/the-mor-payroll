@@ -1,5 +1,11 @@
 # THE MOR 給与明細自動作成Webアプリ
 
+> **⚠ このブランチ(Phase B)は PostgreSQL専用の候補です。** DBは SQLite から PostgreSQL(RLSつき)へ移行しており、
+> 以下の「SQLite」「`prisma db push`」「`better-sqlite3`」に関する記述は **Phase A 以前の内容で、このブランチでは無効**です。
+> 構成・手順・ロール・ロールバックは [docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md](docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md) を参照してください。
+> 旧給与アプリのデータ移行(SQLite → PostgreSQL `legacy` schema)は**未実行**です。外部DB・デプロイは未決裁です。
+
+
 毎月のCSVを取り込み、勤怠実績と支給額から給与明細を計算・確認し、A4の給与明細PDF(個別/ZIP一括)を発行する社内向け給与明細作成アプリです。
 
 ---

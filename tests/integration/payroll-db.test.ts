@@ -1,5 +1,5 @@
 /**
- * DB(Prisma + better-sqlite3アダプタ)を用いた統合テスト。
+ * DB(Prisma + PostgreSQLアダプタ。旧給与アプリは legacy schema)を用いた統合テスト。
  * Next.jsのルートハンドラ自体は認証・セッション処理と密結合なため、
  * ここでは各APIルートが実際に行っているデータ操作ロジックを直接
  * Prisma経由で再現し、以下のデータ整合性要件を検証する。
@@ -13,7 +13,7 @@ import { testPrisma, resetDb } from "../testDb";
 import { calcTotalDeduction, calcNetPayment, residentTaxMonthRange } from "@/lib/payroll/calc";
 
 async function createAdminUser() {
-  return testPrisma.user.create({
+  return testPrisma.legacyUser.create({
     data: {
       loginId: `admin-${Math.random().toString(36).slice(2)}`,
       name: "テスト管理者",
@@ -23,7 +23,7 @@ async function createAdminUser() {
 }
 
 async function createEmployee(name: string) {
-  return testPrisma.employee.create({
+  return testPrisma.legacyEmployee.create({
     data: { name, nameNormalized: name, status: "active" },
   });
 }

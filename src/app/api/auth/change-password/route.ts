@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
+import { findTenantUserById } from "@/lib/talmo/authz";
+import { withTenant } from "@/lib/talmo/tenantContext";
 import { requireApiSession } from "@/lib/auth/apiAuth";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { deleteSession } from "@/lib/auth/session";
@@ -36,7 +38,10 @@ export async function POST(request: Request) {
     );
   }
 
-  const user = await prisma.user.findUnique({ where: { id: auth.session.userId } });
+  const isLegacy = auth.session.role === "admin";
+  const user = isLegacy
+    ? await prisma.legacyUser.findUnique({ where: { id: auth.session.userId } })
+    : await findTenantUserById(prisma, auth.session.userId);
   if (!user?.isActive) {
     return NextResponse.json({ error: "認証が必要です" }, { status: 401 });
   }
@@ -52,7 +57,12 @@ export async function POST(request: Request) {
   }
 
   const passwordHash = await hashPassword(parsed.data.newPassword);
-  await prisma.user.update({ where: { id: user.id }, data: { passwordHash } });
+  if (isLegacy) {
+    await prisma.legacyUser.update({ where: { id: user.id }, data: { passwordHash } });
+  } else {
+    const { id: userId, companyId } = user as { id: string; companyId: string };
+    await withTenant(prisma, { companyId, userId }, (tx) => tx.user.update({ where: { id: userId }, data: { passwordHash } }));
+  }
   await recordAuditLog({ userId: user.id, action: "password_change" });
   await deleteSession();
 

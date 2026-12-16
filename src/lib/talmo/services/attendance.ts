@@ -2,6 +2,8 @@ import {
   type Actor,
   type Db,
   HttpError,
+  atomic,
+  scoped,
   assertStoreManager,
   auditLog,
   employeeStoreIds,
@@ -83,20 +85,19 @@ export function sessionOf(events: Ev[]) {
  * 店舗・期間の日別勤怠(シフトとの差、打刻漏れ、日またぎ、店舗応援を含む)。
  * 承認済みの修正申請は実績に反映し、未承認の申請がある日は「確認待ち」にする。
  */
-export async function computeStoreDays(db: Db, storeId: string, from: string, to: string): Promise<DayRow[]> {
+async function computeStoreDays(db: Db, storeId: string, from: string, to: string): Promise<DayRow[]> {
   const members = await db.employeeStore.findMany({
     where: { storeId },
     include: { employee: { select: { id: true, name: true } } },
   });
   const memberIds = members.map((m) => m.employeeId);
-  const [events, corrections, assignments, records] = await Promise.all([
-    db.timeEvent.findMany({ where: { storeId, workDate: { gte: from, lte: to } } }),
-    db.attendanceCorrection.findMany({ where: { storeId, workDate: { gte: from, lte: to } }, orderBy: { createdAt: "asc" } }),
-    db.shiftAssignment.findMany({
-      where: { storeId, date: { gte: from, lte: to }, period: { status: "published" } },
-    }),
-    db.attendanceRecord.findMany({ where: { storeId, workDate: { gte: from, lte: to } } }),
-  ]);
+  // 法人コンテキストのトランザクション(=1接続)内なので、問い合わせは直列に実行する
+  const events = await db.timeEvent.findMany({ where: { storeId, workDate: { gte: from, lte: to } } });
+  const corrections = await db.attendanceCorrection.findMany({ where: { storeId, workDate: { gte: from, lte: to } }, orderBy: { createdAt: "asc" } });
+  const assignments = await db.shiftAssignment.findMany({
+    where: { storeId, date: { gte: from, lte: to }, period: { status: "published" } },
+  });
+  const records = await db.attendanceRecord.findMany({ where: { storeId, workDate: { gte: from, lte: to } } });
   const primaryStores = await db.employeeStore.findMany({
     where: { employeeId: { in: memberIds }, kind: "primary" },
   });
@@ -190,7 +191,7 @@ export async function computeStoreDays(db: Db, storeId: string, from: string, to
   return rows;
 }
 
-export async function getAttendanceBoard(db: Db, actor: Actor, input: { storeId: string; from: string; to: string }) {
+async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: string; from: string; to: string }) {
   assertStoreManager(actor, input.storeId);
   if (!isValidDate(input.from) || !isValidDate(input.to) || input.from > input.to) throw new HttpError(400, "対象期間が正しくありません");
   if (daysBetween(input.from, input.to) > 62) throw new HttpError(400, "対象期間は2か月以内にしてください");
@@ -222,7 +223,7 @@ export async function getAttendanceBoard(db: Db, actor: Actor, input: { storeId:
   };
 }
 
-export async function submitCorrection(
+async function submitCorrectionImpl(
   db: Db,
   actor: Actor,
   input: { storeId: string; workDate: string; reason: string; clockIn?: string | null; clockOut?: string | null; breakMinutes?: number | null }
@@ -261,6 +262,7 @@ export async function submitCorrection(
 
   const created = await db.attendanceCorrection.create({
     data: {
+      companyId: actor.companyId,
       employeeId,
       storeId: input.storeId,
       workDate: input.workDate,
@@ -274,7 +276,7 @@ export async function submitCorrection(
   return { id: created.id, status: created.status };
 }
 
-export async function listMyCorrections(db: Db, actor: Actor) {
+async function listMyCorrectionsImpl(db: Db, actor: Actor) {
   const employeeId = requireEmployeeId(actor);
   const rows = await db.attendanceCorrection.findMany({
     where: { employeeId },
@@ -292,7 +294,7 @@ export async function listMyCorrections(db: Db, actor: Actor) {
 }
 
 /** 店長の承認・却下。並行して同じ申請を処理しても、勝つのは1件だけ。 */
-export async function decideCorrection(
+async function decideCorrectionImpl(
   db: Db,
   actor: Actor,
   input: { id: string; decision: string; note?: string }
@@ -340,7 +342,7 @@ async function applyApprovedToClosedDay(db: Db, actor: Actor, correctionId: stri
 }
 
 /** 勤怠の締め。確認待ちがある間は締められない。同じ期間の再実行は新しい記録を作らない。 */
-export async function closeAttendance(db: Db, actor: Actor, input: { storeId: string; periodStart: string; periodEnd: string }) {
+async function closeAttendanceImpl(db: Db, actor: Actor, input: { storeId: string; periodStart: string; periodEnd: string }) {
   assertStoreManager(actor, input.storeId);
   if (!isValidDate(input.periodStart) || !isValidDate(input.periodEnd) || input.periodStart > input.periodEnd) {
     throw new HttpError(400, "対象期間が正しくありません");
@@ -362,14 +364,14 @@ export async function closeAttendance(db: Db, actor: Actor, input: { storeId: st
   const targets = rows.filter((r) => r.clockIn && r.clockOut && !r.closed);
 
   try {
-    return await db.$transaction(async (tx) => {
-      const t = tx as unknown as Db;
+    return await atomic(db, async (t) => {
       const close = await t.attendanceClose.create({
-        data: { storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd, closedById: actor.userId },
+        data: { companyId: actor.companyId, storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd, closedById: actor.userId },
       });
       for (const r of targets) {
         await t.attendanceRecord.create({
           data: {
+            companyId: actor.companyId,
             closeId: close.id,
             employeeId: r.employeeId,
             storeId: input.storeId,
@@ -397,3 +399,9 @@ export async function closeAttendance(db: Db, actor: Actor, input: { storeId: st
   }
 }
 
+// 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+export const getAttendanceBoard = scoped(getAttendanceBoardImpl);
+export const submitCorrection = scoped(submitCorrectionImpl);
+export const listMyCorrections = scoped(listMyCorrectionsImpl);
+export const decideCorrection = scoped(decideCorrectionImpl);
+export const closeAttendance = scoped(closeAttendanceImpl);

@@ -1,10 +1,14 @@
-import { testPrisma, resetDb } from "../testDb";
+import { appPrisma, testPrisma, resetDb, disconnectAll } from "../testDb";
 import { seedDemo, type Demo } from "@/lib/talmo/demoData";
 import { loadActor, type Actor } from "@/lib/talmo/authz";
 import { punch } from "@/lib/talmo/services/punch";
 import { addDays, parseJst } from "@/lib/talmo/time";
 
-export const db = testPrisma;
+/** サービス・API・repository を呼ぶ接続。アプリ通常ロール(talmo_app)なのでRLSが効く */
+export const db = appPrisma;
+/** 試験データの投入・削除・結果の直接確認用。管理ロールでRLSの対象外。サービスには渡さない */
+export const admin = testPrisma;
+export { disconnectAll };
 export const MONTH = "2026-12";
 export const PAY_DATE = "2026-12-25";
 
@@ -17,7 +21,7 @@ export type World = {
 
 export async function freshWorld(): Promise<World> {
   await resetDb();
-  const d = await seedDemo(db);
+  const d = await seedDemo(admin);
   const a = (id: string) => loadActor(db, id);
   return {
     d,

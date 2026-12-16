@@ -3,11 +3,14 @@ import {
   type Actor,
   type Db,
   HttpError,
+  atomic,
+  scoped,
   auditLog,
   isUniqueViolation,
   requireRole,
 } from "../authz";
 import { tenantDb } from "../tenant";
+import { withTenant } from "../tenantContext";
 import { calcNetPayment, calcTotalDeduction } from "@/lib/payroll/calc";
 import {
   DEDUCTION_KINDS,
@@ -109,7 +112,7 @@ async function companyEmployee(db: Db, actor: Actor, employeeId: string) {
   return emp;
 }
 
-export async function setPayTerm(
+async function setPayTermImpl(
   db: Db,
   actor: Actor,
   input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number }
@@ -137,7 +140,7 @@ export async function setPayTerm(
   };
   const row = await db.payTerm.upsert({
     where: { employeeId_effectiveFrom: { employeeId: input.employeeId, effectiveFrom: input.effectiveFrom } },
-    create: { employeeId: input.employeeId, effectiveFrom: input.effectiveFrom, ...data },
+    create: { companyId: actor.companyId, employeeId: input.employeeId, effectiveFrom: input.effectiveFrom, ...data },
     update: data,
   });
   await auditLog(db, actor, "pay_term_set", "PayTerm", row.id);
@@ -158,11 +161,14 @@ export type RuleSet = {
   snapshot: Record<string, unknown>;
 };
 
-export async function loadRuleSet(db: Db, companyId: string): Promise<RuleSet> {
-  const [row, holidayRows] = await Promise.all([
-    db.payRule.findUnique({ where: { companyId } }),
-    db.holidayDate.findMany({ where: { companyId }, orderBy: { date: "asc" } }),
-  ]);
+/** 法人の計算ルール。ルート接続で呼ばれても、この法人の検証済みコンテキストの中で読む */
+export async function loadRuleSet(rootDb: Db, companyId: string): Promise<RuleSet> {
+  return withTenant(rootDb, { companyId }, (db) => loadRuleSetIn(db, companyId));
+}
+
+async function loadRuleSetIn(db: Db, companyId: string): Promise<RuleSet> {
+  const row = await db.payRule.findUnique({ where: { companyId } });
+  const holidayRows = await db.holidayDate.findMany({ where: { companyId }, orderBy: { date: "asc" } });
   const missing: string[] = [];
   if (!row || row.weekStartDay == null || row.weekStartDay < 0 || row.weekStartDay > 6) missing.push("week_start");
   const hr = row?.holidayRule;
@@ -195,7 +201,7 @@ export async function loadRuleSet(db: Db, companyId: string): Promise<RuleSet> {
   };
 }
 
-export async function getPayRules(db: Db, actor: Actor, targetMonth: string) {
+async function getPayRulesImpl(db: Db, actor: Actor, targetMonth: string) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const { first, last } = monthRange(targetMonth);
@@ -212,7 +218,7 @@ export async function getPayRules(db: Db, actor: Actor, targetMonth: string) {
   };
 }
 
-export async function setPayRule(
+async function setPayRuleImpl(
   db: Db,
   actor: Actor,
   input: { weekStartDay: number; holidayRule: string; legalHolidayWeekday?: number | null; roundingMode: string; roundingScope: string }
@@ -238,7 +244,7 @@ export async function setPayRule(
 }
 
 /** 日付ごとの休日区分。none は指定の取り消し(曜日ルールへ戻る) */
-export async function setHoliday(db: Db, actor: Actor, input: { date: string; kind: string }) {
+async function setHolidayImpl(db: Db, actor: Actor, input: { date: string; kind: string }) {
   requireRole(actor, "payroll");
   if (!isValidDate(input.date)) throw new HttpError(400, "日付が正しくありません");
   if (!["legal", "scheduled", "none"].includes(input.kind)) throw new HttpError(400, "休日の区分が正しくありません");
@@ -257,7 +263,7 @@ export async function setHoliday(db: Db, actor: Actor, input: { date: string; ki
 }
 
 /** 月給者の月次入力: 承認済みの、法定時間外のみ対象の実績額。0円は「承認済みの0円」として未入力と区別する */
-export async function setOvertimeInput(db: Db, actor: Actor, input: { employeeId: string; targetMonth: string; amount: number }) {
+async function setOvertimeInputImpl(db: Db, actor: Actor, input: { employeeId: string; targetMonth: string; amount: number }) {
   requireRole(actor, "payroll");
   const emp = await companyEmployee(db, actor, input.employeeId);
   if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
@@ -268,14 +274,14 @@ export async function setOvertimeInput(db: Db, actor: Actor, input: { employeeId
   const data = { amount: input.amount, decidedById: actor.userId, decidedAt: new Date() };
   const row = await db.monthlyOvertimeInput.upsert({
     where: { employeeId_targetMonth: { employeeId: emp.id, targetMonth: input.targetMonth } },
-    create: { employeeId: emp.id, targetMonth: input.targetMonth, ...data },
+    create: { companyId: actor.companyId, employeeId: emp.id, targetMonth: input.targetMonth, ...data },
     update: data,
   });
   await auditLog(db, actor, "overtime_input_decide", "MonthlyOvertimeInput", row.id, `amount=${input.amount}`);
   return { id: row.id };
 }
 
-export async function setDeduction(
+async function setDeductionImpl(
   db: Db,
   actor: Actor,
   input: { employeeId: string; targetMonth: string; kind: string; state: string; amount?: number; label?: string }
@@ -295,14 +301,14 @@ export async function setDeduction(
   const data = { state: input.state, amount, label: input.kind === "other" ? (input.label?.slice(0, 30) ?? null) : null, decidedById: actor.userId, decidedAt: new Date() };
   const row = await db.deductionDecision.upsert({
     where: { employeeId_targetMonth_kind: { employeeId: input.employeeId, targetMonth: input.targetMonth, kind: input.kind } },
-    create: { employeeId: input.employeeId, targetMonth: input.targetMonth, kind: input.kind, ...data },
+    create: { companyId: actor.companyId, employeeId: input.employeeId, targetMonth: input.targetMonth, kind: input.kind, ...data },
     update: data,
   });
   await auditLog(db, actor, "deduction_decide", "DeductionDecision", row.id, `kind=${input.kind} state=${input.state}`);
   return { id: row.id };
 }
 
-export async function listDeductionSetup(db: Db, actor: Actor, targetMonth: string) {
+async function listDeductionSetupImpl(db: Db, actor: Actor, targetMonth: string) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const employees = await tenantDb(db, actor).employees.activeForPay(targetMonth);
@@ -332,17 +338,23 @@ export async function listDeductionSetup(db: Db, actor: Actor, targetMonth: stri
  * 給与計算。承認済み勤怠(店長が締めた AttendanceRecord)だけを読む。
  * 時給者は原本T01〜T06の規則(payEngine)で計算し、設定が足りなければ0円で確定せず「要確認」で止める。
  */
-export async function buildLines(db: Db, companyId: string, targetMonth: string, ruleSet?: RuleSet): Promise<LineDraft[]> {
+export async function buildLines(rootDb: Db, companyId: string, targetMonth: string, ruleSet?: RuleSet): Promise<LineDraft[]> {
+  return withTenant(rootDb, { companyId }, (db) => buildLinesIn(db, companyId, targetMonth, ruleSet));
+}
+
+async function buildLinesIn(db: Db, companyId: string, targetMonth: string, ruleSet?: RuleSet): Promise<LineDraft[]> {
   const { first, last } = monthRange(targetMonth);
-  const rs = ruleSet ?? (await loadRuleSet(db, companyId));
+  const rs = ruleSet ?? (await loadRuleSetIn(db, companyId));
   // 週40時間の累計には、月初を含む週の前月分の勤務も使う(週の起算日は設定値)
   const from = rs.rules ? lookbackStart(first, rs.rules.weekStartDay) : first;
   const employees = await tenantDb(db, { companyId }).employees.activeForPay(targetMonth);
   const ids = employees.map((e) => e.id);
-  const [records, events] = await Promise.all([
-    db.attendanceRecord.findMany({ where: { employeeId: { in: ids }, workDate: { gte: from, lte: last }, store: { companyId } } }),
-    db.timeEvent.findMany({ where: { employeeId: { in: ids }, workDate: { gte: first, lte: last }, store: { companyId } }, select: { employeeId: true, storeId: true, workDate: true } }),
-  ]);
+  // 1接続(=法人コンテキストのトランザクション)内なので、問い合わせは直列に実行する
+  const records = await db.attendanceRecord.findMany({ where: { companyId, employeeId: { in: ids }, workDate: { gte: from, lte: last } } });
+  const events = await db.timeEvent.findMany({
+    where: { companyId, employeeId: { in: ids }, workDate: { gte: first, lte: last } },
+    select: { employeeId: true, storeId: true, workDate: true },
+  });
 
   const lines: LineDraft[] = [];
   for (const e of employees) {
@@ -462,9 +474,11 @@ function fingerprint(lines: LineDraft[]): string {
   return createHash("sha256").update(JSON.stringify(lines)).digest("hex");
 }
 
-function lineToCreate(runId: string, l: LineDraft, extra: { paidBefore: number; payableDelta: number }) {
-  const { flags, ...rest } = l;
-  return { runId, ...rest, flagsJson: JSON.stringify(flags), ...extra };
+function lineToCreate(companyId: string, runId: string, l: LineDraft, extra: { paidBefore: number; payableDelta: number }) {
+  // 前の版の行をそのまま写す場合に、旧の id / runId / companyId を持ち込まないよう、この版の値を最後に置く
+  const { flags, ...rest } = l as LineDraft & { id?: string; runId?: string; companyId?: string };
+  delete rest.id;
+  return { ...rest, companyId, runId, flagsJson: JSON.stringify(flags), ...extra };
 }
 
 async function latestFinalized(db: Db, companyId: string, targetMonth: string) {
@@ -479,7 +493,7 @@ function paidThrough(prev: { lines: { employeeId: string; paidBefore: number; pa
 }
 
 /** 下書きを作る/作り直す。確定済み版は変更せず、確定後の再計算は次の版(訂正版)になる */
-export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: string; payDate: string }) {
+async function computeDraftImpl(db: Db, actor: Actor, input: { targetMonth: string; payDate: string }) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   if (!isValidDate(input.payDate)) throw new HttpError(400, "支給日が正しくありません");
@@ -493,8 +507,7 @@ export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: s
   const prevOnly = (prev?.lines ?? []).filter((p) => !lines.some((l) => l.employeeId === p.employeeId));
 
   try {
-    const runId = await db.$transaction(async (tx) => {
-      const t = tx as unknown as Db;
+    const runId = await atomic(db, async (t) => {
       let run = await t.payrollRun.findUnique({ where: { companyId_targetMonth_version: { companyId: actor.companyId, targetMonth: input.targetMonth, version } } });
       if (run && run.status === "finalized") throw new HttpError(409, "この版は既に確定されています");
       if (!run) run = await t.payrollRun.create({ data: { companyId: actor.companyId, targetMonth: input.targetMonth, version, payDate: input.payDate, rulesJson } });
@@ -502,12 +515,12 @@ export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: s
       await t.payrollRunLine.deleteMany({ where: { runId: run.id } });
       for (const l of lines) {
         const paidBefore = paid.get(l.employeeId) ?? 0;
-        await t.payrollRunLine.create({ data: lineToCreate(run.id, l, { paidBefore, payableDelta: Math.max(0, l.netPayment - paidBefore) }) });
+        await t.payrollRunLine.create({ data: lineToCreate(actor.companyId, run.id, l, { paidBefore, payableDelta: Math.max(0, l.netPayment - paidBefore) }) });
       }
       for (const p of prevOnly) {
         const paidBefore = paid.get(p.employeeId) ?? 0;
         await t.payrollRunLine.create({
-          data: lineToCreate(run.id, { ...(p as unknown as LineDraft), netPayment: 0, totalPayment: 0, flags: [] }, { paidBefore, payableDelta: 0 }),
+          data: lineToCreate(actor.companyId, run.id, { ...(p as unknown as LineDraft), netPayment: 0, totalPayment: 0, flags: [] }, { paidBefore, payableDelta: 0 }),
         });
       }
       return run.id;
@@ -521,7 +534,7 @@ export async function computeDraft(db: Db, actor: Actor, input: { targetMonth: s
 
 export type RunView = Awaited<ReturnType<typeof getRun>>;
 
-export async function getRun(db: Db, actor: Actor, runId: string) {
+async function getRunImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
@@ -552,7 +565,7 @@ export function summarize(lines: { totalPayment: number; totalDeduction: number;
   };
 }
 
-export async function listRuns(db: Db, actor: Actor, targetMonth: string) {
+async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
   requireRole(actor, "payroll");
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const runs = await tenantDb(db, actor).payrollRuns.list(targetMonth);
@@ -563,7 +576,7 @@ export async function listRuns(db: Db, actor: Actor, targetMonth: string) {
  * 給与期間の確定。要確認が残る/計算後にデータが変わった場合は確定しない。
  * 同じ版を何度確定しても、確定版は1つのまま(並行実行でも勝つのは1件)。
  */
-export async function finalizeRun(db: Db, actor: Actor, input: { runId: string }) {
+async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
   requireRole(actor, "payroll");
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(input.runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
@@ -591,7 +604,7 @@ export async function finalizeRun(db: Db, actor: Actor, input: { runId: string }
 
 // ---------------- 従業員本人の明細 ----------------
 
-export async function listMyPayslips(db: Db, actor: Actor) {
+async function listMyPayslipsImpl(db: Db, actor: Actor) {
   requireRole(actor, "employee", "manager");
   if (!actor.employeeId) throw new HttpError(403, "従業員情報が紐付いていません");
   const lines = await db.payrollRunLine.findMany({
@@ -610,3 +623,16 @@ export async function listMyPayslips(db: Db, actor: Actor) {
   }));
 }
 
+// 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+export const setPayTerm = scoped(setPayTermImpl);
+export const getPayRules = scoped(getPayRulesImpl);
+export const setPayRule = scoped(setPayRuleImpl);
+export const setHoliday = scoped(setHolidayImpl);
+export const setOvertimeInput = scoped(setOvertimeInputImpl);
+export const setDeduction = scoped(setDeductionImpl);
+export const listDeductionSetup = scoped(listDeductionSetupImpl);
+export const computeDraft = scoped(computeDraftImpl);
+export const getRun = scoped(getRunImpl);
+export const listRuns = scoped(listRunsImpl);
+export const finalizeRun = scoped(finalizeRunImpl);
+export const listMyPayslips = scoped(listMyPayslipsImpl);

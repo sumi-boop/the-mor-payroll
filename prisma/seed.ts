@@ -7,21 +7,15 @@
  * 本番運用前に必ずパスワードを変更すること。
  */
 import "dotenv/config";
-import path from "node:path";
 import { PrismaClient } from "@prisma/client";
-import { PrismaBetterSQLite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import bcrypt from "bcryptjs";
 
-function resolveDbUrl(): string {
-  const raw = process.env.DATABASE_URL ?? "file:./prisma/dev.db";
-  const withoutScheme = raw.replace(/^file:/, "");
-  if (path.isAbsolute(withoutScheme)) return withoutScheme;
-  return path.join(process.cwd(), withoutScheme);
-}
-
+// 旧給与アプリの初期管理者(legacy.users)を作る。オンボーディング相当の操作なので、管理ロールの DATABASE_URL で接続する
+// (アプリ通常ロール talmo_app の APP_DATABASE_URL ではない)。
 async function main() {
-  const adapter = new PrismaBetterSQLite3({ url: resolveDbUrl() });
-  const prisma = new PrismaClient({ adapter });
+  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL が未設定です");
+  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 
   if (
     (process.env.NODE_ENV === "production" || process.env.RENDER === "true") &&
@@ -34,7 +28,7 @@ async function main() {
   const password = process.env.ADMIN_PASSWORD ?? "ChangeMe123!";
   const name = process.env.ADMIN_NAME ?? "管理者";
 
-  const existing = await prisma.user.findUnique({ where: { loginId } });
+  const existing = await prisma.legacyUser.findUnique({ where: { loginId } });
   if (existing) {
     console.log(`ユーザー "${loginId}" は既に存在します。スキップします。`);
     await prisma.$disconnect();
@@ -42,7 +36,7 @@ async function main() {
   }
 
   const passwordHash = await bcrypt.hash(password, 12);
-  await prisma.user.create({
+  await prisma.legacyUser.create({
     data: {
       loginId,
       name,

@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { estimateIncomeTax } from "@/lib/payroll/incomeTax";
 
@@ -29,7 +28,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const employee = await prisma.employee.findFirst({ where: { id: employeeId, ...LEGACY_SCOPE } });
+  const employee = await prisma.legacyEmployee.findFirst({ where: { id: employeeId } });
   if (!employee) {
     return NextResponse.json({ error: "従業員が見つかりません" }, { status: 404 });
   }

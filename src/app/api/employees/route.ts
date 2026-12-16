@@ -5,7 +5,6 @@ import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { EmployeeInputSchema } from "@/lib/validation/employee";
 import { recordAuditLog } from "@/lib/audit";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 
 export async function GET(request: NextRequest) {
   const auth = await requireApiAdmin();
@@ -15,9 +14,8 @@ export async function GET(request: NextRequest) {
   const status = searchParams.get("status");
   const q = searchParams.get("q");
 
-  const employees = await prisma.employee.findMany({
+  const employees = await prisma.legacyEmployee.findMany({
     where: {
-      ...LEGACY_SCOPE,
       ...(status ? { status } : {}),
       ...(q
         ? {
@@ -51,16 +49,15 @@ export async function POST(request: NextRequest) {
 
   // 従業員番号は法人内一意。旧アプリ(法人なし)はSQLiteのNULL非重複でDB制約が効かないため、ここで確認する
   if (data.employeeNumber) {
-    const dup = await prisma.employee.findFirst({
-      where: { ...LEGACY_SCOPE, employeeNumber: data.employeeNumber },
+    const dup = await prisma.legacyEmployee.findFirst({
+      where: { employeeNumber: data.employeeNumber },
       select: { id: true },
     });
     if (dup) return NextResponse.json({ error: "この従業員番号は既に使われています" }, { status: 409 });
   }
 
-  const employee = await prisma.employee.create({
+  const employee = await prisma.legacyEmployee.create({
     data: {
-      ...LEGACY_SCOPE,
       name: data.name,
       nameNormalized: normalizeName(data.name),
       kana: data.kana ?? null,

@@ -2,6 +2,8 @@ import {
   type Actor,
   type Db,
   HttpError,
+  atomic,
+  scoped,
   assertEmployeeInStore,
   assertStoreManager,
   auditLog,
@@ -38,7 +40,7 @@ async function managerPeriod(db: Db, actor: Actor, periodId: string) {
   return period;
 }
 
-export async function createPeriod(
+async function createPeriodImpl(
   db: Db,
   actor: Actor,
   input: { storeId: string; startDate: string; endDate: string }
@@ -58,7 +60,7 @@ export async function createPeriod(
     return existing;
   }
   try {
-    const created = await db.shiftPeriod.create({ data: input });
+    const created = await db.shiftPeriod.create({ data: { ...input, companyId: actor.companyId } });
     await auditLog(db, actor, "shift_period_create", "ShiftPeriod", created.id);
     return created;
   } catch (e) {
@@ -68,7 +70,7 @@ export async function createPeriod(
 }
 
 /** 従業員: 所属・応援先店舗のシフト期間(提出画面用) */
-export async function listMyPeriods(db: Db, actor: Actor) {
+async function listMyPeriodsImpl(db: Db, actor: Actor) {
   const employeeId = requireEmployeeId(actor);
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   const periods = await db.shiftPeriod.findMany({
@@ -104,7 +106,7 @@ export type PreferenceInput = {
 };
 
 /** 希望勤務・休み希望の提出(同じ日の再提出は上書き。1日1件) */
-export async function submitPreferences(
+async function submitPreferencesImpl(
   db: Db,
   actor: Actor,
   input: { periodId: string; items: PreferenceInput[] }
@@ -133,11 +135,12 @@ export async function submitPreferences(
       throw new HttpError(400, "希望の種類が正しくありません");
     }
   }
-  await db.$transaction(
-    input.items.map((it) =>
-      db.shiftPreference.upsert({
+  await atomic(db, async (t) => {
+    for (const it of input.items) {
+      await t.shiftPreference.upsert({
         where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
         create: {
+          companyId: actor.companyId,
           periodId: period.id,
           employeeId,
           date: it.date,
@@ -152,15 +155,15 @@ export async function submitPreferences(
           endTime: it.kind === "work" ? it.endTime : null,
           note: it.note?.slice(0, 100) ?? null,
         },
-      })
-    )
-  );
+      });
+    }
+  });
   await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", period.id, `count=${input.items.length}`);
   return { saved: input.items.length };
 }
 
 /** 従業員: 公開済みの自分のシフトだけ */
-export async function getMyShifts(db: Db, actor: Actor, range: { from: string; to: string }) {
+async function getMyShiftsImpl(db: Db, actor: Actor, range: { from: string; to: string }) {
   const employeeId = requireEmployeeId(actor);
   const rows = await db.shiftAssignment.findMany({
     where: {
@@ -182,18 +185,17 @@ export async function getMyShifts(db: Db, actor: Actor, range: { from: string; t
 }
 
 /** 店長: 希望・割当・固定勤務・必要人数を1画面分まとめて返す */
-export async function getStoreBoard(db: Db, actor: Actor, periodId: string) {
+async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   const period = await managerPeriod(db, actor, periodId);
   const members = await db.employeeStore.findMany({
     where: { storeId: period.storeId },
     include: { employee: { select: { id: true, name: true } } },
   });
   const memberIds = members.map((m) => m.employeeId);
-  const [prefs, assignments, fixed] = await Promise.all([
-    db.shiftPreference.findMany({ where: { periodId } }),
-    db.shiftAssignment.findMany({ where: { periodId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] }),
-    db.fixedShift.findMany({ where: { storeId: period.storeId, employeeId: { in: memberIds } } }),
-  ]);
+  // 1つのトランザクション(=1接続)の中なので、問い合わせは直列に実行する(並列だとpgが非推奨警告を出し、pg 9で失敗する)
+  const prefs = await db.shiftPreference.findMany({ where: { periodId, companyId: actor.companyId } });
+  const assignments = await db.shiftAssignment.findMany({ where: { periodId, companyId: actor.companyId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
+  const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId, employeeId: { in: memberIds } } });
   const days = eachDate(period.startDate, period.endDate).map((date) => {
     const count = assignments.filter((a) => a.date === date).length;
     return { date, assigned: count, required: period.store.requiredHeadcount, shortage: Math.max(0, period.store.requiredHeadcount - count) };
@@ -212,7 +214,7 @@ function snapshotOf(a: { employeeId: string; date: string; startAt: Date; endAt:
   return { employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString() };
 }
 
-async function publishSnapshot(db: Db, periodId: string, actorId: string): Promise<number> {
+async function publishSnapshot(db: Db, companyId: string, periodId: string, actorId: string): Promise<number> {
   const rows = await db.shiftAssignment.findMany({ where: { periodId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
   const period = await db.shiftPeriod.update({
     where: { id: periodId },
@@ -220,6 +222,7 @@ async function publishSnapshot(db: Db, periodId: string, actorId: string): Promi
   });
   await db.shiftPublication.create({
     data: {
+      companyId,
       periodId,
       version: period.publishedVersion,
       snapshotJson: JSON.stringify(rows.map(snapshotOf)),
@@ -230,7 +233,7 @@ async function publishSnapshot(db: Db, periodId: string, actorId: string): Promi
 }
 
 /** シフトの追加・変更。公開後の変更は履歴に残し、新しい版として再公開する */
-export async function saveAssignment(
+async function saveAssignmentImpl(
   db: Db,
   actor: Actor,
   input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string }
@@ -246,20 +249,20 @@ export async function saveAssignment(
   if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
 
   const { startAt, endAt } = shiftInstants(input.date, input.startTime, input.endTime);
-  return db.$transaction(async (tx) => {
-    const t = tx as unknown as Db;
+  return atomic(db, async (t) => {
     const before = await t.shiftAssignment.findUnique({
       where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
     });
     const saved = await t.shiftAssignment.upsert({
       where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
-      create: { periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, startAt, endAt },
+      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, startAt, endAt },
       update: { startAt, endAt },
     });
     let version = period.publishedVersion;
-    if (published) version = await publishSnapshot(t, period.id, actor.userId);
+    if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
       data: {
+        companyId: actor.companyId,
         periodId: period.id,
         actorId: actor.userId,
         action: before ? "update" : "create",
@@ -275,22 +278,22 @@ export async function saveAssignment(
   });
 }
 
-export async function deleteAssignment(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string }) {
+async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string }) {
   const period = await managerPeriod(db, actor, input.periodId);
   const published = period.status === "published";
   const reason = input.reason?.trim();
   if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
-  return db.$transaction(async (tx) => {
-    const t = tx as unknown as Db;
+  return atomic(db, async (t) => {
     const before = await t.shiftAssignment.findUnique({
       where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
     });
     if (!before) throw new HttpError(404, "シフトが見つかりません");
     await t.shiftAssignment.delete({ where: { id: before.id } });
     let version = period.publishedVersion;
-    if (published) version = await publishSnapshot(t, period.id, actor.userId);
+    if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
       data: {
+        companyId: actor.companyId,
         periodId: period.id,
         actorId: actor.userId,
         action: "delete",
@@ -306,14 +309,12 @@ export async function deleteAssignment(db: Db, actor: Actor, input: { periodId: 
 }
 
 /** 固定勤務をシフト案に反映(休み希望の日・既にシフトがある日は飛ばす) */
-export async function applyFixedShifts(db: Db, actor: Actor, input: { periodId: string }) {
+async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: string }) {
   const period = await managerPeriod(db, actor, input.periodId);
   if (period.status === "published") throw new HttpError(409, "公開済みのため一括反映できません");
-  const [fixed, prefs, existing] = await Promise.all([
-    db.fixedShift.findMany({ where: { storeId: period.storeId } }),
-    db.shiftPreference.findMany({ where: { periodId: period.id, kind: "off" } }),
-    db.shiftAssignment.findMany({ where: { periodId: period.id } }),
-  ]);
+  const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId } });
+  const prefs = await db.shiftPreference.findMany({ where: { periodId: period.id, companyId: actor.companyId, kind: "off" } });
+  const existing = await db.shiftAssignment.findMany({ where: { periodId: period.id, companyId: actor.companyId } });
   const off = new Set(prefs.map((p) => `${p.employeeId}|${p.date}`));
   const have = new Set(existing.map((a) => `${a.employeeId}|${a.date}`));
   let created = 0;
@@ -323,7 +324,7 @@ export async function applyFixedShifts(db: Db, actor: Actor, input: { periodId: 
       if (off.has(key) || have.has(key)) continue;
       const { startAt, endAt } = shiftInstants(date, f.startTime, f.endTime);
       await db.shiftAssignment.create({
-        data: { periodId: period.id, storeId: period.storeId, employeeId: f.employeeId, date, startAt, endAt },
+        data: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: f.employeeId, date, startAt, endAt },
       });
       created++;
     }
@@ -332,13 +333,12 @@ export async function applyFixedShifts(db: Db, actor: Actor, input: { periodId: 
   return { created };
 }
 
-export async function publishPeriod(db: Db, actor: Actor, input: { periodId: string }) {
+async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string }) {
   const period = await managerPeriod(db, actor, input.periodId);
-  const version = await db.$transaction(async (tx) => {
-    const t = tx as unknown as Db;
-    const v = await publishSnapshot(t, period.id, actor.userId);
+  const version = await atomic(db, async (t) => {
+    const v = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
-      data: { periodId: period.id, actorId: actor.userId, action: "publish", version: v },
+      data: { companyId: actor.companyId, periodId: period.id, actorId: actor.userId, action: "publish", version: v },
     });
     return v;
   });
@@ -346,7 +346,7 @@ export async function publishPeriod(db: Db, actor: Actor, input: { periodId: str
   return { version };
 }
 
-export async function listChangeLogs(db: Db, actor: Actor, periodId: string) {
+async function listChangeLogsImpl(db: Db, actor: Actor, periodId: string) {
   await managerPeriod(db, actor, periodId);
   const logs = await db.shiftChangeLog.findMany({ where: { periodId }, orderBy: { createdAt: "asc" } });
   const emp = await tenantDb(db, actor).employees.names(logs.map((l) => l.employeeId).filter((x): x is string => !!x));
@@ -364,7 +364,7 @@ export async function listChangeLogs(db: Db, actor: Actor, periodId: string) {
   }));
 }
 
-export async function listManagerStores(db: Db, actor: Actor) {
+async function listManagerStoresImpl(db: Db, actor: Actor) {
   requireRole(actor, "manager");
   const stores = await tenantDb(db, actor).stores.listByIds(actor.managedStoreIds);
   const periods = await db.shiftPeriod.findMany({
@@ -380,3 +380,16 @@ export async function listManagerStores(db: Db, actor: Actor) {
       .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion })),
   }));
 }
+
+// 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+export const createPeriod = scoped(createPeriodImpl);
+export const listMyPeriods = scoped(listMyPeriodsImpl);
+export const submitPreferences = scoped(submitPreferencesImpl);
+export const getMyShifts = scoped(getMyShiftsImpl);
+export const getStoreBoard = scoped(getStoreBoardImpl);
+export const saveAssignment = scoped(saveAssignmentImpl);
+export const deleteAssignment = scoped(deleteAssignmentImpl);
+export const applyFixedShifts = scoped(applyFixedShiftsImpl);
+export const publishPeriod = scoped(publishPeriodImpl);
+export const listChangeLogs = scoped(listChangeLogsImpl);
+export const listManagerStores = scoped(listManagerStoresImpl);

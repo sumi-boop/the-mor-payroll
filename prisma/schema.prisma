@@ -1,46 +1,84 @@
+// TALMO 商用共用基盤 Phase B: PostgreSQL専用候補スキーマ(docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md)
+//
+// 構成:
+//   - schema "public": TALMOのテナント所有テーブル。すべて必須 companyId を直接持つ。RLSで法人一致を強制する。
+//   - schema "legacy": 旧単一テナント(旧給与アプリ)の表。TALMOのテナント表と物理的に分離し、companyId を持たせない。
+//     TALMOの法人コンテキストでは RLS により 0 行に見える(旧管理者は法人コンテキストなしで接続する)。
+//
+// 親子の法人整合: 親に @@unique([id, companyId]) を置き、子は (親ID, companyId) の複合外部キーで参照する。
+// これにより「子の companyId が親と違う行」をDBが保存させない(親の companyId の更新も拒否される)。
+// 外部キーを張らない参照(操作者ID等)は migration の汎用トリガー(app_guard)が同じ法人かを検査する。
+//
+// RLS・ロール・トリガー・関数は Prisma が表現できないため prisma/migrations/*_phase_b_rls_roles/migration.sql に置く。
+
 generator client {
-  provider   = "prisma-client-js"
-  engineType = "client"
+  provider        = "prisma-client-js"
+  engineType      = "client"
+  // relationJoins: include を1回のSQL(JOIN)で取得する。法人コンテキストのトランザクション(=1接続)内で、
+  // 子テーブルの問い合わせが並列に発行されて pg の非推奨警告(pg 9で失敗)になるのを避ける
+  previewFeatures = ["relationJoins"]
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
+  schemas  = ["public", "legacy"]
 }
 
-// ============ users (管理者) ============
+// =====================================================================
+// TALMO(テナント所有・全表に必須 companyId)
+// 日付は "YYYY-MM-DD"(JST暦日)の文字列、時刻はUTCのDateTimeで保持する。
+// =====================================================================
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  stores      Store[]
+  users       User[]
+  employees   Employee[]
+  payrollRuns PayrollRun[]
+  payRule     PayRule?
+  holidays    HolidayDate[]
+  auditLogs   AuditLog[]
+
+  @@map("companies")
+  @@schema("public")
+}
+
 model User {
   id           String   @id @default(cuid())
-  // loginIdは全体一意を維持(ログイン画面が法人を入力させないため。Phase Bで法人コード導入時に再判断。docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_A.md)
+  // loginIdは全体一意を維持(ログイン画面が法人を入力させないため。法人コード導入時に再判断)。
+  // 旧給与アプリの利用者(legacy.users)との重複も migration のトリガーで拒否する
   loginId      String   @unique
   name         String
   passwordHash String
-  role         String   @default("admin") // admin(旧給与アプリ管理者) | payroll(給与担当) | manager(店長) | employee(従業員)
+  role         String   @default("employee") // payroll(給与担当) | manager(店長) | employee(従業員)
   isActive     Boolean  @default(true)
-  companyId    String? // TALMO: 所属法人(サーバー側で権限範囲を決める唯一の根拠)
-  company      Company? @relation(fields: [companyId], references: [id])
-  employeeId   String?  @unique // TALMO: 本人の従業員レコード
-  employee     Employee? @relation("UserEmployee", fields: [employeeId], references: [id])
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id])
+  employeeId   String?  @unique // 本人の従業員レコード(同じ法人のものだけ。複合外部キー)
+  employee     Employee? @relation("UserEmployee", fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  managedStores    StoreManager[]
-  auditLogs        AuditLog[]
-  imports          PayrollImport[]
-  confirmedRecords PayrollRecord[]  @relation("ConfirmedBy")
-  snapshots        PayrollSnapshot[]
+  managedStores StoreManager[]
+  auditLogs     AuditLog[]
 
+  @@unique([id, companyId])
+  @@unique([employeeId, companyId])
+  @@index([companyId, role])
   @@map("users")
+  @@schema("public")
 }
 
-// ============ employees (従業員マスタ) ============
 model Employee {
   id                 String    @id @default(cuid())
   name               String
   nameNormalized     String // 照合用に正規化した氏名
   kana               String?
-  // 従業員番号は法人内一意(@@unique([companyId, employeeNumber]))。
-  // 旧給与アプリ(companyId=null)はSQLiteのNULL非重複扱いでDB一意が効かないため、旧APIが null法人内で重複確認する
+  // 従業員番号は法人内一意(companyId が必須になったため、NULL法人の抜け道はない)
   employeeNumber     String?
   postalCode         String?
   address            String?
@@ -48,57 +86,589 @@ model Employee {
   hireDate           DateTime?
   resignDate         DateTime?
   status             String    @default("active") // active | resigned | leave
-  payType             String    @default("hourly") // hourly | monthly など給与区分
-  socialInsurance    Boolean   @default(false) // 社会保険加入状況
-  careInsurance      Boolean   @default(false) // 介護保険対象
-  employmentInsurance Boolean  @default(false) // 雇用保険加入状況
-  standardMonthlyRemuneration Int? // 標準報酬月額
-  dependentFormSubmitted Boolean @default(false) // 扶養控除等申告書提出有無
-  dependentCount     Int       @default(0) // 扶養親族等の人数
-  taxWithholdingType String    @default("kou") // kou(甲欄) | otsu(乙欄)
-  employmentType     String    @default("part_time") // full_time(正社員) | part_time(アルバイト・パート等)
-  standardBaseSalary       Int? // 正社員用: 基本給(固定・変更があった月に更新)
-  standardCommuteAllowance Int? // 正社員用: 通勤手当(固定・変更があった月に更新)
-  standardIncentive        Int? // 正社員用: インセンティブ(固定・変更があった月に更新)
-  bankInfo           String? // 振込先情報（銀行名・支店名・口座種別・口座番号・口座名義）
+  payType             String   @default("hourly")
+  socialInsurance    Boolean   @default(false)
+  careInsurance      Boolean   @default(false)
+  employmentInsurance Boolean  @default(false)
+  standardMonthlyRemuneration Int?
+  dependentFormSubmitted Boolean @default(false)
+  dependentCount     Int       @default(0)
+  taxWithholdingType String    @default("kou")
+  employmentType     String    @default("part_time")
+  standardBaseSalary       Int?
+  standardCommuteAllowance Int?
+  standardIncentive        Int?
+  bankInfo           String?
   remarks            String?
-  companyId          String? // TALMO: 所属法人(旧給与アプリのデータはnull)
-  company            Company?  @relation(fields: [companyId], references: [id])
+  companyId          String
+  company            Company   @relation(fields: [companyId], references: [id])
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user               User?     @relation("UserEmployee")
+  stores             EmployeeStore[]
+  fixedShifts        FixedShift[]
+  payTerms           PayTerm[]
+  deductionDecisions DeductionDecision[]
+  overtimeInputs     MonthlyOvertimeInput[]
+  preferences        ShiftPreference[]
+  assignments        ShiftAssignment[]
+  timeEvents         TimeEvent[]
+  corrections        AttendanceCorrection[]
+  records            AttendanceRecord[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, employeeNumber])
+  @@index([companyId, status])
+  @@index([companyId, nameNormalized])
+  @@map("employees")
+  @@schema("public")
+}
+
+model Store {
+  id                String   @id @default(cuid())
+  companyId         String
+  company           Company  @relation(fields: [companyId], references: [id])
+  name              String
+  requiredHeadcount Int      @default(1) // 必要人数(1日あたり)
+  createdAt         DateTime @default(now())
+
+  managers    StoreManager[]
+  employees   EmployeeStore[]
+  periods     ShiftPeriod[]
+  fixedShifts FixedShift[]
+  timeEvents  TimeEvent[]
+  corrections AttendanceCorrection[]
+  closes      AttendanceClose[]
+  records     AttendanceRecord[]
+  assignments ShiftAssignment[]
+
+  @@unique([id, companyId])
+  @@index([companyId, name])
+  @@map("stores")
+  @@schema("public")
+}
+
+model StoreManager {
+  id        String @id @default(cuid())
+  companyId String
+  userId    String
+  user      User   @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId   String
+  store     Store  @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+
+  @@unique([userId, storeId])
+  @@index([companyId, userId])
+  @@index([companyId, storeId])
+  @@map("store_managers")
+  @@schema("public")
+}
+
+// 所属店舗(primary)と応援勤務先(support)
+model EmployeeStore {
+  id         String   @id @default(cuid())
+  companyId  String
+  employeeId String
+  employee   Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId    String
+  store      Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  kind       String   @default("primary") // primary | support
+
+  @@unique([employeeId, storeId])
+  @@index([companyId, storeId])
+  @@index([companyId, employeeId])
+  @@map("employee_stores")
+  @@schema("public")
+}
+
+model FixedShift {
+  id         String   @id @default(cuid())
+  companyId  String
+  employeeId String
+  employee   Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId    String
+  store      Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  weekday    Int // 0=日 ... 6=土
+  startTime  String // "HH:MM"
+  endTime    String // "HH:MM" (startTime以下なら翌日)
+
+  @@unique([employeeId, storeId, weekday])
+  @@index([companyId, storeId, weekday])
+  @@map("fixed_shifts")
+  @@schema("public")
+}
+
+model ShiftPeriod {
+  id               String   @id @default(cuid())
+  companyId        String
+  storeId          String
+  store            Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  startDate        String
+  endDate          String
+  status           String   @default("draft") // draft | published
+  publishedVersion Int      @default(0)
+  createdAt        DateTime @default(now())
+
+  preferences  ShiftPreference[]
+  assignments  ShiftAssignment[]
+  publications ShiftPublication[]
+  changeLogs   ShiftChangeLog[]
+
+  @@unique([id, companyId])
+  @@unique([storeId, startDate])
+  @@index([companyId, startDate])
+  @@map("shift_periods")
+  @@schema("public")
+}
+
+model ShiftPreference {
+  id         String      @id @default(cuid())
+  companyId  String
+  periodId   String
+  period     ShiftPeriod @relation(fields: [periodId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId String
+  employee   Employee    @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  date       String
+  kind       String // work(勤務希望) | off(休み希望)
+  startTime  String?
+  endTime    String?
+  note       String?
+  updatedAt  DateTime    @updatedAt
+
+  @@unique([periodId, employeeId, date])
+  @@index([companyId, periodId])
+  @@index([companyId, employeeId, date])
+  @@map("shift_preferences")
+  @@schema("public")
+}
+
+model ShiftAssignment {
+  id         String      @id @default(cuid())
+  companyId  String
+  periodId   String
+  period     ShiftPeriod @relation(fields: [periodId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId    String
+  store      Store       @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId String
+  employee   Employee    @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  date       String
+  startAt    DateTime
+  endAt      DateTime
+  updatedAt  DateTime    @updatedAt
+
+  @@unique([periodId, employeeId, date])
+  @@index([companyId, periodId])
+  @@index([companyId, employeeId, date])
+  @@index([companyId, storeId, date])
+  @@map("shift_assignments")
+  @@schema("public")
+}
+
+model ShiftPublication {
+  id            String      @id @default(cuid())
+  companyId     String
+  periodId      String
+  period        ShiftPeriod @relation(fields: [periodId, companyId], references: [id, companyId], onUpdate: Restrict)
+  version       Int
+  snapshotJson  String
+  publishedById String // 操作者(users.id)。外部キーは張らず、app_guard トリガーが同じ法人か検査する
+  publishedAt   DateTime    @default(now())
+
+  @@unique([periodId, version])
+  @@index([companyId, periodId])
+  @@map("shift_publications")
+  @@schema("public")
+}
+
+model ShiftChangeLog {
+  id         String      @id @default(cuid())
+  companyId  String
+  periodId   String
+  period     ShiftPeriod @relation(fields: [periodId, companyId], references: [id, companyId], onUpdate: Restrict)
+  actorId    String // 操作者(users.id)。app_guard トリガーが同じ法人か検査する
+  action     String // create | update | delete | publish
+  employeeId String? // app_guard トリガーが同じ法人か検査する
+  date       String?
+  beforeJson String?
+  afterJson  String?
+  version    Int         @default(0) // 変更時点の公開版
+  reason     String?
+  createdAt  DateTime    @default(now())
+
+  @@index([companyId, periodId, createdAt])
+  @@map("shift_change_logs")
+  @@schema("public")
+}
+
+model TimeEvent {
+  id         String   @id @default(cuid())
+  companyId  String
+  employeeId String
+  employee   Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId    String
+  store      Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  type       String // clock_in | break_start | break_end | clock_out
+  workDate   String // 出勤日(日またぎでも出勤した暦日)
+  occurredAt DateTime
+  requestKey String // 端末が発行する再送判別キー
+  createdAt  DateTime @default(now())
+
+  @@unique([employeeId, requestKey])
+  @@index([companyId, employeeId, workDate])
+  @@index([companyId, storeId, workDate])
+  @@map("time_events")
+  @@schema("public")
+}
+
+model AttendanceCorrection {
+  id                   String    @id @default(cuid())
+  companyId            String
+  employeeId           String
+  employee             Employee  @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId              String
+  store                Store     @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  workDate             String
+  reason               String
+  proposedClockIn      DateTime?
+  proposedClockOut     DateTime?
+  proposedBreakMinutes Int?
+  status               String    @default("pending") // pending | approved | rejected
+  decidedById          String? // app_guard トリガーが同じ法人か検査する
+  decidedAt            DateTime?
+  decisionNote         String?
+  createdAt            DateTime  @default(now())
+
+  @@index([companyId, storeId, status])
+  @@index([companyId, employeeId, workDate])
+  @@map("attendance_corrections")
+  @@schema("public")
+}
+
+model AttendanceClose {
+  id          String   @id @default(cuid())
+  companyId   String
+  storeId     String
+  store       Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  periodStart String
+  periodEnd   String
+  closedById  String // app_guard トリガーが同じ法人か検査する
+  closedAt    DateTime @default(now())
+
+  records AttendanceRecord[]
+
+  @@unique([id, companyId])
+  @@unique([storeId, periodStart, periodEnd])
+  @@index([companyId, storeId, periodStart])
+  @@map("attendance_closes")
+  @@schema("public")
+}
+
+// 店長が締めた(承認済みの)勤怠。給与計算はこのテーブルだけを読む。
+model AttendanceRecord {
+  id           String          @id @default(cuid())
+  companyId    String
+  closeId      String
+  close        AttendanceClose @relation(fields: [closeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId   String
+  employee     Employee        @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId      String
+  store        Store           @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  workDate     String
+  startAt      DateTime
+  endAt        DateTime
+  breakMinutes Int             @default(0)
+  // 休憩の時間帯 [[開始ISO,終了ISO],...]。null=時間帯が不明(分数だけの修正など)。深夜時間の算出に使う
+  breaksJson   String?
+  source       String          @default("punch") // punch | correction
+  createdAt    DateTime        @default(now())
+
+  @@unique([employeeId, storeId, workDate])
+  @@index([companyId, employeeId, workDate])
+  @@index([companyId, storeId, workDate])
+  @@index([companyId, closeId])
+  @@map("attendance_records")
+  @@schema("public")
+}
+
+// 時給・月給・手当の適用履歴(effectiveFrom以降に適用)
+model PayTerm {
+  id               String   @id @default(cuid())
+  companyId        String
+  employeeId       String
+  employee         Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  effectiveFrom    String
+  payType          String // hourly | monthly
+  hourlyWage       Int?
+  monthlyAmount    Int?
+  commuteAllowance Int      @default(0)
+  // 月給者の固定残業代(法定時間外のみ対象)。0=設定なし
+  fixedOvertimeAmount Int   @default(0)
+  note             String?
+
+  @@unique([employeeId, effectiveFrom])
+  @@index([companyId, employeeId, effectiveFrom])
+  @@map("pay_terms")
+  @@schema("public")
+}
+
+// 法人ごとの給与計算ルール。null/行なし=未設定(推定せず、時給者の計算を要確認で止める)
+model PayRule {
+  id                  String   @id @default(cuid())
+  companyId           String   @unique
+  company             Company  @relation(fields: [companyId], references: [id])
+  weekStartDay        Int? // 週40時間の起算日 0=日 ... 6=土
+  holidayRule         String? // weekday(毎週の指定曜日が法定休日) | dates(日付指定の法定休日だけ)
+  legalHolidayWeekday Int? // holidayRule=weekday のときの曜日 0=日 ... 6=土
+  roundingMode        String   @default("round") // round(四捨五入) | floor(切捨て) | ceil(切上げ)
+  roundingScope       String   @default("month_item") // month_item(月内の項目ごとに合算後) | day_item(日ごと項目ごと)
+  updatedById         String // app_guard トリガーが同じ法人か検査する
+  updatedAt           DateTime @updatedAt
+
+  @@map("pay_rules")
+  @@schema("public")
+}
+
+// 日付ごとの休日区分(曜日ルールより優先)。legal=法定休日 / scheduled=所定休日(法定ではない休み)
+model HolidayDate {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id])
+  date        String
+  kind        String // legal | scheduled
+  createdById String // app_guard トリガーが同じ法人か検査する
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, date])
+  @@map("holiday_dates")
+  @@schema("public")
+}
+
+// 月給者の月次入力: 承認済みの「法定時間外のみ対象の実績額」(固定残業代との比較に使う)。0円も承認済みとして区別する
+model MonthlyOvertimeInput {
+  id          String   @id @default(cuid())
+  companyId   String
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  targetMonth String
+  amount      Int
+  decidedById String // app_guard トリガーが同じ法人か検査する
+  decidedAt   DateTime @default(now())
+
+  @@unique([employeeId, targetMonth])
+  @@index([companyId, targetMonth])
+  @@map("monthly_overtime_inputs")
+  @@schema("public")
+}
+
+// 控除の承認状態。行が無い=未設定。
+// state: amount(金額あり) | confirmed_zero(確認済み0円) | not_applicable(適用なし)
+model DeductionDecision {
+  id          String   @id @default(cuid())
+  companyId   String
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  targetMonth String
+  kind        String // health | care | pension | employment | incomeTax | residentTax | other
+  state       String
+  amount      Int      @default(0)
+  label       String?
+  decidedById String // app_guard トリガーが同じ法人か検査する
+  decidedAt   DateTime @default(now())
+
+  @@unique([employeeId, targetMonth, kind])
+  @@index([companyId, targetMonth])
+  @@map("deduction_decisions")
+  @@schema("public")
+}
+
+model PayrollRun {
+  id            String    @id @default(cuid())
+  companyId     String
+  company       Company   @relation(fields: [companyId], references: [id])
+  targetMonth   String
+  version       Int // 1=初回確定版、2以降=締め後訂正版
+  status        String    @default("draft") // draft | finalized
+  payDate       String
+  finalizedAt   DateTime?
+  finalizedById String? // app_guard トリガーが同じ法人か検査する
+  rulesJson     String    @default("{}") // 計算に使った規則(週起算日・休日ルール・丸め)の記録
+  createdAt     DateTime  @default(now())
+
+  lines   PayrollRunLine[]
+  outputs PayrollOutput[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, targetMonth, version])
+  @@index([companyId, status])
+  @@map("payroll_runs")
+  @@schema("public")
+}
+
+model PayrollRunLine {
+  id                  String     @id @default(cuid())
+  companyId           String
+  runId               String
+  run                 PayrollRun @relation(fields: [runId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId          String // app_guard トリガーが同じ法人の従業員か検査する
+  employeeName        String
+  employeeNumber      String?
+  payType             String
+  workDays            Int        @default(0)
+  workMinutes         Int        @default(0)
+  overtimeMinutes     Int        @default(0)
+  nightMinutes        Int        @default(0)
+  overtimeOver60Minutes Int      @default(0) // 法定時間外のうち月60時間超(50%)の分
+  holidayMinutes      Int        @default(0) // 法定休日の労働(35%)
+  hourlyWage          Int        @default(0)
+  baseSalary          Int        @default(0) // 時給×全実働時間(月給者は月給)
+  overtimeAllowance   Int        @default(0) // 法定時間外の割増分のみ(25%分+月60時間超50%分)
+  overtimeOver60Allowance Int    @default(0) // うち月60時間超の50%分
+  holidayAllowance    Int        @default(0) // 法定休日の割増35%分
+  nightAllowance      Int        @default(0) // 深夜割増25%分
+  fixedOvertimeAmount Int        @default(0) // 月給条件の固定残業代(固定分)
+  overtimeTargetAmount Int       @default(0) // 承認済みの法定時間外のみ対象の実績額
+  fixedOvertimeExcess Int        @default(0) // 固定分を超えた額
+  fixedOvertimePay    Int        @default(0) // 支払う固定残業相当額(=固定分+超過)
+  commuteAllowance    Int        @default(0)
+  totalPayment        Int        @default(0)
+  healthInsurance     Int        @default(0)
+  careInsurance       Int        @default(0)
+  pensionInsurance    Int        @default(0)
+  employmentInsurance Int        @default(0)
+  incomeTax           Int        @default(0)
+  residentTax         Int        @default(0)
+  otherDeduction      Int        @default(0)
+  otherDeductionLabel String?
+  totalDeduction      Int        @default(0)
+  netPayment          Int        @default(0)
+  bankInfo            String? // 確定時点の振込先(ダミー口座のみ)
+  flagsJson           String     @default("[]") // 要確認コード
+  paidBefore          Int        @default(0) // 前の確定版で振込対象にした差引支給額
+  payableDelta        Int        @default(0) // この版で新たに振り込む額(訂正版は差額のみ)
+
+  @@unique([runId, employeeId])
+  @@index([companyId, runId])
+  @@index([companyId, employeeId])
+  @@map("payroll_run_lines")
+  @@schema("public")
+}
+
+model PayrollOutput {
+  id          String     @id @default(cuid())
+  companyId   String
+  runId       String
+  run         PayrollRun @relation(fields: [runId, companyId], references: [id, companyId], onUpdate: Restrict)
+  kind        String // payslip_pdf | payslip_zip | transfer_csv | transfer_list
+  lineCount   Int
+  totalAmount Int
+  checksum    String
+  createdById String // app_guard トリガーが同じ法人か検査する
+  createdAt   DateTime   @default(now())
+
+  @@index([companyId, runId, createdAt])
+  @@map("payroll_outputs")
+  @@schema("public")
+}
+
+// 監査ログ。TALMOの記録は必ず法人を持つ(旧給与アプリの記録は legacy.audit_logs)
+model AuditLog {
+  id         String   @id @default(cuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id])
+  userId     String? // 操作者。外部キー(利用者削除時はNULL)に加え、app_guard トリガーが同じ法人か検査する
+  user       User?    @relation(fields: [userId], references: [id])
+  action     String // login | payroll_finalize | ...
+  targetType String?
+  targetId   String?
+  detail     String? // 個人情報(住所・金額等)を含まない要約のみ
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([companyId, action])
+  @@map("audit_logs")
+  @@schema("public")
+}
+
+// =====================================================================
+// 旧単一テナント(旧給与アプリ)。schema "legacy" に隔離し、TALMOのテナント表と混在させない。
+// companyId は持たない。旧管理者(role=admin)だけが使う。TALMO商用APIはこれらのモデルを参照しない(試験で固定)。
+// 旧給与アプリのデータ移行は未実行(本ブランチはPostgreSQL専用候補)。
+// =====================================================================
+
+model LegacyUser {
+  id           String   @id @default(cuid())
+  loginId      String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("admin")
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  auditLogs        LegacyAuditLog[]
+  imports          PayrollImport[]
+  confirmedRecords PayrollRecord[]   @relation("ConfirmedBy")
+  snapshots        PayrollSnapshot[]
+
+  @@map("users")
+  @@schema("legacy")
+}
+
+model LegacyEmployee {
+  id                 String    @id @default(cuid())
+  name               String
+  nameNormalized     String // 照合用に正規化した氏名
+  kana               String?
+  // 旧アプリの従業員番号は旧データ内で一意(旧APIが確認し、DBでも一意にする。NULLは複数可)
+  employeeNumber     String?   @unique
+  postalCode         String?
+  address            String?
+  birthDate          DateTime?
+  hireDate           DateTime?
+  resignDate         DateTime?
+  status             String    @default("active")
+  payType             String   @default("hourly")
+  socialInsurance    Boolean   @default(false)
+  careInsurance      Boolean   @default(false)
+  employmentInsurance Boolean  @default(false)
+  standardMonthlyRemuneration Int?
+  dependentFormSubmitted Boolean @default(false)
+  dependentCount     Int       @default(0)
+  taxWithholdingType String    @default("kou")
+  employmentType     String    @default("part_time")
+  standardBaseSalary       Int?
+  standardCommuteAllowance Int?
+  standardIncentive        Int?
+  bankInfo           String?
+  remarks            String?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
   monthlyDeductions MonthlyDeduction[]
   payrollRecords    PayrollRecord[]
-  user              User?     @relation("UserEmployee")
-  stores            EmployeeStore[]
-  fixedShifts       FixedShift[]
-  payTerms          PayTerm[]
-  deductionDecisions DeductionDecision[]
-  overtimeInputs    MonthlyOvertimeInput[]
 
-  @@unique([companyId, employeeNumber])
   @@index([nameNormalized])
-  @@index([companyId, status])
   @@map("employees")
+  @@schema("legacy")
 }
 
-// ============ employee_monthly_deductions (月別控除設定) ============
 model MonthlyDeduction {
-  id             String   @id @default(cuid())
+  id             String         @id @default(cuid())
   employeeId     String
-  employee       Employee @relation(fields: [employeeId], references: [id])
+  employee       LegacyEmployee @relation(fields: [employeeId], references: [id])
   targetMonth    String // "2026-08" 形式
-  healthInsurance Int     @default(0) // 健康保険料
-  careInsurance   Int     @default(0) // 介護保険料
-  pensionInsurance Int    @default(0) // 厚生年金保険料
-  employmentInsurance Int @default(0) // 雇用保険料
-  incomeTax      Int      @default(0) // 所得税
-  residentTax    Int      @default(0) // 住民税
-  otherDeduction Int      @default(0) // その他控除
-  otherDeductionLabel String? // その他控除の名称
+  healthInsurance Int           @default(0)
+  careInsurance   Int           @default(0)
+  pensionInsurance Int          @default(0)
+  employmentInsurance Int       @default(0)
+  incomeTax      Int            @default(0)
+  residentTax    Int            @default(0)
+  otherDeduction Int            @default(0)
+  otherDeductionLabel String?
   remarks        String?
 
-  // 確認状況（住民税・社会保険・所得税などは管理者確認が必要）
+  // 確認状況(住民税・社会保険・所得税などは管理者確認が必要)
   residentTaxConfirmed  Boolean @default(false)
   socialInsuranceConfirmed Boolean @default(false)
   incomeTaxConfirmed    Boolean @default(false)
@@ -109,11 +679,11 @@ model MonthlyDeduction {
   @@unique([employeeId, targetMonth])
   @@index([targetMonth])
   @@map("employee_monthly_deductions")
+  @@schema("legacy")
 }
 
-// ============ payroll_imports (CSV取込履歴) ============
 model PayrollImport {
-  id           String   @id @default(cuid())
+  id           String     @id @default(cuid())
   targetMonth  String // "2026-08"
   payDate      DateTime // 支給日
   fileName     String
@@ -121,22 +691,22 @@ model PayrollImport {
   encoding     String // detected encoding: utf-8 | utf-8-bom | shift_jis
   rowCount     Int
   importedById String
-  importedBy   User     @relation(fields: [importedById], references: [id])
+  importedBy   LegacyUser @relation(fields: [importedById], references: [id])
   rawCsvJson   String // パース結果のスナップショット(JSON文字列)
-  status       String   @default("completed") // completed | failed
-  createdAt    DateTime @default(now())
+  status       String     @default("completed") // completed | failed
+  createdAt    DateTime   @default(now())
 
   records PayrollRecord[]
 
   @@index([targetMonth])
   @@map("payroll_imports")
+  @@schema("legacy")
 }
 
-// ============ payroll_records (給与明細レコード) ============
 model PayrollRecord {
-  id          String   @id @default(cuid())
+  id          String         @id @default(cuid())
   employeeId  String
-  employee    Employee @relation(fields: [employeeId], references: [id])
+  employee    LegacyEmployee @relation(fields: [employeeId], references: [id])
   importId    String?
   import      PayrollImport? @relation(fields: [importId], references: [id])
   targetMonth String // "2026-08"
@@ -177,10 +747,10 @@ model PayrollRecord {
   remarks String?
 
   // 確定管理
-  isConfirmed   Boolean   @default(false)
+  isConfirmed   Boolean     @default(false)
   confirmedAt   DateTime?
   confirmedById String?
-  confirmedBy   User?     @relation("ConfirmedBy", fields: [confirmedById], references: [id])
+  confirmedBy   LegacyUser? @relation("ConfirmedBy", fields: [confirmedById], references: [id])
   pdfGeneratedAt DateTime?
 
   createdAt DateTime @default(now())
@@ -191,441 +761,40 @@ model PayrollRecord {
   @@unique([employeeId, targetMonth])
   @@index([targetMonth])
   @@map("payroll_records")
+  @@schema("legacy")
 }
 
-// ============ payroll_snapshots (確定時点のスナップショット) ============
 model PayrollSnapshot {
-  id              String   @id @default(cuid())
+  id              String        @id @default(cuid())
   payrollRecordId String
   payrollRecord   PayrollRecord @relation(fields: [payrollRecordId], references: [id])
   targetMonth     String
   employeeId      String
   snapshotJson    String // 確定時点の全データをJSONで保持
-  reason          String   @default("confirm") // confirm | reconfirm | pdf
+  reason          String        @default("confirm") // confirm | reconfirm | pdf
   createdById     String
-  createdBy       User     @relation(fields: [createdById], references: [id])
-  createdAt       DateTime @default(now())
+  createdBy       LegacyUser    @relation(fields: [createdById], references: [id])
+  createdAt       DateTime      @default(now())
 
   @@index([payrollRecordId])
   @@index([targetMonth])
   @@map("payroll_snapshots")
+  @@schema("legacy")
 }
 
-// ============ audit_logs (監査ログ) ============
-model AuditLog {
-  id        String   @id @default(cuid())
-  userId    String?
-  user      User?    @relation(fields: [userId], references: [id])
-  action    String // login | csv_import | deduction_update | payroll_confirm | payroll_unconfirm | pdf_generate | zip_generate | employee_update ...
-  targetType String? // Employee | PayrollRecord | MonthlyDeduction | PayrollImport
-  targetId  String?
-  detail    String? // 個人情報(住所・金額等)を含まない要約のみ
-  ipAddress String?
-  // TALMO: 操作した法人。旧給与アプリ(単一テナント)の記録はnull。TALMOの記録は必ず法人を持つ
-  companyId String?
-  company   Company? @relation(fields: [companyId], references: [id])
-  createdAt DateTime @default(now())
+model LegacyAuditLog {
+  id         String      @id @default(cuid())
+  userId     String?
+  user       LegacyUser? @relation(fields: [userId], references: [id])
+  action     String // login | csv_import | ... | login_failed(利用者が確定しないログイン失敗もここ)
+  targetType String?
+  targetId   String?
+  detail     String? // 個人情報(住所・金額等)を含まない要約のみ
+  ipAddress  String?
+  createdAt  DateTime    @default(now())
 
   @@index([action])
   @@index([createdAt])
-  @@index([companyId, createdAt])
-  @@index([companyId, action])
   @@map("audit_logs")
-}
-
-// =====================================================================
-// TALMO 先行試験用モデル(既存の給与アプリのモデルは変更しない)
-// 日付は "YYYY-MM-DD"(JST暦日)の文字列、時刻はUTCのDateTimeで保持する。
-// =====================================================================
-
-model Company {
-  id        String   @id @default(cuid())
-  name      String
-  createdAt DateTime @default(now())
-
-  stores      Store[]
-  users       User[]
-  employees   Employee[]
-  payrollRuns PayrollRun[]
-  payRule     PayRule?
-  holidays    HolidayDate[]
-  auditLogs   AuditLog[]
-
-  @@map("companies")
-}
-
-model Store {
-  id                String   @id @default(cuid())
-  companyId         String
-  company           Company  @relation(fields: [companyId], references: [id])
-  name              String
-  requiredHeadcount Int      @default(1) // 必要人数(1日あたり)
-  createdAt         DateTime @default(now())
-
-  managers    StoreManager[]
-  employees   EmployeeStore[]
-  periods     ShiftPeriod[]
-  fixedShifts FixedShift[]
-  timeEvents  TimeEvent[]
-  corrections AttendanceCorrection[]
-  closes      AttendanceClose[]
-  records     AttendanceRecord[]
-
-  @@index([companyId])
-  @@map("stores")
-}
-
-model StoreManager {
-  id      String @id @default(cuid())
-  userId  String
-  user    User   @relation(fields: [userId], references: [id])
-  storeId String
-  store   Store  @relation(fields: [storeId], references: [id])
-
-  @@unique([userId, storeId])
-  @@map("store_managers")
-}
-
-// 所属店舗(primary)と応援勤務先(support)
-model EmployeeStore {
-  id         String   @id @default(cuid())
-  employeeId String
-  employee   Employee @relation(fields: [employeeId], references: [id])
-  storeId    String
-  store      Store    @relation(fields: [storeId], references: [id])
-  kind       String   @default("primary") // primary | support
-
-  @@unique([employeeId, storeId])
-  @@map("employee_stores")
-}
-
-model FixedShift {
-  id         String   @id @default(cuid())
-  employeeId String
-  employee   Employee @relation(fields: [employeeId], references: [id])
-  storeId    String
-  store      Store    @relation(fields: [storeId], references: [id])
-  weekday    Int // 0=日 ... 6=土
-  startTime  String // "HH:MM"
-  endTime    String // "HH:MM" (startTime以下なら翌日)
-
-  @@unique([employeeId, storeId, weekday])
-  @@map("fixed_shifts")
-}
-
-model ShiftPeriod {
-  id               String   @id @default(cuid())
-  storeId          String
-  store            Store    @relation(fields: [storeId], references: [id])
-  startDate        String
-  endDate          String
-  status           String   @default("draft") // draft | published
-  publishedVersion Int      @default(0)
-  createdAt        DateTime @default(now())
-
-  preferences  ShiftPreference[]
-  assignments  ShiftAssignment[]
-  publications ShiftPublication[]
-  changeLogs   ShiftChangeLog[]
-
-  @@unique([storeId, startDate])
-  @@map("shift_periods")
-}
-
-model ShiftPreference {
-  id         String      @id @default(cuid())
-  periodId   String
-  period     ShiftPeriod @relation(fields: [periodId], references: [id])
-  employeeId String
-  date       String
-  kind       String // work(勤務希望) | off(休み希望)
-  startTime  String?
-  endTime    String?
-  note       String?
-  updatedAt  DateTime    @updatedAt
-
-  @@unique([periodId, employeeId, date])
-  @@map("shift_preferences")
-}
-
-model ShiftAssignment {
-  id         String      @id @default(cuid())
-  periodId   String
-  period     ShiftPeriod @relation(fields: [periodId], references: [id])
-  storeId    String
-  employeeId String
-  date       String
-  startAt    DateTime
-  endAt      DateTime
-  updatedAt  DateTime    @updatedAt
-
-  @@unique([periodId, employeeId, date])
-  @@index([employeeId, date])
-  @@map("shift_assignments")
-}
-
-model ShiftPublication {
-  id            String      @id @default(cuid())
-  periodId      String
-  period        ShiftPeriod @relation(fields: [periodId], references: [id])
-  version       Int
-  snapshotJson  String
-  publishedById String
-  publishedAt   DateTime    @default(now())
-
-  @@unique([periodId, version])
-  @@map("shift_publications")
-}
-
-model ShiftChangeLog {
-  id         String      @id @default(cuid())
-  periodId   String
-  period     ShiftPeriod @relation(fields: [periodId], references: [id])
-  actorId    String
-  action     String // create | update | delete | publish
-  employeeId String?
-  date       String?
-  beforeJson String?
-  afterJson  String?
-  version    Int         @default(0) // 変更時点の公開版
-  reason     String?
-  createdAt  DateTime    @default(now())
-
-  @@index([periodId])
-  @@map("shift_change_logs")
-}
-
-model TimeEvent {
-  id         String   @id @default(cuid())
-  employeeId String
-  storeId    String
-  store      Store    @relation(fields: [storeId], references: [id])
-  type       String // clock_in | break_start | break_end | clock_out
-  workDate   String // 出勤日(日またぎでも出勤した暦日)
-  occurredAt DateTime
-  requestKey String // 端末が発行する再送判別キー
-  createdAt  DateTime @default(now())
-
-  @@unique([employeeId, requestKey])
-  @@index([employeeId, workDate])
-  @@index([storeId, workDate])
-  @@map("time_events")
-}
-
-model AttendanceCorrection {
-  id                   String    @id @default(cuid())
-  employeeId           String
-  storeId              String
-  store                Store     @relation(fields: [storeId], references: [id])
-  workDate             String
-  reason               String
-  proposedClockIn      DateTime?
-  proposedClockOut     DateTime?
-  proposedBreakMinutes Int?
-  status               String    @default("pending") // pending | approved | rejected
-  decidedById          String?
-  decidedAt            DateTime?
-  decisionNote         String?
-  createdAt            DateTime  @default(now())
-
-  @@index([storeId, status])
-  @@index([employeeId, workDate])
-  @@map("attendance_corrections")
-}
-
-model AttendanceClose {
-  id          String   @id @default(cuid())
-  storeId     String
-  store       Store    @relation(fields: [storeId], references: [id])
-  periodStart String
-  periodEnd   String
-  closedById  String
-  closedAt    DateTime @default(now())
-
-  records AttendanceRecord[]
-
-  @@unique([storeId, periodStart, periodEnd])
-  @@map("attendance_closes")
-}
-
-// 店長が締めた(承認済みの)勤怠。給与計算はこのテーブルだけを読む。
-model AttendanceRecord {
-  id           String          @id @default(cuid())
-  closeId      String
-  close        AttendanceClose @relation(fields: [closeId], references: [id])
-  employeeId   String
-  storeId      String
-  store        Store           @relation(fields: [storeId], references: [id])
-  workDate     String
-  startAt      DateTime
-  endAt        DateTime
-  breakMinutes Int             @default(0)
-  // 休憩の時間帯 [[開始ISO,終了ISO],...]。null=時間帯が不明(分数だけの修正など)。深夜時間の算出に使う
-  breaksJson   String?
-  source       String          @default("punch") // punch | correction
-  createdAt    DateTime        @default(now())
-
-  @@unique([employeeId, storeId, workDate])
-  @@index([employeeId, workDate])
-  @@map("attendance_records")
-}
-
-// 時給・月給・手当の適用履歴(effectiveFrom以降に適用)
-model PayTerm {
-  id               String   @id @default(cuid())
-  employeeId       String
-  employee         Employee @relation(fields: [employeeId], references: [id])
-  effectiveFrom    String
-  payType          String // hourly | monthly
-  hourlyWage       Int?
-  monthlyAmount    Int?
-  commuteAllowance Int      @default(0)
-  // 月給者の固定残業代(法定時間外のみ対象)。0=設定なし
-  fixedOvertimeAmount Int   @default(0)
-  note             String?
-
-  @@unique([employeeId, effectiveFrom])
-  @@map("pay_terms")
-}
-
-// 法人ごとの給与計算ルール。null/行なし=未設定(推定せず、時給者の計算を要確認で止める)
-model PayRule {
-  id                  String   @id @default(cuid())
-  companyId           String   @unique
-  company             Company  @relation(fields: [companyId], references: [id])
-  weekStartDay        Int? // 週40時間の起算日 0=日 ... 6=土
-  holidayRule         String? // weekday(毎週の指定曜日が法定休日) | dates(日付指定の法定休日だけ)
-  legalHolidayWeekday Int? // holidayRule=weekday のときの曜日 0=日 ... 6=土
-  roundingMode        String   @default("round") // round(四捨五入) | floor(切捨て) | ceil(切上げ)
-  roundingScope       String   @default("month_item") // month_item(月内の項目ごとに合算後) | day_item(日ごと項目ごと)
-  updatedById         String
-  updatedAt           DateTime @updatedAt
-
-  @@map("pay_rules")
-}
-
-// 日付ごとの休日区分(曜日ルールより優先)。legal=法定休日 / scheduled=所定休日(法定ではない休み)
-model HolidayDate {
-  id          String   @id @default(cuid())
-  companyId   String
-  company     Company  @relation(fields: [companyId], references: [id])
-  date        String
-  kind        String // legal | scheduled
-  createdById String
-  createdAt   DateTime @default(now())
-
-  @@unique([companyId, date])
-  @@map("holiday_dates")
-}
-
-// 月給者の月次入力: 承認済みの「法定時間外のみ対象の実績額」(固定残業代との比較に使う)。0円も承認済みとして区別する
-model MonthlyOvertimeInput {
-  id          String   @id @default(cuid())
-  employeeId  String
-  employee    Employee @relation(fields: [employeeId], references: [id])
-  targetMonth String
-  amount      Int
-  decidedById String
-  decidedAt   DateTime @default(now())
-
-  @@unique([employeeId, targetMonth])
-  @@map("monthly_overtime_inputs")
-}
-
-// 控除の承認状態。行が無い=未設定。
-// state: amount(金額あり) | confirmed_zero(確認済み0円) | not_applicable(適用なし)
-model DeductionDecision {
-  id          String   @id @default(cuid())
-  employeeId  String
-  employee    Employee @relation(fields: [employeeId], references: [id])
-  targetMonth String
-  kind        String // health | care | pension | employment | incomeTax | residentTax | other
-  state       String
-  amount      Int      @default(0)
-  label       String?
-  decidedById String
-  decidedAt   DateTime @default(now())
-
-  @@unique([employeeId, targetMonth, kind])
-  @@map("deduction_decisions")
-}
-
-model PayrollRun {
-  id            String    @id @default(cuid())
-  companyId     String
-  company       Company   @relation(fields: [companyId], references: [id])
-  targetMonth   String
-  version       Int // 1=初回確定版、2以降=締め後訂正版
-  status        String    @default("draft") // draft | finalized
-  payDate       String
-  finalizedAt   DateTime?
-  finalizedById String?
-  rulesJson     String    @default("{}") // 計算に使った規則(週起算日・休日ルール・丸め)の記録
-  createdAt     DateTime  @default(now())
-
-  lines   PayrollRunLine[]
-  outputs PayrollOutput[]
-
-  @@unique([companyId, targetMonth, version])
-  @@map("payroll_runs")
-}
-
-model PayrollRunLine {
-  id                  String     @id @default(cuid())
-  runId               String
-  run                 PayrollRun @relation(fields: [runId], references: [id])
-  employeeId          String
-  employeeName        String
-  employeeNumber      String?
-  payType             String
-  workDays            Int        @default(0)
-  workMinutes         Int        @default(0)
-  overtimeMinutes     Int        @default(0)
-  nightMinutes        Int        @default(0)
-  overtimeOver60Minutes Int      @default(0) // 法定時間外のうち月60時間超(50%)の分
-  holidayMinutes      Int        @default(0) // 法定休日の労働(35%)
-  hourlyWage          Int        @default(0)
-  baseSalary          Int        @default(0) // 時給×全実働時間(月給者は月給)
-  overtimeAllowance   Int        @default(0) // 法定時間外の割増分のみ(25%分+月60時間超50%分)
-  overtimeOver60Allowance Int    @default(0) // うち月60時間超の50%分
-  holidayAllowance    Int        @default(0) // 法定休日の割増35%分
-  nightAllowance      Int        @default(0) // 深夜割増25%分
-  fixedOvertimeAmount Int        @default(0) // 月給条件の固定残業代(固定分)
-  overtimeTargetAmount Int       @default(0) // 承認済みの法定時間外のみ対象の実績額
-  fixedOvertimeExcess Int        @default(0) // 固定分を超えた額
-  fixedOvertimePay    Int        @default(0) // 支払う固定残業相当額(=固定分+超過)
-  commuteAllowance    Int        @default(0)
-  totalPayment        Int        @default(0)
-  healthInsurance     Int        @default(0)
-  careInsurance       Int        @default(0)
-  pensionInsurance    Int        @default(0)
-  employmentInsurance Int        @default(0)
-  incomeTax           Int        @default(0)
-  residentTax         Int        @default(0)
-  otherDeduction      Int        @default(0)
-  otherDeductionLabel String?
-  totalDeduction      Int        @default(0)
-  netPayment          Int        @default(0)
-  bankInfo            String? // 確定時点の振込先(ダミー口座のみ)
-  flagsJson           String     @default("[]") // 要確認コード
-  paidBefore          Int        @default(0) // 前の確定版で振込対象にした差引支給額
-  payableDelta        Int        @default(0) // この版で新たに振り込む額(訂正版は差額のみ)
-
-  @@unique([runId, employeeId])
-  @@map("payroll_run_lines")
-}
-
-model PayrollOutput {
-  id          String     @id @default(cuid())
-  runId       String
-  run         PayrollRun @relation(fields: [runId], references: [id])
-  kind        String // payslip_pdf | payslip_zip | transfer_csv | transfer_list
-  lineCount   Int
-  totalAmount Int
-  checksum    String
-  createdById String
-  createdAt   DateTime   @default(now())
-
-  @@index([runId])
-  @@map("payroll_outputs")
+  @@schema("legacy")
 }

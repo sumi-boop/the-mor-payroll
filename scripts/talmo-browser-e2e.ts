@@ -2,7 +2,8 @@
  * TALMO ブラウザ通し試験(ローカル専用・架空データのみ)
  *
  * 使い方: npx tsx scripts/talmo-browser-e2e.ts <width> <height> <outDir>
- *  - 使い捨てのSQLite DBを作り、架空データを投入
+ *  - ローカル使い捨てPostgreSQLに専用DB(talmo_e2e_<幅>)を作り、ロール・migrationを適用して架空データを投入
+ *    (DATABASE_URL = ローカルの管理ロール。ループバック以外なら停止。アプリは通常ロール talmo_app で起動する)
  *  - `next start`(ビルド済み)をローカルポートで起動
  *  - ローカルにインストール済みの Google Chrome を headless + DevTools Protocol で操作
  *  - 店長(期間作成)→従業員(希望提出)→店長(シフト公開)→従業員(打刻・修正申請)→店長(承認・締め)
@@ -15,13 +16,13 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import JSZip from "jszip";
+import { assertLocalDisposableUrl, bootstrapRoles, DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, dropDatabase, recreateDatabase, urlWith } from "./lib/local-db";
 
 const [W, H, OUT] = [Number(process.argv[2] ?? 390), Number(process.argv[3] ?? 844), process.argv[4] ?? "evidence/browser"];
 const KEYBOARD = process.argv[5] === "keyboard";
-const ROOT = process.cwd();
 const PORT = 3100 + Math.floor(W / 10) % 60; // 幅ごとに別ポート
 const DEBUG_PORT = 9300 + Math.floor(W / 10) % 60;
-const DB = path.join(ROOT, "prisma", `e2e-${W}.db`);
+const E2E_DB = `talmo_e2e_${W}`;
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PASSWORD = "Demo-Pass-1234!";
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -180,9 +181,13 @@ let chrome: ChildProcess | undefined;
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "talmo-chrome-"));
 
 async function setup() {
-  for (const s of ["", "-journal", "-wal", "-shm"]) fs.rmSync(DB + s, { force: true });
-  const env = { ...process.env, DATABASE_URL: `file:${DB}`, SESSION_SECRET: crypto.randomBytes(24).toString("hex"), PRISMA_HIDE_UPDATE_MESSAGE: "1", CHECKPOINT_DISABLE: "1" };
-  execFileSync("npx", ["prisma", "db", "push", "--accept-data-loss", "--skip-generate"], { env, stdio: "ignore" });
+  const base = assertLocalDisposableUrl(process.env.DATABASE_URL).toString();
+  await recreateDatabase(base, E2E_DB);
+  await bootstrapRoles(base, { app: DEFAULT_LOCAL_APP_PASSWORD, batch: DEFAULT_LOCAL_BATCH_PASSWORD });
+  const adminUrl = urlWith(base, { database: E2E_DB });
+  const appUrl = urlWith(adminUrl, { user: "talmo_app", password: DEFAULT_LOCAL_APP_PASSWORD });
+  const env = { ...process.env, DATABASE_URL: adminUrl, APP_DATABASE_URL: appUrl, SESSION_SECRET: crypto.randomBytes(24).toString("hex"), PRISMA_HIDE_UPDATE_MESSAGE: "1", CHECKPOINT_DISABLE: "1" };
+  execFileSync("npx", ["prisma", "migrate", "deploy"], { env, stdio: "ignore" });
   execFileSync("npx", ["tsx", "prisma/seed-talmo.ts"], { env, stdio: "ignore" });
   try { await fetch(`${BASE}/login`); throw new Error(`ポート${PORT}が使用中です`); } catch (e) { if (e instanceof Error && e.message.startsWith("ポート")) throw e; }
   server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...env, NEXT_TELEMETRY_DISABLED: "1" }, stdio: "ignore", detached: true });
@@ -198,7 +203,7 @@ async function teardown() {
   // npx経由で起動した子プロセスごと止める(プロセスグループへ送信)
   if (server?.pid) { try { process.kill(-server.pid, "SIGKILL"); } catch {} }
   await sleep(500);
-  for (const s of ["", "-journal", "-wal", "-shm"]) fs.rmSync(DB + s, { force: true });
+  try { await dropDatabase(assertLocalDisposableUrl(process.env.DATABASE_URL).toString(), E2E_DB); } catch {}
   fs.rmSync(profile, { recursive: true, force: true });
 }
 

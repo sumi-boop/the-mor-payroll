@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import JSZip from "jszip";
 import { NextRequest } from "next/server";
-import { db, freshWorld, key, workShift, MONTH, PAY_DATE, type World } from "./fixture";
+import { db, freshWorld, key, workShift, MONTH, PAY_DATE, type World, admin, disconnectAll } from "./fixture";
 import { HttpError, loadActor } from "@/lib/talmo/authz";
 import { dispatch } from "@/lib/talmo/api";
 import * as shift from "@/lib/talmo/services/shift";
@@ -26,7 +26,7 @@ beforeEach(async () => {
   w = await freshWorld();
 });
 afterAll(async () => {
-  await db.$disconnect();
+  await disconnectAll();
 });
 
 const rejects = async (p: Promise<unknown>, status: number) => {
@@ -54,7 +54,7 @@ async function setupPay(opts: { skipDeductionFor?: string } = {}) {
   for (const [employeeId, t] of terms) {
     await pay.setPayTerm(db, w.payA, { employeeId, effectiveFrom: "2026-04-01", ...(t as object) } as Parameters<typeof pay.setPayTerm>[2]);
   }
-  const emps = await db.employee.findMany({ where: { companyId: w.d.companyA.id } });
+  const emps = await admin.employee.findMany({ where: { companyId: w.d.companyA.id } });
   for (const e of emps) {
     if (e.id === opts.skipDeductionFor) continue;
     const kinds = ["incomeTax", "residentTax", ...(e.socialInsurance ? ["health", "pension"] : []), ...(e.employmentInsurance ? ["employment"] : [])];
@@ -72,7 +72,7 @@ describe("C01 希望シフト提出", () => {
     const p = await publishedPeriod();
     await shift.submitPreferences(db, w.emp1, { periodId: p.id, items: [{ date: "2026-12-07", kind: "work", startTime: "10:00", endTime: "18:00" }] });
     await shift.submitPreferences(db, w.emp1, { periodId: p.id, items: [{ date: "2026-12-07", kind: "work", startTime: "11:00", endTime: "19:00" }] });
-    const rows = await db.shiftPreference.findMany({ where: { periodId: p.id, employeeId: w.d.emp1.id } });
+    const rows = await admin.shiftPreference.findMany({ where: { periodId: p.id, employeeId: w.d.emp1.id } });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ kind: "work", startTime: "11:00", endTime: "19:00" });
   });
@@ -105,7 +105,7 @@ describe("C03 店長のシフト作成・公開", () => {
     expect(before.days.find((x) => x.date === "2026-12-21")).toMatchObject({ assigned: 1, shortage: 1 });
     const pub = await shift.publishPeriod(db, w.mgr1, { periodId: p.id });
     expect(pub.version).toBe(1);
-    expect((await db.shiftPeriod.findUniqueOrThrow({ where: { id: p.id } })).status).toBe("published");
+    expect((await admin.shiftPeriod.findUniqueOrThrow({ where: { id: p.id } })).status).toBe("published");
   });
 });
 
@@ -121,7 +121,7 @@ describe("C04 公開後変更と履歴", () => {
     const upd = logs.find((l) => l.action === "update")!;
     expect(upd).toMatchObject({ version: 2, reason: "人員調整", date: "2026-12-07" });
     expect(upd.before.startAt).not.toBe(upd.after.startAt);
-    expect(await db.shiftPublication.count({ where: { periodId: p.id } })).toBe(2);
+    expect(await admin.shiftPublication.count({ where: { periodId: p.id } })).toBe(2);
   });
 });
 
@@ -166,7 +166,7 @@ describe("C08 退勤打刻", () => {
     await workShift(w.emp1, w.d.store1.id, "2026-12-07", "09:00", "18:00");
     expect((await punchSvc.getPunchState(db, w.emp1, parseJst("2026-12-07", "18:01"))).state).toBe("off");
     await punchSvc.punch(db, w.emp1, { type: "clock_in", requestKey: key(), storeId: w.d.store1.id }, parseJst("2026-12-08", "09:00"));
-    expect(await db.timeEvent.count({ where: { employeeId: w.d.emp1.id } })).toBe(3);
+    expect(await admin.timeEvent.count({ where: { employeeId: w.d.emp1.id } })).toBe(3);
   });
 });
 
@@ -176,7 +176,7 @@ describe("C09 同一打刻再送の二重登録防止", () => {
     const at = parseJst("2026-12-07", "09:00");
     const [a, b, c] = await Promise.all([1, 2, 3].map(() => punchSvc.punch(db, w.emp1, { type: "clock_in", requestKey: k, storeId: w.d.store1.id }, at)));
     expect([a, b, c].filter((x) => !x.duplicate)).toHaveLength(1);
-    expect(await db.timeEvent.count({ where: { employeeId: w.d.emp1.id } })).toBe(1);
+    expect(await admin.timeEvent.count({ where: { employeeId: w.d.emp1.id } })).toBe(1);
     // 別キーの重複出勤は状態遷移で拒否される
     await rejects(punchSvc.punch(db, w.emp1, { type: "clock_in", requestKey: key(), storeId: w.d.store1.id }, at), 409);
   });
@@ -250,7 +250,7 @@ describe("C13 日またぎ・深夜勤務の時間保持", () => {
     expect(board.rows[0].nightMinutes).toBe(361);
     expect(board.rows[0].breakPositionAssumed).toBe(false);
     await att.closeAttendance(db, w.mgr1, { storeId: w.d.store1.id, periodStart: "2026-12-01", periodEnd: "2026-12-31" });
-    const rec = await db.attendanceRecord.findFirstOrThrow({});
+    const rec = await admin.attendanceRecord.findFirstOrThrow({});
     expect(rec.workDate).toBe("2026-12-05");
     expect(rec.endAt.toISOString()).toBe("2026-12-05T20:00:00.000Z"); // 12/6 05:00 JST
   });
@@ -294,7 +294,7 @@ describe("C15 従業員が他人のデータを閲覧できない", () => {
     await setupPay();
     const run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     await pay.finalizeRun(db, w.payA, { runId: run.id });
-    const line2 = (await db.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp2.id } }));
+    const line2 = (await admin.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp2.id } }));
     await rejects(out.myPayslipPdf(db, w.emp1, line2.id), 404);
     expect(await pay.listMyPayslips(db, w.emp1)).toHaveLength(1);
     expect((await pay.listMyPayslips(db, w.emp1))[0].id).not.toBe(line2.id);
@@ -308,7 +308,7 @@ describe("C15 従業員が他人のデータを閲覧できない", () => {
     await setupPay();
     await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(await pay.listMyPayslips(db, w.emp1)).toHaveLength(0);
-    const draftLine = await db.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp1.id } });
+    const draftLine = await admin.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp1.id } });
     await rejects(out.myPayslipPdf(db, w.emp1, draftLine.id), 404);
   });
 });
@@ -332,7 +332,7 @@ describe("C16 店長が担当外店舗を閲覧できない", () => {
     const p1 = await publishedPeriod();
     await rejects(shift.saveAssignment(db, w.mgr1, { periodId: p1.id, employeeId: w.d.emp3.id, date: "2026-12-02", startTime: "09:00", endTime: "18:00" }), 403);
     // 担当外の申請は未処理のまま
-    expect((await db.attendanceCorrection.findUniqueOrThrow({ where: { id: c.id } })).status).toBe("pending");
+    expect((await admin.attendanceCorrection.findUniqueOrThrow({ where: { id: c.id } })).status).toBe("pending");
   });
 });
 
@@ -350,7 +350,7 @@ describe("C17 給与担当が別法人を閲覧できない", () => {
     await pay.finalizeRun(db, w.payA, { runId: run.id });
     await rejects(out.transferCsv(db, w.payB, run.id), 404);
     await rejects(out.payslipZip(db, w.payB, run.id), 404);
-    const line = await db.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp1.id } });
+    const line = await admin.payrollRunLine.findFirstOrThrow({ where: { employeeId: w.d.emp1.id } });
     await rejects(out.payslipPdfByLine(db, w.payB, line.id), 404);
     expect((await pay.listDeductionSetup(db, w.payB, MONTH)).map((e) => e.name)).toEqual(["別法人 花子"]);
     expect(await pay.listRuns(db, w.payB, MONTH)).toHaveLength(0);
@@ -369,10 +369,10 @@ describe("C18 未認証APIが拒否される", () => {
     const forged = await proxy(new NextRequest("http://localhost/api/talmo/me", { headers: { cookie: "mor_session=forged.token.value" } }));
     expect(forged.status).toBe(401);
     await rejects(loadActor(db, "no-such-user"), 401);
-    await db.user.update({ where: { id: w.d.users.uEmp1.id }, data: { isActive: false } });
+    await admin.user.update({ where: { id: w.d.users.uEmp1.id }, data: { isActive: false } });
     await rejects(loadActor(db, w.d.users.uEmp1.id), 401);
-    const legacy = await db.user.create({ data: { loginId: "legacy-admin", name: "旧管理者(試験)", passwordHash: "x", role: "admin" } });
-    await rejects(loadActor(db, legacy.id), 403);
+    const legacy = await admin.legacyUser.create({ data: { loginId: "legacy-admin", name: "旧管理者(試験)", passwordHash: "x", role: "admin" } });
+    await rejects(loadActor(db, legacy.id), 401); // 旧管理者はlegacy schema。TALMOの利用者としては引けない
     await rejects(dispatch(db, w.emp2, "GET", "no/such/route", new URLSearchParams(), undefined), 404);
   });
 });
@@ -478,7 +478,7 @@ describe("C21 画面・確定版・明細PDF・振込一覧の件数・金額一
     expect(fin.summary).toEqual(screen); // 画面(下書き)=確定版
 
     // 確定版のDB行
-    const lines = await db.payrollRunLine.findMany({ where: { runId: draft.id } });
+    const lines = await admin.payrollRunLine.findMany({ where: { runId: draft.id } });
     expect(lines).toHaveLength(screen.count);
     expect(lines.reduce((s, l) => s + l.netPayment, 0)).toBe(screen.netPayment);
     for (const l of lines) {
@@ -526,7 +526,7 @@ describe("C21 画面・確定版・明細PDF・振込一覧の件数・金額一
     expect(pdf.body.subarray(0, 5).toString()).toBe("%PDF-");
 
     // 出力履歴(件数・金額・ハッシュ)が残る
-    const outputs = await db.payrollOutput.findMany({ where: { runId: draft.id } });
+    const outputs = await admin.payrollOutput.findMany({ where: { runId: draft.id } });
     expect(outputs.map((o) => o.kind).sort()).toEqual(["payslip_zip", "transfer_csv"]);
     expect(outputs.find((o) => o.kind === "transfer_csv")).toMatchObject({ lineCount: tl.count, totalAmount: tl.totalAmount });
   });
@@ -535,27 +535,27 @@ describe("C21 画面・確定版・明細PDF・振込一覧の件数・金額一
 describe("C22 再取込・再締め・並行承認で重複確定を作らない", () => {
   it("勤怠の再締め(並行含む)は1件。給与の再計算・再確定(並行含む)も確定版は1つ。CSV再出力は同一内容", async () => {
     await monthWithAttendance();
-    const recordCount = await db.attendanceRecord.count();
+    const recordCount = await admin.attendanceRecord.count();
     // 再締め
     const again = await att.closeAttendance(db, w.mgr1, { storeId: w.d.store1.id, periodStart: "2026-12-01", periodEnd: "2026-12-31" });
     expect(again.alreadyClosed).toBe(true);
     await Promise.all([1, 2].map(() => att.closeAttendance(db, w.mgr2, { storeId: w.d.store2.id, periodStart: "2026-12-01", periodEnd: "2026-12-31" })));
-    expect(await db.attendanceRecord.count()).toBe(recordCount);
-    expect(await db.attendanceClose.count()).toBe(2);
+    expect(await admin.attendanceRecord.count()).toBe(recordCount);
+    expect(await admin.attendanceClose.count()).toBe(2);
     await rejects(att.closeAttendance(db, w.mgr1, { storeId: w.d.store1.id, periodStart: "2026-12-10", periodEnd: "2026-12-20" }), 409);
 
     // 再計算(下書き上書き)
     const r1 = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     const r2 = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(r2.id).toBe(r1.id);
-    expect(await db.payrollRunLine.count({ where: { runId: r1.id } })).toBe(r1.lines.length);
-    expect(await db.payrollRun.count()).toBe(1);
+    expect(await admin.payrollRunLine.count({ where: { runId: r1.id } })).toBe(r1.lines.length);
+    expect(await admin.payrollRun.count()).toBe(1);
 
     // 並行確定
     const fins = await Promise.all([1, 2, 3].map(() => pay.finalizeRun(db, w.payA, { runId: r1.id })));
     expect(fins.filter((f) => !f.alreadyFinalized)).toHaveLength(1);
-    expect(await db.payrollRun.count({ where: { status: "finalized" } })).toBe(1);
-    expect(await db.auditLog.count({ where: { action: "payroll_finalize" } })).toBe(1);
+    expect(await admin.payrollRun.count({ where: { status: "finalized" } })).toBe(1);
+    expect(await admin.auditLog.count({ where: { action: "payroll_finalize" } })).toBe(1);
 
     // 再出力しても同一の振込対象(キー・金額)で、新しい支払対象は増えない
     const c1 = await out.transferCsv(db, w.payA, r1.id);
@@ -563,7 +563,7 @@ describe("C22 再取込・再締め・並行承認で重複確定を作らない
     expect(c2.body.equals(c1.body)).toBe(true);
     const keys = c1.body.toString("utf8").split("\r\n").slice(1, -1).map((r) => r.split('","')[0].replace('"', ""));
     expect(new Set(keys).size).toBe(keys.length);
-    expect(await db.payrollRunLine.count({ where: { runId: r1.id } })).toBe(r1.lines.length);
+    expect(await admin.payrollRunLine.count({ where: { runId: r1.id } })).toBe(r1.lines.length);
   });
 
   it("確定後の再計算は訂正版(版2)になり、振込対象は差額だけ。版1は変わらず、二重払いにならない", async () => {
@@ -571,7 +571,7 @@ describe("C22 再取込・再締め・並行承認で重複確定を作らない
     const v1 = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     await pay.finalizeRun(db, w.payA, { runId: v1.id });
     const v1Net = v1.lines.find((l) => l.employeeId === w.d.emp4.id)!.netPayment;
-    const v1Frozen = await db.payrollRunLine.findMany({ where: { runId: v1.id }, orderBy: { employeeId: "asc" } });
+    const v1Frozen = await admin.payrollRunLine.findMany({ where: { runId: v1.id }, orderBy: { employeeId: "asc" } });
 
     // 締め後訂正: 試験四郎の所得税を確認済み0円→1,000円(控除が増える=手取りが減る)、試験一郎は時給改定で増額
     await pay.setDeduction(db, w.payA, { employeeId: w.d.emp4.id, targetMonth: MONTH, kind: "incomeTax", state: "amount", amount: 500 });
@@ -583,7 +583,7 @@ describe("C22 再取込・再締め・並行承認で重複確定を作らない
     expect(fin2.status).toBe("finalized");
 
     // 版1は不変
-    expect(await db.payrollRunLine.findMany({ where: { runId: v1.id }, orderBy: { employeeId: "asc" } })).toEqual(v1Frozen);
+    expect(await admin.payrollRunLine.findMany({ where: { runId: v1.id }, orderBy: { employeeId: "asc" } })).toEqual(v1Frozen);
 
     const tl2 = await out.transferList(db, w.payA, v2.id);
     const e1 = tl2.rows.find((r) => r.employeeName === "試験 一郎")!;
@@ -605,7 +605,7 @@ describe("C22 再取込・再締め・並行承認で重複確定を作らない
     expect(new Set([...tl1.rows, ...tl2.rows].map((r) => r.key)).size).toBe(tl1.rows.length + tl2.rows.length);
     // 版2を再確定・再出力しても版は増えない
     await pay.finalizeRun(db, w.payA, { runId: v2.id });
-    expect(await db.payrollRun.count({ where: { status: "finalized" } })).toBe(2);
+    expect(await admin.payrollRun.count({ where: { status: "finalized" } })).toBe(2);
     // 従業員の明細一覧には版1と訂正版が並び、訂正版と分かる
     expect((await pay.listMyPayslips(db, w.emp1)).map((p) => p.version)).toEqual([2, 1]);
   });

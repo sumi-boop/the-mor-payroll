@@ -1,45 +1,5 @@
-# Render(https://render.com)へのデプロイ設定ファイル(Blueprint)。
-# Renderのダッシュボードで「New +」→「Blueprint」から、このファイルを含むGitリポジトリを
-# 選択すると、このファイルの内容にもとづいてWebサービスが自動的に作成されます。
-#
-# ★ Starterプラン(月$7〜)+ 永続ディスク(月$0.25/GB〜)で構成しています。
-#   合計で月$7.25程度です。永続ディスク(/data)にSQLiteのデータベースファイルを
-#   保存するため、再デプロイやスリープ復帰があってもデータは消えません。
-#
-# 事前に用意が必要なもの:
-#   - このプロジェクトをpushしたGitHub(またはGitLab)リポジトリ
-#   - Renderアカウント(Starterプランはクレジットカードの登録が必要です)
-#
-# デプロイ後、Renderダッシュボードの「Environment」タブで
-# ADMIN_LOGIN_ID / ADMIN_PASSWORD を入力してください(このファイルには含めていません)。
-
-services:
-  - type: web
-    runtime: node
-    name: the-mor-payroll
-    plan: starter
-    region: singapore
-    buildCommand: npm install --ignore-scripts && npx prisma generate && npm run build
-    # 注意: preDeployCommand は実際にサービスが起動するインスタンスとは別の
-    # 一時的な環境で実行され、永続ディスク(/data)にアクセスできない(Render公式仕様)。
-    # そのためdb pushとseedはpreDeployCommandではなくstartCommand側で、
-    # 実際にディスクがマウントされた状態のインスタンス上で実行する。
-    # db push と seed はどちらも冪等(何度実行しても安全)なため、起動のたびに実行してよい。
-    startCommand: npx prisma db push --accept-data-loss --skip-generate && npm run db:seed && npm run start
-    disk:
-      name: the-mor-payroll-data
-      mountPath: /data
-      sizeGB: 1
-    envVars:
-      - key: NODE_VERSION
-        value: 22
-      - key: DATABASE_URL
-        value: file:/data/prod.db
-      - key: SESSION_SECRET
-        generateValue: true
-      - key: ADMIN_LOGIN_ID
-        sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
-      - key: ADMIN_NAME
-        value: 管理者
+# 【停止中・プレースホルダー】Phase B ではデプロイを作成しません。
+# 外部DB契約前の停止点のため、旧SQLite版の構成は削除しました。PostgreSQL版のデプロイ構成は未決定です。
+# 決裁項目は docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md §12 を参照してください。
+# このファイルを Render Blueprint として誤って適用しても、リソースは作成されません。
+services: []

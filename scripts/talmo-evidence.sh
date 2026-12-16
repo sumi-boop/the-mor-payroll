@@ -8,7 +8,9 @@ LOG=evidence/logs
 rm -rf "$LOG" evidence/browser
 mkdir -p "$LOG"
 export PRISMA_HIDE_UPDATE_MESSAGE=1 NEXT_TELEMETRY_DISABLED=1 CHECKPOINT_DISABLE=1
-export DATABASE_URL="file:./prisma/dev.db"
+# ローカル使い捨てPostgreSQL(管理ロール)。環境で指定する。ループバック以外なら各スクリプトが停止する
+: "${DATABASE_URL:?DATABASE_URL(ローカルPostgreSQLの管理ロール)を指定してください}"
+export DATABASE_URL
 
 SHA_BEFORE=$(git rev-parse HEAD)
 DIRTY=$(git status --porcelain | wc -l | tr -d ' ')

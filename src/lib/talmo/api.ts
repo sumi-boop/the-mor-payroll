@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { type Actor, type Db, HttpError, requireRole, type TalmoRole } from "./authz";
+import { withTenant } from "./tenantContext";
 import * as shift from "./services/shift";
 import * as punch from "./services/punch";
 import * as att from "./services/attendance";
@@ -146,7 +147,8 @@ export async function dispatch(
     if (!parsed.success) throw new HttpError(400, "入力内容が正しくありません");
     input = parsed.data;
   }
-  const result = await r.handler({ db, actor, query, body: rawBody }, input as never);
+  // リクエスト全体を、Actor(DBから引いた本人の法人)の検証済みコンテキストの1トランザクションで実行する。URL・bodyの法人IDは使わない
+  const result = await withTenant(db, actor, (tx) => r.handler({ db: tx, actor, query, body: rawBody }, input as never));
   if (result && typeof result === "object" && (result as { kind?: string }).kind === "binary") return result as ApiResult;
   return { kind: "json", data: result };
 }

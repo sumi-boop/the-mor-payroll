@@ -10,7 +10,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    // 試験用SQLite(prisma/test.db)を共有するため、ファイルは直列で実行する
+    // 試験用PostgreSQL DB(globalSetupが毎回作り直す)を共有するため、ファイルは直列で実行する
     fileParallelism: false,
     globalSetup: ["./tests/global-setup.ts"],
     testTimeout: 30000,

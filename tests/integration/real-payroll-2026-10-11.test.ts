@@ -7,9 +7,9 @@
  *   A. AIRシフト月次集計CSV × 本番CSVパーサー(decodeCsvBuffer → parseCsvText)
  *   B. 確定給与(本番画面・控除画面・振込一覧の匿名転記)の内部整合と、AIRシフトとの個人別突合
  *   C. 旧給与アプリの実ルートハンドラ(取込プレビュー → 取込確定 → 従業員設定 → 控除登録 →
- *      給与計算確認 → 確定)と振込先一覧ページを、試験用SQLiteで実際に通した再現
+ *      給与計算確認 → 確定)と振込先一覧ページを、試験用PostgreSQL(legacy schema)で実際に通した再現
  *
- * C で差し替えるのは「認証(管理者セッション)」と「DBの接続先(prisma/test.db)」だけ。
+ * C で差し替えるのは「認証(管理者セッション)」と「DBの接続先(試験用PostgreSQL)」だけ。
  * 計算・検証・警告・確定の判定はすべて製品コードのまま実行する。
  *
  * 既知の要確認(両月1名の振込先未登録 / 11月E001の厚生年金0円・雇用保険23,790円の区分)は、
@@ -41,8 +41,9 @@ const session = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/db", async () => {
-  const { testPrisma } = await import("../testDb");
-  return { prisma: testPrisma };
+  // 旧給与アプリのルートも、アプリ通常ロール(talmo_app)で動かす(法人コンテキストなし = legacy schemaだけが見える)
+  const { appPrisma } = await import("../testDb");
+  return { prisma: appPrisma };
 });
 vi.mock("@/lib/auth/apiAuth", () => ({
   requireApiAdmin: async () => ({ session }),
@@ -607,7 +608,7 @@ function keyOfEmployeeId(id: string) {
 describe("C. 製品経路での再現(取込→控除→給与計算確認→確定→振込先一覧)", () => {
   beforeAll(async () => {
     await resetDb();
-    const user = await testPrisma.user.create({
+    const user = await testPrisma.legacyUser.create({
       data: { loginId: "replay-admin", name: "照合試験", passwordHash: "dummy-hash", role: "admin" },
     });
     session.userId = user.id;
@@ -642,7 +643,7 @@ describe("C. 製品経路での再現(取込→控除→給与計算確認→確
         }
         if (period === "2026-11") {
           // 11月は10月の8名へ紐付き、E009だけ新規
-          expect(await testPrisma.employee.count()).toBe(9);
+          expect(await testPrisma.legacyEmployee.count()).toBe(9);
         }
         for (const key of p.rows.map((r) => r.rawName)) await patchEmployee(key, employeeSettings(key));
       });

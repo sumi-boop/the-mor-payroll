@@ -2,6 +2,9 @@ import {
   type Actor,
   type Db,
   HttpError,
+  atomic,
+  scoped,
+  serializeOn,
   employeeStoreIds,
   isUniqueViolation,
   requireEmployeeId,
@@ -46,7 +49,7 @@ async function lastSession(db: Db, employeeId: string) {
   return { last, clockIn };
 }
 
-export async function getPunchState(db: Db, actor: Actor, now: Date = new Date()) {
+async function getPunchStateImpl(db: Db, actor: Actor, now: Date = new Date()) {
   const employeeId = requireEmployeeId(actor);
   const { last, clockIn } = await lastSession(db, employeeId);
   const state = punchStateOf(last, now, clockIn?.occurredAt ?? null);
@@ -71,7 +74,7 @@ export async function getPunchState(db: Db, actor: Actor, now: Date = new Date()
  * 打刻。requestKey(端末が1回の操作ごとに発行)が同じ再送は、新しい行を作らず最初の結果を返す。
  * 打刻時刻はサーバー時刻で記録し、端末の時計は信用しない。
  */
-export async function punch(
+async function punchImpl(
   db: Db,
   actor: Actor,
   input: { type: string; requestKey: string; storeId?: string },
@@ -81,6 +84,8 @@ export async function punch(
   if (!PUNCH_TYPES.includes(input.type as PunchType)) throw new HttpError(400, "打刻の種類が正しくありません");
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(input.requestKey)) throw new HttpError(400, "リクエストキーが正しくありません");
 
+  // 同じ従業員の打刻を直列化する: 再送(同じ requestKey)の同時送信でも、後続は先行のコミット後に「再送」と判定される
+  await serializeOn(db, `punch:${actor.companyId}:${employeeId}`);
   const dup = await db.timeEvent.findUnique({
     where: { employeeId_requestKey: { employeeId, requestKey: input.requestKey } },
   });
@@ -107,9 +112,12 @@ export async function punch(
   }
 
   try {
-    const ev = await db.timeEvent.create({
-      data: { employeeId, storeId, type, workDate, occurredAt: now, requestKey: input.requestKey },
-    });
+    // 同じ requestKey の同時送信は一意制約で弾かれる。PostgreSQLはエラー後にトランザクションが中断するため SAVEPOINT で囲み、再照会できるようにする
+    const ev = await atomic(db, (t) =>
+      t.timeEvent.create({
+        data: { companyId: actor.companyId, employeeId, storeId, type, workDate, occurredAt: now, requestKey: input.requestKey },
+      })
+    );
     return { duplicate: false, id: ev.id, type: ev.type, occurredAt: ev.occurredAt.toISOString() };
   } catch (e) {
     if (isUniqueViolation(e)) {
@@ -121,3 +129,7 @@ export async function punch(
     throw e;
   }
 }
+
+// 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+export const getPunchState = scoped(getPunchStateImpl);
+export const punch = scoped(punchImpl);

@@ -1,5 +1,4 @@
 import { prisma } from "@/lib/db";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { formatMonth, formatDateJp, formatYen } from "@/lib/format";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -25,9 +24,9 @@ export default async function HistoryPage() {
       orderBy: { confirmedAt: "desc" },
       take: 30,
     }),
-    prisma.auditLog.findMany({
-      // 旧アプリ(法人なし)の監査ログだけ。TALMO法人の操作記録は旧画面に出さない
-      where: { ...LEGACY_SCOPE, action: { in: ["payroll_confirm", "payroll_unconfirm", "csv_import", "password_change"] } },
+    prisma.legacyAuditLog.findMany({
+      // 旧アプリ(legacy schema)の監査ログだけ。TALMO法人の操作記録は別schemaのため旧画面には出ない
+      where: { action: { in: ["payroll_confirm", "payroll_unconfirm", "csv_import", "password_change"] } },
       include: { user: true },
       orderBy: { createdAt: "desc" },
       take: 50,

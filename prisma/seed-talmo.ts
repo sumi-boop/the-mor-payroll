@@ -1,25 +1,20 @@
 /**
  * TALMO先行試験用の架空データを投入する(ローカルの開発DBのみ)。
- * 実行: DATABASE_URL=file:./prisma/talmo-demo.db npx tsx prisma/seed-talmo.ts
+ * 実行: DATABASE_URL=postgresql://<管理ロール>@127.0.0.1:<port>/<db> npx tsx prisma/seed-talmo.ts(ループバック以外には接続しない)
  * 実在の法人・人物・口座は含まない。
  */
 import "dotenv/config";
-import path from "node:path";
 import { PrismaClient } from "@prisma/client";
-import { PrismaBetterSQLite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import { DEMO_PASSWORD, seedDemo } from "../src/lib/talmo/demoData";
-
-function resolveDbUrl(): string {
-  const raw = process.env.DATABASE_URL ?? "file:./prisma/talmo-demo.db";
-  const p = raw.replace(/^file:/, "");
-  return path.isAbsolute(p) ? p : path.join(process.cwd(), p);
-}
+import { assertLocalDisposableUrl } from "../scripts/lib/local-db";
 
 async function main() {
   if (process.env.NODE_ENV === "production" || process.env.RENDER === "true") {
     throw new Error("本番環境では実行できません。");
   }
-  const db = new PrismaClient({ adapter: new PrismaBetterSQLite3({ url: resolveDbUrl() }) });
+  const url = assertLocalDisposableUrl(process.env.DATABASE_URL).toString();
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
   if ((await db.company.count()) > 0) {
     console.log("架空データは投入済みです。スキップします。");
     return;

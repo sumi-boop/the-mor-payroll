@@ -1,5 +1,5 @@
 import "server-only";
-import type { Employee, PayrollRecord } from "@prisma/client";
+import type { LegacyEmployee, PayrollRecord } from "@prisma/client";
 import { formatMonth, formatDateJp } from "@/lib/format";
 import type { PayslipData } from "./payslipDocument";
 
@@ -7,7 +7,7 @@ const COMPANY_NAME = "THE MOR";
 
 export function buildPayslipData(
   record: PayrollRecord,
-  employee: Employee
+  employee: LegacyEmployee
 ): PayslipData {
   return {
     companyName: COMPANY_NAME,

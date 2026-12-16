@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import JSZip from "jszip";
-import { type Actor, type Db, HttpError, auditLog, requireRole } from "../authz";
+import { type Actor, type Db, HttpError, auditLog, requireRole, scoped } from "../authz";
 import { formatDateJp, formatMonth } from "@/lib/format";
 import type { PayslipData } from "@/lib/pdf/payslipDocument";
 import { payslipFileName, renderPayslipPdf } from "@/lib/pdf/renderPayslip";
@@ -67,12 +67,12 @@ export function payslipDataOf(line: LineRow, run: { targetMonth: string; payDate
 const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 
 async function recordOutput(db: Db, actor: Actor, runId: string, kind: string, lineCount: number, totalAmount: number, checksum: string) {
-  await db.payrollOutput.create({ data: { runId, kind, lineCount, totalAmount, checksum, createdById: actor.userId } });
+  await db.payrollOutput.create({ data: { companyId: actor.companyId, runId, kind, lineCount, totalAmount, checksum, createdById: actor.userId } });
   await auditLog(db, actor, `payroll_output_${kind}`, "PayrollRun", runId, `count=${lineCount}`);
 }
 
 /** 本人の確定済み明細PDF。他人の明細・未確定の明細は存在も伏せて404 */
-export async function myPayslipPdf(db: Db, actor: Actor, lineId: string) {
+async function myPayslipPdfImpl(db: Db, actor: Actor, lineId: string) {
   requireRole(actor, "employee", "manager");
   const line = await tenantDb(db, actor).payrollRunLines.getFinalized(lineId, { employeeId: actor.employeeId ?? "__none__" });
   if (!line) throw new HttpError(404, "明細が見つかりません");
@@ -80,7 +80,7 @@ export async function myPayslipPdf(db: Db, actor: Actor, lineId: string) {
   return { body: pdf, contentType: "application/pdf", fileName: payslipFileName(formatMonth(line.run.targetMonth), line.employeeName) };
 }
 
-export async function payslipPdfByLine(db: Db, actor: Actor, lineId: string) {
+async function payslipPdfByLineImpl(db: Db, actor: Actor, lineId: string) {
   requireRole(actor, "payroll");
   const line = await tenantDb(db, actor).payrollRunLines.getFinalized(lineId);
   if (!line) throw new HttpError(404, "明細が見つかりません");
@@ -90,7 +90,7 @@ export async function payslipPdfByLine(db: Db, actor: Actor, lineId: string) {
 }
 
 /** 確定版から月次ZIP(1人1PDF)。件数と差引支給額合計を返す */
-export async function payslipZip(db: Db, actor: Actor, runId: string) {
+async function payslipZipImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await loadFinalized(db, actor.companyId, runId);
   const zip = new JSZip();
@@ -131,7 +131,7 @@ export function buildTransferRows(run: { id: string; companyId: string; targetMo
     }));
 }
 
-export async function transferList(db: Db, actor: Actor, runId: string) {
+async function transferListImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await loadFinalized(db, actor.companyId, runId);
   const rows = buildTransferRows(run);
@@ -139,7 +139,7 @@ export async function transferList(db: Db, actor: Actor, runId: string) {
   return { runId: run.id, targetMonth: run.targetMonth, version: run.version, payDate: run.payDate, rows, count: rows.length, totalAmount: rows.reduce((s, r) => s + r.amount, 0), overpaid, summary: summarize(run.lines) };
 }
 
-export async function transferCsv(db: Db, actor: Actor, runId: string) {
+async function transferCsvImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await loadFinalized(db, actor.companyId, runId);
   const rows = buildTransferRows(run);
@@ -151,3 +151,10 @@ export async function transferCsv(db: Db, actor: Actor, runId: string) {
   const suffix = run.version > 1 ? `_訂正第${run.version}版` : "";
   return { body: Buffer.from(text, "utf8"), contentType: "text/csv; charset=utf-8", fileName: `TALMO_振込一覧_${formatMonth(run.targetMonth)}${suffix}.csv`, count: rows.length, totalAmount: total };
 }
+
+// 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+export const myPayslipPdf = scoped(myPayslipPdfImpl);
+export const payslipPdfByLine = scoped(payslipPdfByLineImpl);
+export const payslipZip = scoped(payslipZipImpl);
+export const transferList = scoped(transferListImpl);
+export const transferCsv = scoped(transferCsvImpl);

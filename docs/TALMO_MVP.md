@@ -20,11 +20,13 @@
 
 ```bash
 npm ci                      # 既存依存のみ。この候補では既存 node_modules を複製して使用
-export DATABASE_URL="file:./prisma/talmo-demo.db"
+# Phase B: PostgreSQL専用。ローカル使い捨てDBのみ(詳細: docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md §8)
+export DATABASE_URL="postgresql://<管理ロール>:<パスワード>@127.0.0.1:<port>/<db>"   # migration・投入用(ループバック以外は停止)
 export SESSION_SECRET="$(openssl rand -hex 24)"
 npx prisma generate
-npx prisma db push --accept-data-loss --skip-generate
-npm run db:seed:talmo       # 架空データを投入(ローカル専用。本番/Renderでは実行を拒否)
+npm run db:bootstrap        # ロール(talmo_app/talmo_batch)作成 + prisma migrate deploy
+export APP_DATABASE_URL="postgresql://talmo_app:<パスワード>@127.0.0.1:<port>/<db>"   # アプリ実行時の通常ロール
+npm run db:seed:talmo       # 架空データを投入(ローカル専用。ループバック以外は拒否)
 npm run build && npx next start -p 3000
 ```
 
@@ -170,7 +172,7 @@ npm run build && npx next start -p 3000
 - 法人・店舗の計算ルール変更履歴(現状は最新の設定を使い、給与期間ごとに使用した規則を記録)
 
 **既知の制限・不具合(重大・高は0件)**
-- 並行処理の試験はSQLite(単一プロセス)上。本番想定DBでの同時実行は未検証
+- 並行処理の試験: Phase AまではSQLite(単一プロセス)上だった。Phase BでPostgreSQL(2法人の並行実行・RLS)に移行して試験済み(docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md)
 - 店長画面で、データ再読込後にシフト期間の選択が最新期間へ戻る(低)
 - 390px幅ではタブが複数行に折り返す(表示のみ)
 - 一覧は日別・従業員別のカード表示で、大人数・長期間のページングは未実装

@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { validateCsvFile } from "@/lib/validation/fileUpload";
 import { decodeCsvBuffer } from "@/lib/csv/encoding";
@@ -48,9 +47,8 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  const employees = await prisma.employee.findMany({
-    where: LEGACY_SCOPE,
-    select: { id: true, name: true, nameNormalized: true, status: true },
+  const employees = await prisma.legacyEmployee.findMany({
+        select: { id: true, name: true, nameNormalized: true, status: true },
   });
 
   const existingRecords = await prisma.payrollRecord.findMany({

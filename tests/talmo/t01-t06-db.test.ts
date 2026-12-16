@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import JSZip from "jszip";
-import { db, freshWorld, workShift, MONTH, PAY_DATE, type World } from "./fixture";
+import { db, freshWorld, workShift, MONTH, PAY_DATE, type World, admin, disconnectAll } from "./fixture";
 import { HttpError } from "@/lib/talmo/authz";
 import { dispatch } from "@/lib/talmo/api";
 import * as pay from "@/lib/talmo/services/payroll";
@@ -21,7 +21,7 @@ beforeEach(async () => {
   w = await freshWorld();
 });
 afterAll(async () => {
-  await db.$disconnect();
+  await disconnectAll();
 });
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talmo-t-"));
@@ -43,7 +43,7 @@ async function setup(opts: { wage4?: number; monthly3?: { monthlyAmount: number;
   await term(w.d.emp2.id, { payType: "hourly", hourlyWage: 1100 });
   await term(w.d.emp3.id, { payType: "monthly", monthlyAmount: opts.monthly3?.monthlyAmount ?? 250000, commuteAllowance: opts.monthly3?.commuteAllowance ?? 0, fixedOvertimeAmount: opts.monthly3?.fixedOvertimeAmount ?? 0 });
   await term(w.d.emp4.id, { payType: "hourly", hourlyWage: opts.wage4 ?? 1000 });
-  const emps = await db.employee.findMany({ where: { companyId: w.d.companyA.id } });
+  const emps = await admin.employee.findMany({ where: { companyId: w.d.companyA.id } });
   for (const e of emps) {
     const kinds = ["incomeTax", "residentTax", ...(e.socialInsurance ? ["health", "pension"] : []), ...(e.employmentInsurance ? ["employment"] : [])];
     for (const kind of kinds) {
@@ -71,7 +71,7 @@ async function finalizeAndVerify(employeeId: string, actor: World["emp4"], expec
   expect(draft.blockingCount).toBe(0);
   const fin = await pay.finalizeRun(db, w.payA, { runId: draft.id });
   expect(fin.summary).toEqual(draft.summary); // 画面(下書き)=確定版
-  const line = await db.payrollRunLine.findFirstOrThrow({ where: { runId: draft.id, employeeId } });
+  const line = await admin.payrollRunLine.findFirstOrThrow({ where: { runId: draft.id, employeeId } });
   // 支給内訳の合計 = 総支給、総支給−控除 = 差引
   expect(line.totalPayment).toBe(line.baseSalary + line.overtimeAllowance + line.holidayAllowance + line.nightAllowance + line.fixedOvertimePay + line.commuteAllowance);
   expect(line.netPayment).toBe(line.totalPayment - line.totalDeduction);
@@ -111,7 +111,7 @@ describe("T01 (DB) 時給1,500円・21:00〜翌02:00・23:00〜23:30休憩・深
     await setup({ wage4: 1500 });
     await workShift(w.emp4, w.d.store1.id, "2026-12-02", "21:00", "02:00", { breakStart: "23:00", breakEnd: "23:30", outDate: "2026-12-03" });
     await closeMonth();
-    const rec = await db.attendanceRecord.findFirstOrThrow({});
+    const rec = await admin.attendanceRecord.findFirstOrThrow({});
     expect(JSON.parse(rec.breaksJson!)).toHaveLength(1); // 休憩の時間帯を保持
     const { line } = await finalizeAndVerify(w.d.emp4.id, w.emp4, [6750, 1313]);
     expect(line).toMatchObject({ workMinutes: 270, nightMinutes: 210, overtimeMinutes: 0, holidayMinutes: 0 });
@@ -250,24 +250,24 @@ describe("設定不足は0円で確定せず要確認で止める", () => {
 
   it("給与計算ルール(週の起算日・法定休日)が無い法人では、勤怠のある時給者を要確認で止める。勤怠の無い人は止めない", async () => {
     await oneDay();
-    await db.payRule.deleteMany({ where: { companyId: w.d.companyA.id } });
+    await admin.payRule.deleteMany({ where: { companyId: w.d.companyA.id } });
     const run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     const f = l4(run).flags.find((x) => x.code === "pay_rule_missing")!;
     expect(f.kinds).toEqual(["week_start", "holiday_rule", "rounding"]);
     expect(l4(run).totalPayment).toBe(0);
     expect(run.lines.filter((l) => l.employeeId !== w.d.emp4.id).every((l) => !l.flags.some((x) => x.code === "pay_rule_missing"))).toBe(true);
     await rejects(pay.finalizeRun(db, w.payA, { runId: run.id }), 409);
-    expect(await db.payrollRun.count({ where: { status: "finalized" } })).toBe(0);
+    expect(await admin.payrollRun.count({ where: { status: "finalized" } })).toBe(0);
   });
   it("週の起算日だけ、法定休日の決め方だけが未設定でも止まる(休日・週起算日を推定しない)", async () => {
     await oneDay();
-    await db.payRule.update({ where: { companyId: w.d.companyA.id }, data: { weekStartDay: null } });
+    await admin.payRule.update({ where: { companyId: w.d.companyA.id }, data: { weekStartDay: null } });
     let run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(l4(run).flags.find((x) => x.code === "pay_rule_missing")!.kinds).toEqual(["week_start"]);
-    await db.payRule.update({ where: { companyId: w.d.companyA.id }, data: { weekStartDay: 1, holidayRule: null } });
+    await admin.payRule.update({ where: { companyId: w.d.companyA.id }, data: { weekStartDay: 1, holidayRule: null } });
     run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(l4(run).flags.find((x) => x.code === "pay_rule_missing")!.kinds).toEqual(["holiday_rule"]);
-    await db.payRule.update({ where: { companyId: w.d.companyA.id }, data: { holidayRule: "weekday", legalHolidayWeekday: null } });
+    await admin.payRule.update({ where: { companyId: w.d.companyA.id }, data: { holidayRule: "weekday", legalHolidayWeekday: null } });
     run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(l4(run).flags.find((x) => x.code === "pay_rule_missing")!.kinds).toEqual(["holiday_rule"]);
     await pay.setPayRule(db, w.payA, { weekStartDay: 1, holidayRule: "weekday", legalHolidayWeekday: 0, roundingMode: "round", roundingScope: "month_item" });
@@ -306,7 +306,7 @@ describe("休憩の時間帯が不明な修正(分数だけ)は、規則どお�
     const c = await att.submitCorrection(db, w.emp4, { storeId: w.d.store1.id, workDate: "2026-12-02", reason: "休憩の記録漏れ", breakMinutes: 30 });
     await att.decideCorrection(db, w.mgr1, { id: c.id, decision: "approve" });
     await closeMonth();
-    const rec = await db.attendanceRecord.findFirstOrThrow({});
+    const rec = await admin.attendanceRecord.findFirstOrThrow({});
     expect(rec).toMatchObject({ breakMinutes: 30, breaksJson: null, source: "correction" });
     const run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     const l = run.lines.find((x) => x.employeeId === w.d.emp4.id)!;

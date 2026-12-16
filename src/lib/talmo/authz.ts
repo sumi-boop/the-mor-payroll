@@ -1,21 +1,20 @@
 /**
  * TALMOの権限判定。権限範囲(法人・店舗・本人)は必ずDBから引いたActorで決め、
  * リクエスト本文やJWTのクレームの値は信用しない。
+ *
+ * Phase B(PostgreSQL + RLS): DBの法人コンテキストは withTenant() が検証付きで設定する
+ * (src/lib/talmo/tenantContext.ts)。ここの関数は、ルート接続(PrismaClient)でもトランザクション内でも呼べる。
  */
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { HttpError } from "./httpError";
+import { withTenant } from "./tenantContext";
 
-export type Db = PrismaClient;
+/** PrismaClient もトランザクションクライアントも受け取れる(PrismaClient は TransactionClient の上位互換) */
+export type Db = Prisma.TransactionClient;
 export type TalmoRole = "employee" | "manager" | "payroll";
 
-export class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string
-  ) {
-    super(message);
-    this.name = "HttpError";
-  }
-}
+export { HttpError };
 
 export type Actor = {
   userId: string;
@@ -25,25 +24,55 @@ export type Actor = {
   managedStoreIds: string[];
 };
 
+type AuthUserRow = {
+  id: string;
+  loginId: string;
+  name: string;
+  passwordHash: string;
+  role: string;
+  isActive: boolean;
+  companyId: string;
+  employeeId: string | null;
+};
+
+/**
+ * 利用者IDから利用者を1件引く(法人コンテキストの前に必要な唯一のRLS越え読取。DBの SECURITY DEFINER 関数)。
+ * 認証(src/lib/auth)と loadActor だけが使う。
+ */
+export async function findTenantUserById(db: Db, userId: string): Promise<AuthUserRow | null> {
+  const rows = await db.$queryRaw<AuthUserRow[]>`SELECT * FROM app_auth.find_user_by_id(${userId})`;
+  return rows[0] ?? null;
+}
+
+export async function findTenantUserByLogin(db: Db, loginId: string): Promise<AuthUserRow | null> {
+  const rows = await db.$queryRaw<AuthUserRow[]>`SELECT * FROM app_auth.find_user_by_login(${loginId})`;
+  return rows[0] ?? null;
+}
+
 export async function loadActor(db: Db, userId: string): Promise<Actor> {
-  const user = await db.user.findUnique({
-    where: { id: userId },
-    include: { managedStores: { include: { store: { select: { id: true, companyId: true } } } } },
-  });
+  const user = await findTenantUserById(db, userId);
   if (!user || !user.isActive) throw new HttpError(401, "認証が必要です");
   if (!user.companyId || !["employee", "manager", "payroll"].includes(user.role)) {
     throw new HttpError(403, "この操作を行う権限がありません");
   }
   const companyId = user.companyId;
+  // 担当店舗はこの利用者の法人コンテキストの中で読む(RLSと複合外部キーにより、別法人の店舗は結果に出ない)
+  const managedStoreIds =
+    user.role === "manager"
+      ? await withTenant(db, { companyId, userId: user.id }, async (tx) => {
+          const links = await tx.storeManager.findMany({
+            where: { userId: user.id, companyId },
+            select: { storeId: true },
+          });
+          return links.map((l) => l.storeId);
+        })
+      : [];
   return {
     userId: user.id,
     role: user.role as TalmoRole,
     companyId,
     employeeId: user.employeeId,
-    managedStoreIds:
-      user.role === "manager"
-        ? user.managedStores.filter((m) => m.store.companyId === companyId).map((m) => m.store.id)
-        : [],
+    managedStoreIds,
   };
 }
 
@@ -66,23 +95,28 @@ export function assertStoreManager(actor: Actor, storeId: string) {
 
 /** 従業員が、自分の所属・応援先の店舗か(法人内に限る) */
 export async function employeeStoreIds(db: Db, employeeId: string, companyId: string): Promise<string[]> {
-  const rows = await db.employeeStore.findMany({
-    where: { employeeId, store: { companyId } },
-    select: { storeId: true },
+  return withTenant(db, { companyId }, async (tx) => {
+    const rows = await tx.employeeStore.findMany({
+      where: { employeeId, companyId },
+      select: { storeId: true },
+    });
+    return rows.map((r) => r.storeId);
   });
-  return rows.map((r) => r.storeId);
 }
 
 /**
  * 従業員が、その法人の店舗に所属しているか。companyIdは必須(呼び出し側の前提に依存しない)。
  * 従業員・店舗・所属リンクのどれかが別法人なら、存在有無を悟らせないよう同じ403にする。
+ * (DBでも所属リンクは複合外部キーで同じ法人に限られ、RLSで別法人の行は見えない)
  */
 export async function assertEmployeeInStore(db: Db, companyId: string, employeeId: string, storeId: string) {
   if (!companyId) throw new HttpError(403, "この操作を行う権限がありません");
-  const row = await db.employeeStore.findFirst({
-    where: { employeeId, storeId, employee: { companyId }, store: { companyId } },
-    select: { id: true },
-  });
+  const row = await withTenant(db, { companyId }, (tx) =>
+    tx.employeeStore.findFirst({
+      where: { employeeId, storeId, companyId, employee: { companyId }, store: { companyId } },
+      select: { id: true },
+    })
+  );
   if (!row) throw new HttpError(403, "この店舗に所属していない従業員です");
 }
 
@@ -96,9 +130,44 @@ export async function auditLog(
 ) {
   if (!actor.companyId) throw new HttpError(403, "この操作を行う権限がありません");
   // 個人情報・金額・口座は detail に入れない。TALMOの監査は必ず法人を持つ
-  await db.auditLog.create({
-    data: { userId: actor.userId, companyId: actor.companyId, action, targetType, targetId, detail },
-  });
+  await withTenant(db, actor, (tx) =>
+    tx.auditLog.create({
+      data: { userId: actor.userId, companyId: actor.companyId, action, targetType, targetId, detail },
+    })
+  );
+}
+
+/**
+ * ブロック全体を1つの原子的な単位にする(SAVEPOINT)。外側のトランザクション(法人コンテキスト)の中で使い、
+ * 失敗時はこのブロックの変更だけを巻き戻す。ユニーク制約違反のあとに同じトランザクションで再照会する用途にも使う
+ * (PostgreSQLはエラー後にトランザクション全体が中断するため、SAVEPOINTなしでは再照会できない)。
+ */
+export async function atomic<T>(db: Db, fn: (tx: Db) => Promise<T>): Promise<T> {
+  const name = `sp_${randomUUID().replace(/-/g, "")}`;
+  await db.$executeRawUnsafe(`SAVEPOINT ${name}`);
+  try {
+    const result = await fn(db);
+    await db.$executeRawUnsafe(`RELEASE SAVEPOINT ${name}`);
+    return result;
+  } catch (e) {
+    await db.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${name}`);
+    await db.$executeRawUnsafe(`RELEASE SAVEPOINT ${name}`);
+    throw e;
+  }
+}
+
+/**
+ * 同じキーの処理を直列化する(トランザクション終了まで保持するアドバイザリロック)。
+ * 「確認してから作る」型の処理(打刻の再送判定など)で、PostgreSQLのREAD COMMITTEDでも同時リクエストの確認が競合しないようにする。
+ * キーには法人IDを含めること(法人をまたいで待たせない)。
+ */
+export async function serializeOn(db: Db, key: string): Promise<void> {
+  await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+}
+
+/** サービス関数を、Actor の法人コンテキスト(検証済み)で実行する。ルート接続で呼ばれた場合はここでトランザクションを開く */
+export function scoped<A extends unknown[], R>(fn: (db: Db, actor: Actor, ...rest: A) => Promise<R>) {
+  return (db: Db, actor: Actor, ...rest: A): Promise<R> => withTenant(db, actor, (tx) => fn(tx, actor, ...rest));
 }
 
 export function isUniqueViolation(e: unknown): boolean {

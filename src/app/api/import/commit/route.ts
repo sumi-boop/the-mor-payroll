@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { recordAuditLog } from "@/lib/audit";
@@ -110,9 +109,8 @@ export async function POST(request: NextRequest) {
     let employeeId = row.resolution.employeeId;
 
     if (row.resolution.type === "new") {
-      const created = await prisma.employee.create({
+      const created = await prisma.legacyEmployee.create({
         data: {
-          ...LEGACY_SCOPE,
           name: row.rawName,
           nameNormalized: normalizeName(row.rawName),
           status: "active",

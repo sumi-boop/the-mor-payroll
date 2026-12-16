@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { LEGACY_SCOPE } from "@/lib/auth/legacyScope";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { SalariedPayrollInputSchema } from "@/lib/validation/salariedPayroll";
 import { recordAuditLog } from "@/lib/audit";
@@ -27,8 +26,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "targetMonth は必須です" }, { status: 400 });
   }
 
-  const employees = await prisma.employee.findMany({
-    where: { ...LEGACY_SCOPE, employmentType: "full_time", status: "active" },
+  const employees = await prisma.legacyEmployee.findMany({
+    where: { employmentType: "full_time", status: "active" },
     orderBy: { name: "asc" },
   });
 
@@ -75,7 +74,7 @@ export async function PUT(request: NextRequest) {
   }
   const data = parsed.data;
 
-  const employee = await prisma.employee.findFirst({ where: { id: data.employeeId, ...LEGACY_SCOPE } });
+  const employee = await prisma.legacyEmployee.findFirst({ where: { id: data.employeeId } });
   if (!employee) {
     return NextResponse.json({ error: "従業員が見つかりません" }, { status: 404 });
   }
@@ -132,7 +131,7 @@ export async function PUT(request: NextRequest) {
 
   // 基本給・通勤手当・インセンティブは「変更があるまで固定」の運用のため、
   // 保存のたびに従業員マスタの標準値も更新し、翌月以降の初期値に反映する。
-  await prisma.employee.update({
+  await prisma.legacyEmployee.update({
     where: { id: data.employeeId },
     data: {
       standardBaseSalary: data.baseSalary,
