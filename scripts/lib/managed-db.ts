@@ -48,6 +48,9 @@ export interface Target {
   database: string;
 }
 
+/** Render のDB内部ホスト名の厳格な形式(ドットなし。例: dpg-abc123-a)。外部ホスト(*.render.com 等)・IP・類似文字列は不可 */
+export const isRenderInternalHost = (h: string) => /^dpg-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(h);
+
 /** URLを検証する。ホストとDB名は呼び出し側が明示した期待値と一致しなければ止める(取り違え防止) */
 export function parseTarget(raw: string | undefined, label: string, expect: { host?: string; database?: string }): Target {
   if (!raw) throw new Error(`${label} が未設定です`);
@@ -66,8 +69,11 @@ export function parseTarget(raw: string | undefined, label: string, expect: { ho
   if (database !== expect.database) throw new Error(`${label} のDB名が --expect-database と一致しません`);
   if (!LOOPBACK_HOSTS.has(host)) {
     const mode = url.searchParams.get("sslmode");
-    if (!mode || !["require", "verify-ca", "verify-full"].includes(mode)) {
-      throw new Error(`${label} はローカル以外のため sslmode=require 以上が必要です`);
+    // 例外: Render の内部ホスト(ドットなしの dpg-...。同一リージョンのプライベートネットワーク内)で、--expect-host と完全一致する場合に限り
+    // sslmode=disable を許可する(Node pg が自己署名証明書を検証して失敗するため)。外部・一般ホスト・IPでは禁止。
+    const internalPlain = mode === "disable" && isRenderInternalHost(host) && host === expect.host;
+    if (!internalPlain && (!mode || !["require", "verify-ca", "verify-full"].includes(mode))) {
+      throw new Error(`${label} はローカル以外のため sslmode=require 以上が必要です(sslmode=disable は Render 内部ホスト dpg-... を期待ホストと完全一致で指定した場合のみ)`);
     }
   }
   return { url, host, database };

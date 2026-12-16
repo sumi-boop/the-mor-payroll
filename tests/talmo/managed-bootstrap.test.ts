@@ -10,7 +10,7 @@ import {
   assertLocalDisposableUrl, DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, dropDatabase, recreateDatabase, urlWith,
 } from "../../scripts/lib/local-db";
 import {
-  BOOTSTRAP_ACK_ENV, bootstrapAck, ensureLoginRole, normalizePgTextArray, parseTarget, readRolePasswords, redact, repoMigrations, runManagedBootstrap, scramVerifier, verifyTarget,
+  BOOTSTRAP_ACK_ENV, bootstrapAck, ensureLoginRole, isRenderInternalHost, normalizePgTextArray, parseTarget, readRolePasswords, redact, repoMigrations, runManagedBootstrap, scramVerifier, verifyTarget,
   type BootstrapOptions, type BootstrapResult,
 } from "../../scripts/lib/managed-db";
 
@@ -214,6 +214,45 @@ describe("安全装置", () => {
     } finally {
       await su((c) => c.query(`ALTER ROLE talmo_batch NOBYPASSRLS`));
     }
+  });
+});
+
+describe("sslmode=disable は Render 内部ホストを期待ホストと完全一致で指定した場合だけ", () => {
+  const url = (h: string, mode = "disable") => `postgresql://talmo_app:pw-value-123@${h}:5432/talmo?sslmode=${mode}`;
+  const parse = (h: string, expectHost = h, mode = "disable") => parseTarget(url(h, mode), "u", { host: expectHost, database: "talmo" });
+
+  it("内部ホスト(dpg-...、ドットなし)+ disable は合格。ホスト・DB名は従来どおり照合される", () => {
+    for (const h of ["dpg-abc123-a", "dpg-d1a2b3c4d5e6f7g8-a", "dpg-xyz"]) expect(parse(h).host).toBe(h);
+    expect(() => parse("dpg-abc123-a", "dpg-abc123-b")).toThrow(/expect-host/); // 期待ホスト不一致
+    expect(() => parseTarget(url("dpg-abc123-a"), "u", { host: "dpg-abc123-a", database: "other" })).toThrow(/DB名/);
+    expect(() => parseTarget(url("dpg-abc123-a"), "u", { host: undefined, database: "talmo" })).toThrow(/expect-host/);
+  });
+
+  it("外部ホスト・一般ホスト・IP・類似/不正な名前では disable を拒否する", () => {
+    const bad = [
+      "dpg-abc123-a.singapore-postgres.render.com", // 外部ホスト(ドットあり)
+      "dpg-abc123-a.internal", // ドットあり
+      "db.example.com",
+      "10.0.0.5",
+      "[2001:db8::1]",
+      "dpg-", // 不完全
+      "dpg--a", // 連続ハイフン
+      "dpg-abc_123-a", // 不正文字
+      "dpg-abc123-a-", // 末尾ハイフン
+      "xdpg-abc123-a", // 前方に余分
+      "dpg.abc123-a",
+      "dpgabc123-a",
+      "internal-host",
+    ];
+    for (const h of bad) expect(() => parse(h), h).toThrow(/sslmode/);
+    expect(isRenderInternalHost("dpg-abc123-a")).toBe(true);
+    for (const h of ["dpg-abc123-a.x", "Dpg-abc", "dpg-", ""]) expect(isRenderInternalHost(h), h).toBe(false);
+  });
+
+  it("disable 以外(未指定・prefer・allow など)は内部ホストでも拒否。require 以上は従来どおり合格", () => {
+    for (const mode of ["prefer", "allow", "no-verify", ""]) expect(() => parse("dpg-abc123-a", "dpg-abc123-a", mode), mode).toThrow(/sslmode/);
+    expect(() => parseTarget("postgresql://u:p@dpg-abc123-a/talmo", "u", { host: "dpg-abc123-a", database: "talmo" })).toThrow(/sslmode/);
+    for (const mode of ["require", "verify-ca", "verify-full"]) expect(parse("db.example.com", "db.example.com", mode).host).toBe("db.example.com");
   });
 });
 

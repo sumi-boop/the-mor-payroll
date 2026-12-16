@@ -40,7 +40,14 @@ Render の管理ロールは BYPASSRLS を付与できません。そのため *
    - バックアップの取得時刻と、以降の旧アプリの更新を止める/記録する運用(取得後の更新は移行に含まれないため、切替前に差分の扱いを決める)。
 2. **秘密情報の用意**: 32文字以上のランダム値を2つ(`talmo_app` 用・`talmo_batch` 用。互いに異なり、管理ロールとも異なる)。パスワードマネージャ等から環境変数へ。ローカル既定値は使用不可(ツールが拒否)。
 3. **ノード**: Node 22.13 以上(組込み `node:sqlite` を使用。`better-sqlite3` 等は導入しない)。
-4. 接続は Render の External URL(`sslmode=require` 以上が必須。ローカル以外でないと拒否)。
+4. **接続の種類を区別する**(どちらも接続先の `--expect-host` / `--expect-database` との完全一致が必須):
+   | 用途 | 接続先 | sslmode |
+   |---|---|---|
+   | **bootstrap(§3)・手元からの検証(§5)**。管理ロール等 | Render の **External(外部)URL**(`*.render.com`) | **`require` 以上が必須**(`verify-ca` / `verify-full` も可)。**`disable` は拒否** |
+   | **本番 Render Web Service(§7)**。`APP_DATABASE_URL` / `TALMO_BATCH_DATABASE_URL` | 同一リージョンの **Internal(内部)ホスト**(`dpg-…`。ドットなし) | 内部ホストに限り **`sslmode=disable` を許可** |
+
+   `disable` の許可条件(ツールが機械的に強制): ホスト名が厳格な形式 `^dpg-[a-z0-9]+(?:-[a-z0-9]+)*$`(ドット・IP・大文字・不正文字・類似名は不可)で、かつ `--expect-host` / `TALMO_EXPECT_DB_HOST` と**完全一致**。それ以外のホスト(外部ホスト・一般ホスト・IP)で `disable`・未指定・`prefer` などを指定すると拒否される。
+   理由: 内部ホストは Render のプライベートネットワーク内の通信で、Node の `pg` は `sslmode=require` を証明書検証つき(verify-full 相当)として扱い、Render 内部の自己署名証明書で `self-signed certificate` となり接続できないため(psql の `require` は暗号化のみで検証しないため成功する)。外部経路でこの例外は使わない。ユーザー・DB名・ホストの照合、秘密値の伏せ字、fail-closed は変わらない。
 
 ## 3. 空DBゲート → bootstrap
 
@@ -144,8 +151,8 @@ npm run db:legacy:verify -- --source "$SRC" --expect-sha256 "$SHA" --url-env TAL
 2. **環境変数を設定**(Render ダッシュボード。`sync:false` の項目。値をチケット・ログに書かない):
    | 変数 | 値 |
    |---|---|
-   | `APP_DATABASE_URL` | `talmo_app` の接続URL(`sslmode=require`) |
-   | `TALMO_BATCH_DATABASE_URL` | `talmo_batch` の接続URL(初回の移行・毎回の起動前確認にだけ使う。Nextには渡らない) |
+   | `APP_DATABASE_URL` | `talmo_app` の接続URL。**同一リージョンの内部ホスト `dpg-…` + `sslmode=disable`**(§2-4。外部ホストなら `sslmode=require` 以上) |
+   | `TALMO_BATCH_DATABASE_URL` | `talmo_batch` の接続URL(`APP_DATABASE_URL` と同じ内部ホスト・`sslmode=disable`。初回の移行・毎回の起動前確認にだけ使う。Nextには渡らない) |
    | `TALMO_EXPECT_DB_HOST` / `TALMO_EXPECT_DB_NAME` | 接続先のホスト名 / DB名(上記2つのURLと一致しなければ停止) |
    | `TALMO_SOURCE_SQLITE_PATH` | `/data/prod-before-postgres-20261216.db`(**`prod.db` ではなく不変バックアップ**) |
    | `TALMO_SOURCE_SHA256` | 運用者が記録・二重確認したSHA-256(64桁) |
