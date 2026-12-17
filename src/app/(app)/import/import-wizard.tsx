@@ -227,7 +227,7 @@ export function ImportWizard({ initialMonth }: { initialMonth: string }) {
 
         <div
           className={`mt-4 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed p-10 text-center transition-colors ${
-            dragOver ? "border-primary bg-secondary" : "border-border"
+            dragOver ? "border-primary text-primary" : "border-border"
           }`}
           onDragOver={(e) => {
             e.preventDefault();
@@ -250,7 +250,7 @@ export function ImportWizard({ initialMonth }: { initialMonth: string }) {
             onChange={(e) => setFile(e.target.files?.[0] ?? null)}
           />
           {file && (
-            <p className="text-sm font-medium text-navy">
+            <p className="text-sm font-medium text-primary">
               選択中: {file.name} ({Math.ceil(file.size / 1024)} KB)
             </p>
           )}

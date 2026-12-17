@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, minutesLabel, selectCls, useAction, yen } from "../kit";
 import { FLAG_LABELS } from "./flags";
+import { StaffingEditor } from "../staffing-editor";
+import { PrivateProfilesPanel } from "./private-profiles-panel";
 
 type Setup = {
   employeeId: string; name: string; employeeNumber: string | null; required: string[];
@@ -49,6 +51,8 @@ export function PayrollApp() {
           { value: "setup", label: "条件・控除", content: <SetupPanel key={`s${month}`} month={month} /> },
           { value: "calc", label: "給与計算", content: <CalcPanel key={`c${month}`} month={month} /> },
           { value: "out", label: "出力", content: <OutputPanel key={`o${month}`} month={month} /> },
+          { value: "staffing", label: "必要人数", content: <StaffingEditor /> },
+          { value: "private", label: "個人情報(年末調整)", content: <PrivateProfilesPanel /> },
         ]}
       />
     </div>

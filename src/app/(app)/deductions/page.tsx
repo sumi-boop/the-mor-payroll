@@ -19,7 +19,7 @@ export default async function DeductionsPage({
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h1 className="text-xl font-bold text-navy">月別控除設定</h1>
+        <h1 className="text-xl font-bold text-primary">月別控除設定</h1>
         <p className="text-sm text-muted-foreground">
           健康保険・介護保険・厚生年金・雇用保険・所得税・住民税・その他控除を従業員ごと、対象年月ごとに設定します。
           住民税・社会保険料・所得税は管理者が確認してから確定してください。

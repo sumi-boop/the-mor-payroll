@@ -36,7 +36,7 @@ export default async function HistoryPage() {
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-xl font-bold text-navy">履歴</h1>
+        <h1 className="text-xl font-bold text-primary">履歴</h1>
         <p className="text-sm text-muted-foreground">
           CSV取込履歴・給与明細の確定履歴・修正履歴を確認できます。
         </p>

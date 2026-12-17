@@ -452,7 +452,10 @@ describe("render.yaml の静的安全性", () => {
     // ラッパーが要求する必須envは、SESSION_SECRETを含めすべてBlueprintで宣言されている
     for (const k of REQUIRED_ENV) expect(envKeys.map((e) => e.key), k).toContain(k);
     // 宣言するのは必要なものだけ
-    expect(envKeys.map((e) => e.key).sort()).toEqual([...new Set([...REQUIRED_ENV, "NODE_VERSION"])].sort());
+    // Stripe・公開基盤の環境変数(値は書かない)も宣言する。詳細は tests/billing/billing-static.test.ts
+    const BILLING_ENV = ["STRIPE_RESTRICTED_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_STANDARD_PRICE_ID", "STRIPE_PRO_PRICE_ID", "TALMO_PUBLIC_BASE_URL", "TALMO_LEGAL_APPROVED", "TALMO_ENFORCE_SUBSCRIPTION"];
+    expect(envKeys.map((e) => e.key).sort()).toEqual([...new Set([...REQUIRED_ENV, "NODE_VERSION", ...BILLING_ENV])].sort());
+    for (const k of BILLING_ENV.filter((x) => x !== "TALMO_ENFORCE_SUBSCRIPTION")) expect(envKeys.find((e) => e.key === k), k).toMatchObject({ kind: "sync", v: "false" });
   });
 
   it("ラッパーはSQLiteファイルを削除・上書きするAPIを使わない(使うのは自分の一時ファイルの削除だけ)", () => {

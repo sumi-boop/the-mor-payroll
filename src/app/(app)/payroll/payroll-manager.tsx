@@ -271,7 +271,7 @@ export function PayrollManager({ initialMonth }: { initialMonth: string }) {
       </div>
 
       {message && (
-        <div className="rounded-md border border-border bg-secondary p-3 text-sm">{message}</div>
+        <div className="rounded-md border border-border bg-card p-3 text-sm">{message}</div>
       )}
 
       {!loading && items.length === 0 ? (
@@ -513,7 +513,7 @@ function SummaryCard({
       }`}
     >
       <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-1 text-lg font-bold tabular-nums text-navy">{value}</p>
+      <p className="mt-1 text-lg font-bold tabular-nums text-primary">{value}</p>
     </div>
   );
 }

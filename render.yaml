@@ -15,6 +15,8 @@ services:
     region: singapore
     buildCommand: npm ci && npx prisma generate && npm run build
     startCommand: npx tsx scripts/talmo-start.ts
+    # DB接続とmigration準備状態だけを返す(非機密)。失敗時は503
+    healthCheckPath: /api/health
     disk:
       name: the-mor-payroll-data
       mountPath: /data
@@ -40,3 +42,20 @@ services:
         sync: false
       - key: TALMO_CUTOVER_MARKER_PATH
         sync: false
+      # --- Stripe・公開基盤(値は書かない。Renderのダッシュボードで運用者が設定する) ---
+      - key: STRIPE_RESTRICTED_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_STANDARD_PRICE_ID
+        sync: false
+      - key: STRIPE_PRO_PRICE_ID
+        sync: false
+      - key: TALMO_PUBLIC_BASE_URL
+        sync: false
+      - key: TALMO_LEGAL_APPROVED
+        sync: false
+      # 先行試験の間は契約状態で業務APIを止めない。"false" 以外(未設定・異常値を含む)はアプリ側で制限(fail closed)になる。
+      # 本番の課金開始時に運用者が "true" へ変更する。
+      - key: TALMO_ENFORCE_SUBSCRIPTION
+        value: "false"

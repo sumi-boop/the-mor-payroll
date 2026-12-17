@@ -40,10 +40,12 @@ describe("PostgreSQL専用候補(SQLiteを残さない)", () => {
 });
 
 describe("生SQLと RLS を越える読取の入口", () => {
-  it("生SQL($queryRaw / $executeRaw)を使うのは、法人コンテキストの設定・認証用関数・SAVEPOINTの3ファイルだけ", () => {
+  it("生SQL($queryRaw / $executeRaw)を使うのは、法人コンテキストの設定・認証用関数・SAVEPOINT・課金のDB関数(3ファイル)だけ", () => {
     const re = /\$(queryRaw|executeRaw|queryRawUnsafe|executeRawUnsafe)\b/;
     const users = srcFiles.filter((f) => re.test(read(f)) && !f.includes(".test."));
-    expect(users.sort()).toEqual(["src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts"].sort());
+    expect(users.sort()).toEqual(
+      ["src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts", "src/lib/billing/db.ts", "src/lib/billing/webhookDb.ts", "src/lib/billing/health.ts"].sort()
+    );
   });
 
   it("RLSを越える認証用関数 find_user_by_* を呼ぶのは authz.ts の2関数だけ。使う側は認証・監査・ログインに限る", () => {
@@ -101,8 +103,9 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
   const models = [...schema.matchAll(/^model (\w+) \{([\s\S]*?)^\}/gm)].map((m) => ({ name: m[1], body: m[2], legacy: /@@schema\("legacy"\)/.test(m[2]) }));
 
   it("public の全モデル(Company以外)は companyId を必須で持ち、(companyId, ...)先頭の索引か一意制約がある", () => {
-    const tenant = models.filter((m) => !m.legacy && m.name !== "Company");
-    expect(tenant.length).toBe(24);
+    // 契約・課金(Billing*)は書込の経路が違う(アプリは SELECT のみ・書込は app_billing の関数だけ)ので、別のdescribe(下の「契約・課金」)で固定する
+    const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
+    expect(tenant.length).toBe(26); // 25 + EmployeePrivateProfile
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);
@@ -113,5 +116,71 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
     const legacy = models.filter((m) => m.legacy);
     expect(legacy.map((m) => m.name).sort()).toEqual(["LegacyAuditLog", "LegacyEmployee", "LegacyUser", "MonthlyDeduction", "PayrollImport", "PayrollRecord", "PayrollSnapshot"].sort());
     for (const m of legacy) expect(m.body, m.name).not.toMatch(/companyId/);
+  });
+});
+
+describe("契約・課金(Stripe): 書込は app_billing の関数だけ。アプリ通常ロールは自法人の行のSELECTのみ", () => {
+  const schema = read("prisma/schema.prisma");
+  const models = [...schema.matchAll(/^model (\w+) \{([\s\S]*?)^\}/gm)].map((m) => ({ name: m[1], body: m[2] }));
+  const billing = models.filter((m) => m.name.startsWith("Billing"));
+  const migrationDir = "prisma/migrations/20261217000200_billing_stripe";
+  const sqlCode = (p: string) => read(p).split("\n").filter((l) => !l.trim().startsWith("--")).join("\n");
+
+  it("Prismaモデルは BillingAccount(法人ごとに1行)と BillingCheckoutSession だけ。法人IDは必須で、処理済みイベントの台帳はPrismaに出さない", () => {
+    expect(billing.map((m) => m.name).sort()).toEqual(["BillingAccount", "BillingCheckoutSession"]);
+    for (const m of billing) {
+      expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\b/m);
+      expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);
+      expect(m.body).toMatch(/@@schema\("public"\)/);
+    }
+    // 開始した利用者は同じ法人の利用者に限る(複合外部キー)
+    expect(billing.find((m) => m.name === "BillingCheckoutSession")!.body).toMatch(/fields:\s*\[userId,\s*companyId\],\s*references:\s*\[id,\s*companyId\]/);
+    // コメントの説明文ではなく、モデル定義(コード)に出ていないことを確認する
+    expect(schema.replace(/^\s*\/\/.*$/gm, "")).not.toMatch(/webhook_events|WebhookEvent/);
+    // カード情報・Webhook本文・秘密値を保存する列を作らない
+    for (const m of billing) expect(m.body, m.name).not.toMatch(/\b(card|cardNumber|last4|payload|rawBody|body|secret|apiKey|signature|email)\b/i);
+  });
+
+  it("migration: SECURITY DEFINER の関数はすべて search_path を固定し、PUBLICの実行権限を外し、talmo_app にだけ付ける。PUBLIC・バッチへの付与なし", () => {
+    const text = sqlCode(`${migrationDir}/migration.sql`);
+    const fns = [...text.matchAll(/CREATE FUNCTION (app_billing\.\w+)\(([\s\S]*?)\) (?:RETURNS[\s\S]*?)\bLANGUAGE\b([\s\S]*?)\$\$/g)];
+    expect(fns.map((m) => m[1]).sort()).toEqual(["app_billing.apply_event", "app_billing.attach_checkout", "app_billing.begin_checkout", "app_billing.fail_checkout", "app_billing.is_entitled"]);
+    for (const m of fns) {
+      expect(m[3], `${m[1]} の search_path`).toMatch(/SET search_path = pg_catalog\b/);
+      expect(m[3], `${m[1]} の権限`).toMatch(m[1] === "app_billing.is_entitled" ? /SECURITY INVOKER/ : /SECURITY DEFINER/);
+      expect(text, `${m[1]} の PUBLIC 取消`).toMatch(new RegExp(`REVOKE ALL ON FUNCTION ${m[1].replace(".", "\\.")}\\([^)]*\\) FROM PUBLIC;`));
+      expect(text, `${m[1]} の付与`).toMatch(new RegExp(`GRANT EXECUTE ON FUNCTION ${m[1].replace(".", "\\.")}\\([^)]*\\) TO talmo_app;`));
+    }
+    expect(text).not.toMatch(/GRANT EXECUTE[^;]*TO\s+(PUBLIC|talmo_batch)\b/);
+    expect(text).not.toMatch(/GRANT (INSERT|UPDATE|DELETE|ALL)[^;]*billing_[a-z_]+[^;]*TO talmo_app/i);
+    expect(text).not.toMatch(/GRANT[^;]*webhook_events/i);
+    expect(text).not.toMatch(/CREATE POLICY[^;]*\bON (public\.)?billing_\w+ FOR (ALL|INSERT|UPDATE|DELETE) TO talmo_app/i);
+    expect(text).not.toMatch(/CREATE ROLE|ALTER ROLE|BYPASSRLS|DROP |TRUNCATE|DELETE FROM public\./i);
+    // 秘密値・カード情報・本文を保存しない: 台帳の列はIDと種別と時刻と結果だけ
+    const ledger = /CREATE TABLE app_billing\.webhook_events \(([\s\S]*?)\n\);/.exec(text)![1];
+    expect([...ledger.matchAll(/^\s{2}(\w+)\s/gm)].map((x) => x[1])).toEqual(["event_id", "event_type", "stripe_created", "outcome", "received_at"]);
+  });
+
+  it("rollback SQL は課金の表・関数・スキーマだけを外す(他の表・RLS・ロールには触れない)", () => {
+    const text = sqlCode("prisma/rollback/20261217000200_billing_stripe.down.sql");
+    expect(text.match(/DROP \w+( IF EXISTS)? [\w.()]+/g)!.sort()).toEqual([
+      "DROP FUNCTION IF EXISTS app_guard.billing_account_guard()",
+      "DROP FUNCTION IF EXISTS app_guard.billing_checkout_guard()",
+      "DROP SCHEMA IF EXISTS app_billing",
+      "DROP TABLE IF EXISTS public.billing_accounts",
+      "DROP TABLE IF EXISTS public.billing_checkout_sessions",
+    ]);
+    expect(text).not.toMatch(/ROLE|TRUNCATE|DELETE|DISABLE ROW LEVEL SECURITY/i);
+  });
+
+  it("アプリのコードは契約・課金の表へ直接書かない(書込は app_billing の関数だけ)。apply_event を呼ぶのは署名検証済みWebhookの1ファイルだけ", () => {
+    const files = srcFiles.filter((f) => !f.includes(".test."));
+    for (const f of files) {
+      expect(code(f), `${f}: billing表への直接書込`).not.toMatch(/\bbilling(Account|CheckoutSession)\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\b/);
+      expect(code(f), `${f}: billing表への生SQL書込`).not.toMatch(/(INSERT INTO|UPDATE|DELETE FROM)\s+(public\.)?"?billing_/i);
+    }
+    const applyCallers = files.filter((f) => /app_billing\.apply_event/.test(read(f)));
+    expect(applyCallers.length).toBeLessThanOrEqual(1);
+    for (const f of applyCallers) expect(f, "apply_event を呼ぶのはWebhook処理だけ").toMatch(/webhook/i);
   });
 });

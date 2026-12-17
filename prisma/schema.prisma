@@ -43,6 +43,9 @@ model Company {
   holidays    HolidayDate[]
   auditLogs   AuditLog[]
 
+  billingAccount          BillingAccount?
+  billingCheckoutSessions BillingCheckoutSession[]
+
   @@map("companies")
   @@schema("public")
 }
@@ -63,8 +66,9 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  managedStores StoreManager[]
-  auditLogs     AuditLog[]
+  managedStores    StoreManager[]
+  auditLogs        AuditLog[]
+  billingCheckouts BillingCheckoutSession[]
 
   @@unique([id, companyId])
   @@unique([employeeId, companyId])
@@ -116,6 +120,7 @@ model Employee {
   timeEvents         TimeEvent[]
   corrections        AttendanceCorrection[]
   records            AttendanceRecord[]
+  privateProfile     EmployeePrivateProfile?
 
   @@unique([id, companyId])
   @@unique([companyId, employeeNumber])
@@ -125,14 +130,36 @@ model Employee {
   @@schema("public")
 }
 
+// 従業員本人の個人情報・振込口座・年末調整基礎情報。内容は encryptedPayload(AES-256-GCM。src/lib/talmo/pii.ts)にだけ入れる。
+// 平文の検索列は持たない。completeness は入力完了状況のbitset(機微性なし)。version は楽観ロック(更新ごとに+1。DBが強制)。
+// 読めるのは本人と同法人の給与担当、書けるのは本人だけ(RLS)。既存の Employee.bankInfo / address からは移行しない。
+model EmployeePrivateProfile {
+  id               String   @id @default(cuid())
+  companyId        String
+  employeeId       String   @unique
+  employee         Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  encryptedPayload String
+  keyVersion       Int
+  version          Int      @default(1)
+  completeness     Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([employeeId, companyId])
+  @@index([companyId])
+  @@map("employee_private_profiles")
+  @@schema("public")
+}
+
 model Store {
   id                String   @id @default(cuid())
   companyId         String
   company           Company  @relation(fields: [companyId], references: [id])
   name              String
-  requiredHeadcount Int      @default(1) // 必要人数(1日あたり)
+  requiredHeadcount Int      @default(1) // 旧・店舗単位の必要人数(1日あたり)。曜日・時間帯の設定(staffingRequirements)が1件でもあればそちらを優先する。移行互換用
   createdAt         DateTime @default(now())
 
+  staffingRequirements StoreStaffingRequirement[]
   managers    StoreManager[]
   employees   EmployeeStore[]
   periods     ShiftPeriod[]
@@ -146,6 +173,26 @@ model Store {
   @@unique([id, companyId])
   @@index([companyId, name])
   @@map("stores")
+  @@schema("public")
+}
+
+// 曜日・時間帯別の必要人数(店舗ごと)。endTime が startTime 以下なら翌日まで(日またぎ)。人数0の行は持たない(保存時に削除)。
+// 同一店舗の時間帯の重複は、日またぎの翌日分も含めてDBのトリガー(app_guard.forbid_overlapping_staffing)が拒否する。
+model StoreStaffingRequirement {
+  id        String   @id @default(cuid())
+  companyId String
+  storeId   String
+  store     Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  weekday   Int // 0=日 ... 6=土
+  startTime String // "HH:MM"
+  endTime   String // "HH:MM" (startTime以下なら翌日)
+  headcount Int // 1以上
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([storeId, weekday, startTime])
+  @@index([companyId, storeId, weekday])
+  @@map("store_staffing_requirements")
   @@schema("public")
 }
 
@@ -587,6 +634,55 @@ model AuditLog {
   @@index([companyId, createdAt])
   @@index([companyId, action])
   @@map("audit_logs")
+  @@schema("public")
+}
+
+// =====================================================================
+// 契約・課金(Stripe Billing)。法人ごとに1行。カード情報・Webhook本文・秘密値は保存しない。
+// billing_accounts の更新は、署名検証済みWebhook(app_billing.apply_state)とチェックアウト開始だけが行う。
+// アプリ通常ロールは自法人の行を SELECT できるだけ(INSERT/UPDATE/DELETE権限なし)。
+// 処理済みWebhookイベントの台帳 app_billing.webhook_events は法人を持たない(法人が確定する前に重複判定するため)ので
+// Prismaモデルにせず、アプリ通常ロールには直接の権限を与えない(SECURITY DEFINER関数だけ)。
+// =====================================================================
+model BillingAccount {
+  id                   String    @id @default(cuid())
+  companyId            String    @unique
+  company              Company   @relation(fields: [companyId], references: [id])
+  plan                 String? // STANDARD | PRO
+  status               String    @default("none") // none | incomplete | trialing | active | past_due | unpaid | paused | canceled | incomplete_expired
+  stripeCustomerId     String?   @unique
+  stripeSubscriptionId String?   @unique
+  stripePriceId        String?
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean   @default(false)
+  graceUntil           DateTime? // 支払失敗(past_due)の猶予期限。この日時までは利用可
+  lastEventAt          DateTime? // 最後に反映したStripeイベントの発生時刻(古いイベントで巻き戻さないための基準)
+  lastEventId          String?
+  riskFlag             String? // refund | dispute | fraud_warning(要確認。自動停止はしない)
+  riskAt               DateTime?
+  errorClass           String? // 最小限の分類のみ(例: unknown_price, async_payment_failed)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@map("billing_accounts")
+  @@schema("public")
+}
+
+// Checkout Session と法人の対応。metadata ではなくこの表を権限境界にする。
+model BillingCheckoutSession {
+  id              String   @id @default(cuid()) // Stripeの client_reference_id にも使う(法人IDそのものは渡さない)
+  companyId       String
+  company         Company  @relation(fields: [companyId], references: [id])
+  userId          String // 開始した給与担当(同じ法人のみ。複合外部キー)
+  user            User     @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  plan            String // STANDARD | PRO
+  stripeSessionId String?  @unique
+  status          String   @default("creating") // creating | open | completed | failed
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([companyId, createdAt])
+  @@map("billing_checkout_sessions")
   @@schema("public")
 }
 

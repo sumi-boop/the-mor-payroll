@@ -5,12 +5,14 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { Client } from "pg";
 import {
   assertLocalDisposableUrl, DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, dropDatabase, recreateDatabase, urlWith,
 } from "../../scripts/lib/local-db";
 import {
-  BOOTSTRAP_ACK_ENV, bootstrapAck, ensureLoginRole, isRenderInternalHost, normalizePgTextArray, parseTarget, readRolePasswords, redact, repoMigrations, runManagedBootstrap, scramVerifier, verifyTarget,
+  BOOTSTRAP_ACK_ENV, RELATIONS_ADDED_BY, bootstrapAck, ensureLoginRole, isRenderInternalHost, normalizePgTextArray, parseTarget, readRolePasswords, redact, repoMigrations, runManagedBootstrap, scramVerifier, verifyTarget,
   type BootstrapOptions, type BootstrapResult,
 } from "../../scripts/lib/managed-db";
 
@@ -316,7 +318,7 @@ describe("適用(Render相当: CREATEROLEあり・BYPASSRLSなし)", () => {
     await su(async (c) => {
       const owners = (await c.query(`SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('public','legacy','app_private')`)).rows.map((r) => r.tableowner);
       expect(owners).toEqual([ADMIN_ROLE]);
-      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(64);
+      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(73); // 66 + 契約・課金4 + 個人情報3(SELECT/INSERT/UPDATE。batch用なし)
       const hist = (await c.query(`SELECT migration_name FROM _prisma_migrations ORDER BY 1`)).rows.map((r) => r.migration_name);
       expect(hist).toEqual(repoMigrations().map((m) => m.name));
     }, DB);
@@ -413,10 +415,10 @@ describe("既存DBへの追補(upgradeable): 履歴が厳密な先頭一致で�
   const q = (sql: string) => su((c) => c.query(sql), UPG_DB);
   const history = () => su(async (c) => (await c.query(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM _prisma_migrations ORDER BY migration_name COLLATE "C"`)).rows, UPG_DB);
 
-  /** 最後のmigrationだけ未適用の状態にする(試験用の準備。最後のmigrationは関数の追加だけ) */
+  /** 最後のmigrationだけ未適用の状態にする(試験用の準備。そのmigrationのロールバックSQLを流し、履歴の行を消す) */
   const downgrade = async () => {
+    await q(fs.readFileSync(path.join(process.cwd(), "prisma", "rollback", `${last}.down.sql`), "utf8"));
     await q(`DELETE FROM _prisma_migrations WHERE migration_name = '${last}'`);
-    await q(`DROP FUNCTION IF EXISTS app_auth.migration_history()`);
   };
   /** 履歴表を丸ごと退避して、tamper後に元へ戻す */
   const withTamper = async (tamper: string, fn: () => Promise<void>) => {
@@ -473,6 +475,39 @@ describe("既存DBへの追補(upgradeable): 履歴が厳密な先頭一致で�
     const again = await runManagedBootstrap(applyOptions(UPG_DB, { migrate: vi.fn(async () => { throw new Error("呼ばれてはならない"); }) }));
     expect(again).toMatchObject({ exitCode: 0, state: "migrated" });
   }, 180000);
+
+  it("追補: 未適用が2件以上(履歴は先頭一致)でも、未適用のmigrationが作る表の不在は許可され、適用で全件済みになる", async () => {
+    const all = repoMigrations().map((m) => m.name);
+    const rollbackOf = (name: string) => fs.readFileSync(path.join(process.cwd(), "prisma", "rollback", `${name}.down.sql`), "utf8");
+    await q(`SELECT 1`); // 接続確認
+    // 新しい順に2件を戻す(最新の表追加 → 履歴確認プローブ)
+    for (const name of [all[all.length - 1], all[all.length - 2]]) {
+      await q(rollbackOf(name));
+      await q(`DELETE FROM _prisma_migrations WHERE migration_name = '${name}'`);
+    }
+    const o = options(UPG_DB);
+    const plan = await runManagedBootstrap(o);
+    expect(plan, o.lines.join("\n")).toMatchObject({ mode: "plan", exitCode: 0, state: "upgradeable", blockers: [] });
+    expect(o.lines.join("\n")).toContain("未適用のmigration(2件)");
+    const applied = await runManagedBootstrap(applyOptions(UPG_DB));
+    expect(applied.exitCode).toBe(0);
+    expect((await history()).map((x) => x.migration_name)).toEqual(all);
+    expect(await runManagedBootstrap(options(UPG_DB))).toMatchObject({ exitCode: 0, state: "migrated" });
+  }, 180000);
+
+  it("RELATIONS_ADDED_BY は、baseline以外のmigrationが CREATE TABLE する表と過不足なく一致する(表を足したのに追補の期待から外し忘れない)", () => {
+    const dir = path.join(process.cwd(), "prisma", "migrations");
+    const created: string[] = [];
+    for (const m of repoMigrations().slice(1)) {
+      const text = fs.readFileSync(path.join(dir, m.name, "migration.sql"), "utf8").split("\n").filter((l) => !l.trim().startsWith("--")).join("\n");
+      for (const hit of text.matchAll(/CREATE TABLE\s+(?:IF NOT EXISTS\s+)?(?:(\w+)\.)?"?(\w+)"?/gi)) {
+        if (hit[1] === "app_private") continue; // 秘密値の表は期待の固定部分(expectedRelations)に含まれる
+        created.push(`${hit[1] ?? "public"}.${hit[2]}`);
+      }
+    }
+    expect(created.sort()).toEqual(Object.values(RELATIONS_ADDED_BY).flat().sort());
+    for (const name of Object.keys(RELATIONS_ADDED_BY)) expect(repoMigrations().map((m) => m.name)).toContain(name);
+  });
 
   const cases: Array<[string, () => string]> = [
     ["checksum不一致", () => `UPDATE _prisma_migrations SET checksum = repeat('0', 64) WHERE migration_name = '${first}'`],

@@ -13,13 +13,16 @@ import {
   requireRole,
 } from "../authz";
 import {
+  addDays,
   daysBetween,
   eachDate,
   isValidDate,
   isValidTime,
+  parseJst,
   shiftInstants,
   weekdayOf,
 } from "../time";
+import { type StaffingSlot, evaluateDay } from "../staffing";
 import { tenantDb } from "../tenant";
 
 const MAX_PERIOD_DAYS = 31;
@@ -196,18 +199,58 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   const prefs = await db.shiftPreference.findMany({ where: { periodId, companyId: actor.companyId } });
   const assignments = await db.shiftAssignment.findMany({ where: { periodId, companyId: actor.companyId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
   const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId, employeeId: { in: memberIds } } });
-  const days = eachDate(period.startDate, period.endDate).map((date) => {
-    const count = assignments.filter((a) => a.date === date).length;
-    return { date, assigned: count, required: period.store.requiredHeadcount, shortage: Math.max(0, period.store.requiredHeadcount - count) };
+  const staffingRows = await tenantDb(db, actor).staffingRequirements.listByStore(period.storeId);
+  const slots: StaffingSlot[] = staffingRows.map((r) => ({ weekday: r.weekday, startTime: r.startTime, endTime: r.endTime, headcount: r.headcount }));
+  // 前日から続く日またぎの勤務も数えるため、期間の前日から。同じ従業員・同じ日が(別の期間に)重複しても1人と数える
+  const nearby = await db.shiftAssignment.findMany({
+    where: { storeId: period.storeId, companyId: actor.companyId, date: { gte: addDays(period.startDate, -1), lte: period.endDate } },
+    select: { employeeId: true, date: true, startAt: true, endAt: true },
   });
+  const staffing = coverageByDay(period, slots, nearby, assignments);
   return {
     period: { id: period.id, storeId: period.storeId, storeName: period.store.name, startDate: period.startDate, endDate: period.endDate, status: period.status, publishedVersion: period.publishedVersion },
     members: members.map((m) => ({ employeeId: m.employeeId, name: m.employee.name, kind: m.kind })),
     preferences: prefs.map((p) => ({ employeeId: p.employeeId, date: p.date, kind: p.kind, startTime: p.startTime, endTime: p.endTime, note: p.note })),
     fixedShifts: fixed.map((f) => ({ employeeId: f.employeeId, weekday: f.weekday, startTime: f.startTime, endTime: f.endTime })),
     assignments: assignments.map((a) => ({ id: a.id, employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString() })),
-    days,
+    ...staffing,
   };
+}
+
+/**
+ * 日ごとの必要人数と配置人数の比較。
+ * - 曜日・時間帯の設定がある店舗: その日の時間軸で区間ごとに比べる(複数の時間帯・日またぎの勤務の重なりを区間単位で数える)。
+ * - 設定が1件も無く、旧・店舗単位の人数(requiredHeadcount)だけがある店舗: 従来どおり日ごとの人数で比べる(移行互換)。
+ * - どちらも無い店舗: 必要人数なし(不足は出さない)。
+ */
+function coverageByDay(
+  period: { startDate: string; endDate: string; store: { requiredHeadcount: number } },
+  slots: StaffingSlot[],
+  nearby: { employeeId: string; date: string; startAt: Date; endAt: Date }[],
+  assignments: { date: string }[]
+) {
+  const dates = eachDate(period.startDate, period.endDate);
+  if (slots.length === 0) {
+    const legacy = period.store.requiredHeadcount;
+    return {
+      staffingBasis: legacy > 0 ? ("legacy_store" as const) : ("none" as const),
+      days: dates.map((date) => {
+        const assigned = assignments.filter((a) => a.date === date).length;
+        const required = legacy;
+        return { date, weekday: weekdayOf(date), assigned, required, shortage: Math.max(0, required - assigned), gaps: [], segments: [] };
+      }),
+    };
+  }
+  const unique = new Map(nearby.map((a) => [`${a.employeeId}|${a.date}`, a]));
+  const days = dates.map((date) => {
+    const dayStart = parseJst(date, "00:00").getTime();
+    const works = [...unique.values()]
+      .map((a) => ({ key: a.employeeId, start: Math.round((a.startAt.getTime() - dayStart) / 60000), end: Math.round((a.endAt.getTime() - dayStart) / 60000) }))
+      .filter((w) => w.end > 0 && w.start < 24 * 60);
+    const c = evaluateDay(date, slots, weekdayOf(date), works);
+    return { date, weekday: weekdayOf(date), assigned: c.assigned, required: c.required, shortage: c.shortage, gaps: c.gaps, segments: c.segments };
+  });
+  return { staffingBasis: "weekday_time" as const, days };
 }
 
 function snapshotOf(a: { employeeId: string; date: string; startAt: Date; endAt: Date }) {
@@ -371,10 +414,12 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
     where: { storeId: { in: stores.map((s) => s.id) } },
     orderBy: { startDate: "desc" },
   });
+  const slotCounts = await tenantDb(db, actor).staffingRequirements.countsByStore(stores.map((s) => s.id));
   return stores.map((s) => ({
     id: s.id,
     name: s.name,
     requiredHeadcount: s.requiredHeadcount,
+    staffingSlotCount: slotCounts.get(s.id) ?? 0,
     periods: periods
       .filter((p) => p.storeId === s.id)
       .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion })),

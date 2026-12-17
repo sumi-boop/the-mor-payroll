@@ -8,7 +8,7 @@ export default async function EmployeePage() {
   if (session.role !== "employee" && session.role !== "manager") redirect(homePathFor(session.role));
   return (
     <div className="flex flex-col gap-3">
-      <h1 className="text-xl font-bold text-navy">従業員メニュー</h1>
+      <h1 className="text-xl font-bold text-primary">従業員メニュー</h1>
       <EmployeeApp />
     </div>
   );

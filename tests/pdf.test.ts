@@ -44,7 +44,7 @@ function makeRecord(name: string, index: number): PayslipData {
     healthInsurance + careInsurance + pensionInsurance + employmentInsurance + incomeTax + residentTax + otherDeduction;
 
   return {
-    companyName: "THE MOR",
+    companyName: "TALMO",
     targetMonthLabel: "2026年08月",
     payDateLabel: "2026年8月25日",
     employeeNumber: `E${String(index + 1).padStart(3, "0")}`,
@@ -133,7 +133,7 @@ describe("PDF生成 - 15. 日本語PDFの文字化け確認", () => {
     }
 
     // 固定文言(会社名・書類タイトル・項目名)が正しく埋め込まれていること
-    expect(text).toContain("THE MOR");
+    expect(text).toContain("TALMO");
     expect(text).toContain("給与支給明細書");
     expect(text).toContain("基本給");
     expect(text).toContain("差引支給額");

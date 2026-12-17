@@ -19,7 +19,17 @@ async function main() {
     console.log("架空データは投入済みです。スキップします。");
     return;
   }
-  await seedDemo(db, { realHash: true });
+  const demo = await seedDemo(db, { realHash: true });
+  // 曜日・時間帯別の必要人数の見本(架空・本店)。平日は昼1人・夕方2人、土曜は終日2人、日曜は設定なし
+  for (const weekday of [1, 2, 3, 4, 5]) {
+    await db.storeStaffingRequirement.createMany({
+      data: [
+        { companyId: demo.companyA.id, storeId: demo.store1.id, weekday, startTime: "10:00", endTime: "17:00", headcount: 1 },
+        { companyId: demo.companyA.id, storeId: demo.store1.id, weekday, startTime: "17:00", endTime: "22:00", headcount: 2 },
+      ],
+    });
+  }
+  await db.storeStaffingRequirement.create({ data: { companyId: demo.companyA.id, storeId: demo.store1.id, weekday: 6, startTime: "10:00", endTime: "22:00", headcount: 2 } });
   console.log("架空データを投入しました。試験ログインID: emp-a1 / mgr-a1 / pay-a ほか");
   console.log(`試験用パスワード: ${DEMO_PASSWORD}`);
   await db.$disconnect();

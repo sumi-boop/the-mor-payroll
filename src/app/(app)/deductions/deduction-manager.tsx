@@ -402,7 +402,7 @@ export function DeductionManager({
         <Table className="min-w-[1440px]">
           <TableHeader>
             <TableRow>
-              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-card">氏名</TableHead>
               {FIELD_KEYS.map((key) => (
                 <TableHead key={key}>{FIELD_LABELS[key]}</TableHead>
               ))}

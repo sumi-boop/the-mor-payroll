@@ -17,7 +17,7 @@ export default async function AppLayout({
       <AppNav userName={session.name} />
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6">{children}</main>
       <footer className="border-t border-border bg-card px-4 py-3 text-center text-xs text-muted-foreground print:hidden">
-        THE MOR 給与明細自動作成システム
+        TALMO 給与明細自動作成システム
       </footer>
     </div>
   );

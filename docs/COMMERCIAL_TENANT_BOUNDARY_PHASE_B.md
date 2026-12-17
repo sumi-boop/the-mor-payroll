@@ -16,13 +16,13 @@
 
 | スキーマ | 内容 |
 |---|---|
-| `public` | `companies`（法人マスタ）と TALMO の法人所有表 24 表 |
+| `public` | `companies`（法人マスタ）と TALMO の法人所有表 25 表（曜日・時間帯別の必要人数 `store_staffing_requirements` を含む。§13） |
 | `legacy` | LegacyUser / LegacyEmployee / LegacyAuditLog / MonthlyDeduction / PayrollImport / PayrollRecord / PayrollSnapshot。`companyId` を持たない旧単一テナント表。TALMO 表とは混在させない |
 | `app_private` | テナント証明用の秘密値 `tenant_secret`（talmo_app からは読めない） |
 | `app_auth` | `enter_tenant` 等のセッション設定・検証関数 |
 | `app_guard` | 整合性トリガー関数 |
 
-Prisma モデル（Company + 法人所有 24）: Company, User, Employee, Store, StoreManager, EmployeeStore, FixedShift, ShiftPeriod, ShiftPreference, ShiftAssignment, ShiftPublication, ShiftChangeLog, TimeEvent, AttendanceCorrection, AttendanceClose, AttendanceRecord, PayTerm, PayRule, HolidayDate, MonthlyOvertimeInput, DeductionDecision, PayrollRun, PayrollRunLine, PayrollOutput, AuditLog。
+Prisma モデル（Company + 法人所有 25）: Company, User, Employee, Store, StoreStaffingRequirement, StoreManager, EmployeeStore, FixedShift, ShiftPeriod, ShiftPreference, ShiftAssignment, ShiftPublication, ShiftChangeLog, TimeEvent, AttendanceCorrection, AttendanceClose, AttendanceRecord, PayTerm, PayRule, HolidayDate, MonthlyOvertimeInput, DeductionDecision, PayrollRun, PayrollRunLine, PayrollOutput, AuditLog。
 
 ## 2. companyId・索引・一意制約
 
@@ -169,3 +169,33 @@ RLS の `WITH CHECK` が第4の防壁として働き、他法人の `companyId` 
 8. PDF/ZIP の保管・保持・暗号化方針と、長時間トランザクションの扱い。
 
 上記が決まるまで、外部 DB への接続・migration 適用・デプロイ・実データ投入は行わない。
+
+## 13. 曜日・時間帯別の必要人数（追加 migration `20261217000100_weekday_time_staffing_requirements`）
+
+店舗ごとに「曜日 / 開始時刻 / 終了時刻 / 必要人数」を複数設定できる。日付ごとの臨時の上書きは対象外（曜日の設定が基本値）。
+
+- **表**: `store_staffing_requirements`（`companyId` 必須、`(storeId, companyId)` → `stores(id, companyId)` の複合外部キー、`(storeId, weekday, startTime)` 一意、CHECK: 曜日0〜6・人数1〜99・時刻 `HH:MM`）。RLS・法人不変トリガー・`companyId` 空文字禁止・権限（talmo_app / talmo_batch に SELECT/INSERT/UPDATE/DELETE）は他のテナント表と同じ方針。
+- **日またぎ**: 終了が開始以前なら翌日まで。開始=終了は24時間。
+- **人数0**: 設定なしとして扱い、保存時に取り除く（DBのCHECKも0を許さない）。
+- **重複の拒否**: 同一店舗の時間帯が、日またぎで翌日に食い込む分（土→日・日→月の折り返しを含む）も含めて重なると拒否する。画面（保存前に理由表示）・サービス（400、重なる2設定の曜日と時間を文面に出す）・DBトリガー `app_guard.forbid_overlapping_staffing`（SQLSTATE 23P01。店舗単位のアドバイザリロックで同時保存を直列化）の3層。隣り合う（終了=次の開始）は重複ではない。
+- **権限**: 店長は担当店舗だけ、給与担当は同一法人の全店舗。法人は `loadActor` が確定した `Actor.companyId` だけを使い、body/query の `companyId` は読まない（余計なキーは読み捨て）。担当外・他法人・存在しない店舗は同じ403。保存は1店舗ぶんを丸ごと置き換え（`atomic` = SAVEPOINT。途中までの保存は残らない）、監査ログ `staffing_save` を残す。
+- **API**: `GET staffing/stores`、`GET staffing/requirements?storeId=`、`POST staffing/requirements {storeId, slots[]}`（店長・給与担当のみ）。
+- **不足判定**: `getStoreBoard` の `days[]` が、日の時間軸（0〜24時）を設定と勤務の境界で区間に分け、区間ごとに「必要人数」と「その区間に勤務が重なる人数（同じ人は1人）」を比べる。複数の時間帯・前日からの日またぎ勤務・翌日に続く設定を扱う。`days[].gaps` は不足の区間、`segments` は必要人数のある区間。`staffingBasis` は `weekday_time` / `legacy_store` / `none`。
+- **移行互換**: `stores.requiredHeadcount` は残す。曜日・時間帯の設定が1件も無い店舗に限り、従来どおり「1日あたり」の人数で日ごとに判定する（`legacy_store`）。曜日・時間帯を保存すると、その店舗の `requiredHeadcount` は0にして従来設定を使わない（0件で保存＝必要人数なし）。
+- **画面**: 店長 `/talmo/manager` と給与担当 `/talmo/payroll` の「必要人数」タブ。店長のシフト作成画面に、月間・週間・日別の切り替えと、日ごとの不足表示（文字＋記号＋オレンジ）を追加。
+- **ロールバック**: `prisma/rollback/20261217000100_weekday_time_staffing_requirements.down.sql`（最初に適用する。表のデータは失われる。実行前にバックアップ）。実行後 `prisma migrate resolve --rolled-back 20261217000100_weekday_time_staffing_requirements`。`tests/talmo/phase-b-migration.test.ts` が適用→down→再適用→baseline までを実際に実行する。
+- **試験**: `src/lib/talmo/staffing.test.ts`（純粋関数）、`tests/talmo/staffing.test.ts`（権限・法人分離・重複/日またぎ/0人/曜日境界・DBトリガー・RLS・同時保存・不足判定）。
+
+### UI 方針（白基調）
+
+背景・カード・タブ・表見出しは白。淡灰色の面は使わず、区切りは余白を優先し、必要な線だけ中濃度グレー（`#8C8C8C`）。主色は深緑 `#245C47`、補助色は必要な箇所だけオレンジ `#C85A32`（不足・警告）、本文は黒 `#191919`。ネイビー・青紫・グラデーション・影（発光）・大きな角丸は使わない。配色は `src/app/globals.css` のトークンに集約し、モーダル・ナビ・シフト表示・入力欄・ボタンが同じ値を参照する。製品名は TALMO に統一（旧「THE MOR」は製品名として表示しない。給与明細PDFの会社名は顧客データなので変更しない）。
+
+## 14. 本人情報・振込口座・年末調整基礎情報（`employee_private_profiles`）
+
+- **表**: migration `20261217000300_employee_private_profile`（down: `prisma/rollback/20261217000300_employee_private_profile.down.sql`）。`companyId` 必須・空文字不可・変更不可、`employeeId` 変更不可・一意、`(employeeId, companyId)` → `employees(id, companyId)` の複合外部キー、`version` は更新ごとにちょうど +1（DB が強制）。内容は `encryptedPayload`（AES-256-GCM）だけで、検索用の平文列はない。平文で持つのは入力完了状況の bitset `completeness` のみ。
+- **RLS（talmo_app）**: SELECT = 同法人かつ（本人 または 給与担当）、INSERT/UPDATE = 本人だけ、DELETE 権限なし。店長・他の従業員・別法人は 0 行。`talmo_batch` には権限もポリシーもない。判定に使う利用者は `app.user_id` を直接信用せず、`app_auth.current_user_id()` が返す検証済みの値だけを使う。`enter_tenant` だけが、DB内の秘密鍵で法人IDと利用者IDの両方に結び付けた証明 `app.user_proof` を設定し（`user_proof()` は誰にも EXECUTE 不可、`current_user_id()` は `talmo_app` のみ、いずれも SECURITY DEFINER・`search_path` 固定・PUBLIC 不可）、`current_user_id()` は法人コンテキスト検証済み・証明一致・同法人の有効な利用者のときだけ値を返す。よって `set_config('app.user_id', 他人)` は NULL（0行・書込不可）になる。`enter_tenant_system` は利用者なし（`app.user_id`/`app.user_proof` を空にする）で、同一トランザクション内の利用者切替・利用者コンテキスト後の system 入場は拒否する。アプリ層（`services/privateProfile.ts`）の権限判定が一次、RLS は多層防御。残る限界: 接続を奪われた攻撃者が**別トランザクションで** `enter_tenant(法人, 他人の利用者ID)` を直接呼ぶことは、アプリ自体が正当な呼び出し元であるため DB だけでは防げない（`talmo_app` の認証情報の保護・利用者IDの推測困難性・監査に依存）。
+- **暗号化**（`src/lib/talmo/pii.ts`）: 鍵は環境変数 `TALMO_PII_ENCRYPTION_KEY_V<n>`（32 byte の base64）。現行版は `TALMO_PII_CURRENT_KEY_VERSION`（既定 1）。更新ごとにランダム 12 byte nonce、AAD は `companyId・employeeId・keyVersion`。鍵の欠損・不正は 503（fail closed）。更新すると現行鍵で再暗号化される（ローテーション）。**旧版の鍵は、その版の行が無くなるまで残すこと。鍵を失うと復号できない（バックアップ必須）。**
+- **API**（`/api/talmo/...`）: `GET|POST employee/private-profile`、`GET payroll/private-profiles`、`POST payroll/private-profiles/export`（口座なし）、`POST payroll/private-profiles/export-with-bank`（確認値必須・別の監査操作名）。入力は Zod strict（マイナンバー等の未知キーは 400）。応答に完全な口座番号は含まない（末尾 4 桁と登録済みだけ）。
+- **共通の防御**: POST の同一オリジン確認（`csrf.ts`）、個人情報 API の利用者別レート制限（`rateLimit.ts`。メモリ内）、API 応答の `Cache-Control: no-store, private` と `nosniff`、`next.config.ts` のセキュリティヘッダー（CSP・frame-ancestors・Referrer-Policy・Permissions-Policy、HSTS は本番のみ）。
+- **移行**: 既存の平文 `employees.bankInfo` / `address` は移行しない（別途、明示承認とバックアップの後）。
+- **対象外**: マイナンバー、扶養家族、控除証明書、法定帳票、e-Tax/eLTAX。

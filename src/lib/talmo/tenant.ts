@@ -36,6 +36,16 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
       /** 氏名の引き当て用(自法人の従業員だけ) */
       names: (ids: string[]) =>
         run((tx) => tx.employee.findMany({ where: { companyId, id: { in: ids } }, select: { id: true, name: true } })),
+      /** 給与担当の個人情報の入力状況一覧用: 自法人の在籍従業員と、本人情報の完了状況(暗号文は読まない。RLSで給与担当だけが読める) */
+      activeWithPrivateProfileStatus: () =>
+        run((tx) =>
+          tx.employee.findMany({
+            relationLoadStrategy: "join",
+            where: { companyId, status: "active" },
+            select: { id: true, name: true, employeeNumber: true, privateProfile: { select: { completeness: true, updatedAt: true } } },
+            orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
+          })
+        ),
       /** 給与の入力・計算対象(在籍中)。控除・給与条件・月次入力を月で絞って付ける */
       activeForPay: (targetMonth: string) =>
         run((tx) =>
@@ -56,6 +66,22 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
       get: (id: string) => run((tx) => tx.store.findFirst({ where: { id, companyId } })),
       listByIds: (ids: string[]) =>
         run((tx) => tx.store.findMany({ where: { companyId, id: { in: ids } }, orderBy: { name: "asc" } })),
+      /** 自法人の全店舗(給与担当の設定画面用) */
+      listAll: () => run((tx) => tx.store.findMany({ where: { companyId }, orderBy: { name: "asc" } })),
+    },
+
+    /** 曜日・時間帯別の必要人数(自法人の店舗のものだけ) */
+    staffingRequirements: {
+      listByStore: (storeId: string) =>
+        run((tx) =>
+          tx.storeStaffingRequirement.findMany({ where: { companyId, storeId }, orderBy: [{ weekday: "asc" }, { startTime: "asc" }] })
+        ),
+      /** 店舗ごとの設定件数 */
+      countsByStore: (storeIds: string[]) =>
+        run(async (tx) => {
+          const rows = await tx.storeStaffingRequirement.groupBy({ by: ["storeId"], where: { companyId, storeId: { in: storeIds } }, _count: { _all: true } });
+          return new Map(rows.map((r) => [r.storeId, r._count._all]));
+        }),
     },
 
     shiftPeriods: {

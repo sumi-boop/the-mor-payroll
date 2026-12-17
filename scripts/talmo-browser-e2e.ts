@@ -281,6 +281,9 @@ async function main() {
   // 3. 店長: シフト作成・公開
   await login("mgr-a1", "/talmo/manager");
   await check("店長: 希望を見てシフト作成・固定勤務反映・公開", async () => {
+    // 月間表示(既定)の日付セルを開くと、日別表示にその日の希望が出る
+    await waitFor(`document.querySelector('[data-date=${q(prefWork)}]')`, "月間表示の日付");
+    await ev(`document.querySelector('[data-date=${q(prefWork)}]').click()`);
     await waitFor(bodyHas("希望: 試験 一郎"), "従業員の希望");
     await selectOptionText("sh-emp", "試験 一郎");
     await setById("sh-date", jstToday); await setById("sh-start", "09:00"); await setById("sh-end", "18:00");
@@ -302,6 +305,36 @@ async function main() {
     await waitFor(bodyHas("新しい版を公開・履歴に保存"), "変更");
     await waitFor(bodyHas("理由: 試験: 開始時刻の調整"), "履歴");
     await shot("manager-shift-change-log");
+  });
+  // 3b. 店長: 曜日・時間帯別の必要人数(重複の拒否・日またぎ・保存・月間表示の不足)
+  await check("店長: 必要人数を曜日・時間帯で設定。重複は理由つきで保存できず、直すと保存でき、月間表示に不足が出る", async () => {
+    await clickText("必要人数");
+    await waitFor(`document.querySelector('[data-testid="stf-day-1"]')`, "必要人数の設定画面");
+    // 月曜に時間帯を追加(既定の22:00〜翌18:00は火曜の設定と重なる → 保存前に理由が出て保存できない)
+    await clickText("時間帯を追加");
+    await waitFor(`document.querySelector('[data-testid="stf-problem"]')`, "重複の理由表示");
+    const reason = await ev<string>(`document.querySelector('[data-testid="stf-problem"]').textContent`);
+    if (!/重なっています/.test(reason) || !/月曜|火曜/.test(reason)) throw new Error(`理由の文面が想定と違う: ${reason}`);
+    if (!(await ev<boolean>(`!!([...document.querySelectorAll('button')].find(b => b.textContent.includes('必要人数を保存')).disabled)`))) throw new Error("重複のまま保存できてしまう");
+    await shot("manager-staffing-overlap");
+    // 月曜の新しい行(最後の行)の終了を23:00にして日またぎを解消 → 理由が消えて保存できる
+    await ev(`(()=>{const li=[...document.querySelectorAll('[data-testid="stf-day-1"] li')].pop(); const ins=li.querySelectorAll('input'); __h.setVal(ins[1],'23:00'); __h.setVal(ins[2],'3'); return true})()`);
+    await waitFor(`!document.querySelector('[data-testid="stf-problem"]')`, "重複の解消");
+    await clickText("必要人数を保存");
+    await waitFor(bodyHas("必要人数を保存しました"), "必要人数の保存");
+    await shot("manager-staffing-saved");
+    // シフト作成タブへ戻り、月間表示で不足の日が示される(必要人数 > 配置人数)
+    await clickText("シフト作成");
+    await waitFor(`document.querySelector('[data-testid="shift-view-heading"]')`, "シフト表示");
+    await clickText("月間");
+    await waitFor(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]')`, "月間表示の不足");
+    const label = await ev<string>(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]').getAttribute('aria-label')`);
+    if (!/不足\d+人/.test(label)) throw new Error(`不足の表示がない: ${label}`);
+    await shot("manager-month-shortage");
+    await clickText("週間");
+    await waitFor(`document.querySelector('[data-testid="shift-week"]')`, "週間表示");
+    await shot("manager-week");
+    return "重複拒否→保存→月間・週間に不足";
   });
   // 4. 従業員: シフト確認・打刻・修正申請
   await login("emp-a1", "/talmo/employee");

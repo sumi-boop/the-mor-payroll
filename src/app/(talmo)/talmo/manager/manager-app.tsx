@@ -4,15 +4,18 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
+import { StaffingEditor } from "../staffing-editor";
+import { ShiftViews, type BoardDay } from "./shift-views";
 
-type StoreInfo = { id: string; name: string; requiredHeadcount: number; periods: { id: string; startDate: string; endDate: string; status: string; publishedVersion: number }[] };
+type StoreInfo = { id: string; name: string; requiredHeadcount: number; staffingSlotCount: number; periods: { id: string; startDate: string; endDate: string; status: string; publishedVersion: number }[] };
 type Board = {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
   members: { employeeId: string; name: string; kind: string }[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; note: string | null }[];
   fixedShifts: { employeeId: string; weekday: number; startTime: string; endTime: string }[];
   assignments: { id: string; employeeId: string; date: string; startAt: string; endAt: string }[];
-  days: { date: string; assigned: number; required: number; shortage: number }[];
+  staffingBasis: "weekday_time" | "legacy_store" | "none";
+  days: BoardDay[];
 };
 type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: { startAt: string; endAt: string } | null; after: { startAt: string; endAt: string } | null; version: number; reason: string | null; createdAt: string };
 type Row = {
@@ -58,7 +61,7 @@ export function ManagerApp() {
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="店舗" htmlFor="mgr-store">
             <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}(必要{s.requiredHeadcount}人/日)</option>)}
+              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}({s.staffingSlotCount > 0 ? `必要人数 設定${s.staffingSlotCount}件` : s.requiredHeadcount > 0 ? `必要${s.requiredHeadcount}人/日・従来設定` : "必要人数 未設定"})</option>)}
             </select>
           </Field>
           <Field label="シフト期間" htmlFor="mgr-period">
@@ -69,16 +72,20 @@ export function ManagerApp() {
         </div>
         <NewPeriod storeId={storeId} onCreated={async () => { await loadStores(); }} />
       </Section>
-      {period && (
-        <TabShell
-          tabs={[
-            { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
-            { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
-            { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
-            { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
-          ]}
-        />
-      )}
+      <TabShell
+        key={period ? "with-period" : "no-period"}
+        tabs={[
+          ...(period
+            ? [
+                { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
+                { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
+                { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
+                { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
+              ]
+            : []),
+          { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
+        ]}
+      />
     </div>
   );
 }
@@ -165,38 +172,15 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         <StatusLine phase={act.phase} message={act.message} />
       </Section>
 
-      <Section title="日別の人数・希望・シフト">
-        <ul className="flex flex-col gap-2">
-          {board.days.map((d) => (
-            <li key={d.date} className="rounded-md border border-border p-2 text-sm">
-              <div className="flex flex-wrap items-center justify-between gap-1">
-                <span className="font-semibold">{dayLabel(d.date)}</span>
-                <span className="flex items-center gap-2">
-                  <span className="tabular-nums">{d.assigned}/{d.required}人</span>
-                  {d.shortage > 0 ? <StateBadge kind="error">不足{d.shortage}人</StateBadge> : <StateBadge kind="ok">充足</StateBadge>}
-                </span>
-              </div>
-              {board.assignments.filter((a) => a.date === d.date).map((a) => (
-                <div key={a.id} className="mt-1 flex items-center justify-between gap-2">
-                  <span>{nameOf.get(a.employeeId)} {hhmm(a.startAt)}〜{hhmm(a.endAt)}{jstDay(a.startAt) !== jstDay(a.endAt) && <span className="ml-1 text-xs text-warn-text">(翌日まで)</span>}</span>
-                  <Button size="sm" variant="ghost" aria-label={`${nameOf.get(a.employeeId)} ${dayLabel(d.date)}のシフトを削除`} onClick={() => remove(a.employeeId, d.date)}>削除</Button>
-                </div>
-              ))}
-              {board.preferences.filter((p) => p.date === d.date).map((p) => (
-                <p key={p.employeeId} className="mt-1 text-xs text-muted-foreground">
-                  希望: {nameOf.get(p.employeeId)} {p.kind === "off" ? "休み希望" : `${p.startTime}〜${p.endTime}`}
-                </p>
-              ))}
-            </li>
-          ))}
-        </ul>
+      <Section title="必要人数との比較(月間・週間・日別)">
+        <ShiftViews board={board} nameOf={nameOf} onRemove={remove} busy={act.phase === "saving"} />
       </Section>
 
       <Section title="公開後の変更履歴">
         {logs.length === 0 ? <p className="text-sm text-muted-foreground">履歴はありません</p> : (
           <ul className="flex flex-col gap-2 text-sm">
             {[...logs].reverse().map((l) => (
-              <li key={l.id} className="rounded-md border border-border p-2">
+              <li key={l.id} className="border-b border-border pb-3">
                 <div className="flex flex-wrap justify-between gap-1">
                   <span className="font-semibold">{{ create: "追加", update: "変更", delete: "削除", publish: "公開" }[l.action] ?? l.action}{l.employeeName && `: ${l.employeeName}`}{l.date && ` ${dayLabel(l.date)}`}</span>
                   <span className="text-muted-foreground">第{l.version}版</span>
@@ -237,7 +221,7 @@ function Attendance({ storeId, period }: { storeId: string; period: { startDate:
       {data.rows.length === 0 ? <p className="text-sm text-muted-foreground">この期間の勤怠はありません</p> : (
         <ul className="flex flex-col gap-2">
           {data.rows.map((r) => (
-            <li key={`${r.employeeId}${r.workDate}`} className="rounded-md border border-border p-2 text-sm">
+            <li key={`${r.employeeId}${r.workDate}`} className="border-b border-border pb-3 text-sm">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="font-semibold">{r.employeeName} {dayLabel(r.workDate)}</span>
                 <span className="flex flex-wrap gap-1">
@@ -276,7 +260,7 @@ function Corrections({ storeId, period }: { storeId: string; period: { startDate
       {data.pendingCorrections.length === 0 ? <p className="text-sm text-muted-foreground">確認待ちの申請はありません</p> : (
         <ul className="flex flex-col gap-3">
           {data.pendingCorrections.map((c) => (
-            <li key={c.id} className="rounded-md border border-warn-field-border bg-warn-field/40 p-3 text-sm">
+            <li key={c.id} className="border-l-4 border-warn-field-border pl-3 text-sm">
               <div className="flex justify-between gap-2"><span className="font-semibold">{c.employeeName} {dayLabel(c.workDate)}</span><StateBadge kind="warn">確認待ち</StateBadge></div>
               <p className="mt-1 text-xs">申請: 出勤 {c.proposedClockIn ? `${jstDay(c.proposedClockIn)} ${hhmm(c.proposedClockIn)}` : "変更なし"} / 退勤 {c.proposedClockOut ? `${jstDay(c.proposedClockOut)} ${hhmm(c.proposedClockOut)}` : "変更なし"}{c.proposedBreakMinutes != null && ` / 休憩${c.proposedBreakMinutes}分`}</p>
               <p className="mt-1 break-words">理由: {c.reason}</p>

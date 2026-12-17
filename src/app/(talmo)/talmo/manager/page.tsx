@@ -8,7 +8,7 @@ export default async function ManagerPage() {
   if (session.role !== "manager") redirect(homePathFor(session.role));
   return (
     <div className="flex flex-col gap-3">
-      <h1 className="text-xl font-bold text-navy">店長メニュー</h1>
+      <h1 className="text-xl font-bold text-primary">店長メニュー</h1>
       <ManagerApp />
     </div>
   );

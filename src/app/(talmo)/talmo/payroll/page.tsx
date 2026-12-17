@@ -8,7 +8,7 @@ export default async function PayrollPage() {
   if (session.role !== "payroll") redirect(homePathFor(session.role));
   return (
     <div className="flex flex-col gap-3">
-      <h1 className="text-xl font-bold text-navy">給与メニュー</h1>
+      <h1 className="text-xl font-bold text-primary">給与メニュー</h1>
       <PayrollApp />
     </div>
   );

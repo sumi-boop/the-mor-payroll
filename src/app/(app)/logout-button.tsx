@@ -11,7 +11,7 @@ export function LogoutButton() {
     router.refresh();
   }
   return (
-    <Button variant="outline" size="sm" onClick={handleLogout} className="border-white/30 bg-transparent text-navy-foreground hover:bg-white/10">
+    <Button variant="outline" size="sm" onClick={handleLogout}>
       ログアウト
     </Button>
   );

@@ -33,7 +33,7 @@ export default async function TransferListPage({
   return (
     <div className="flex flex-col gap-4">
       <div className="print:hidden">
-        <h1 className="text-xl font-bold text-navy">振込先一覧</h1>
+        <h1 className="text-xl font-bold text-primary">振込先一覧</h1>
         <p className="text-sm text-muted-foreground">
           確定済みの給与明細から、振込先情報と差引支給額の一覧を表示します。振込作業のご確認にお使いください。未確定の明細は含まれません。
         </p>

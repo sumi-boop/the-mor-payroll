@@ -20,8 +20,8 @@ const notoSansJP = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "THE MOR 給与明細作成システム",
-  description: "THE MOR 給与明細自動作成Webアプリ",
+  title: "TALMO 給与明細作成システム",
+  description: "TALMO 給与明細自動作成Webアプリ",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

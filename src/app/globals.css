@@ -1,40 +1,40 @@
 @import "tailwindcss";
 
 :root {
-  /* THE MOR ブランドカラー: 濃紺・白・淡いグレー */
-  --background: #f4f5f7;
-  --foreground: #1a2238;
+  /* TALMO の配色: 白基調・深緑(主色)・オレンジ(補助色。必要な箇所だけ)・黒(本文)。
+     淡灰色の面(背景・カード・タブ・表見出し)は使わない。区切りは余白を優先し、線は中濃度のグレーだけ。
+     ネイビー・青紫・グラデーション・発光(影)・大きな角丸・淡灰の大面積は使わない。 */
+  --background: #ffffff;
+  --foreground: #191919;
   --card: #ffffff;
-  --card-foreground: #1a2238;
-  --navy: #12213f;
-  --navy-foreground: #ffffff;
-  --primary: #12213f;
+  --card-foreground: #191919;
+  --primary: #245c47;
   --primary-foreground: #ffffff;
-  --secondary: #e9ebf0;
-  --secondary-foreground: #1a2238;
-  --muted: #eef0f3;
-  --muted-foreground: #5b6472;
-  --accent: #e9ebf0;
-  --accent-foreground: #12213f;
-  --border: #dbdfe6;
-  --input: #dbdfe6;
-  --ring: #2f4a86;
-  --destructive: #dc2626;
+  --secondary: #ffffff;
+  --secondary-foreground: #191919;
+  --muted: #ffffff;
+  --muted-foreground: #5c5c5c; /* 補助の文字色(面の色ではない) */
+  --accent: #c85a32; /* 補助色(オレンジ) */
+  --accent-foreground: #ffffff;
+  --border: #8c8c8c; /* 中濃度グレーの線 */
+  --input: #8c8c8c;
+  --ring: #245c47;
+  --destructive: #b3261e;
   --destructive-foreground: #ffffff;
 
-  /* 用途別カラー */
-  --input-field: #fffbe6; /* 入力項目: 黄色 */
-  --input-field-border: #f2cc42;
-  --result-field: #e6f6ea; /* 計算結果: 薄い緑 */
-  --result-field-border: #86c996;
-  --error-field: #fdecec; /* エラー: 赤 */
-  --error-field-border: #dc2626;
-  --error-text: #b91c1c;
-  --warn-field: #fdf1e3; /* 未確認: オレンジ */
-  --warn-field-border: #e08a1e;
-  --warn-text: #9a5b0c;
+  /* 状態の表示。背景は白のまま、線と文字の色で示す(色だけに頼らず文言・記号も付ける) */
+  --input-field: #ffffff;
+  --input-field-border: #8c8c8c;
+  --result-field: #ffffff;
+  --result-field-border: #245c47;
+  --error-field: #ffffff;
+  --error-field-border: #b3261e;
+  --error-text: #b3261e;
+  --warn-field: #ffffff;
+  --warn-field-border: #c85a32;
+  --warn-text: #a94a27;
 
-  --radius: 0.5rem;
+  --radius: 0.375rem;
 }
 
 @theme inline {
@@ -42,8 +42,6 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
-  --color-navy: var(--navy);
-  --color-navy-foreground: var(--navy-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
@@ -81,8 +79,13 @@ body {
   font-family: var(--font-sans);
 }
 
-* {
-  border-color: var(--border);
+/* 既定の線の色。レイヤーの外に書くと border-primary や border-transparent などのユーティリティより優先されてしまうため、base レイヤーに置く */
+@layer base {
+  *,
+  ::after,
+  ::before {
+    border-color: var(--border);
+  }
 }
 
 /* 金額の表示に等幅数字を使い桁が揃うようにする */

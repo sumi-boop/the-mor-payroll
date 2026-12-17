@@ -3,7 +3,7 @@ import type { LegacyEmployee, PayrollRecord } from "@prisma/client";
 import { formatMonth, formatDateJp } from "@/lib/format";
 import type { PayslipData } from "./payslipDocument";
 
-const COMPANY_NAME = "THE MOR";
+const COMPANY_NAME = "TALMO";
 
 export function buildPayslipData(
   record: PayrollRecord,

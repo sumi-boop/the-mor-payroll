@@ -3,7 +3,9 @@ import type { NextRequest } from "next/server";
 import { decryptSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
 
 // 認証不要のパス
-const PUBLIC_PATHS = ["/login"];
+// 料金・成功/キャンセル・規約・プライバシー・ヘルスチェックは未ログインでも見える。
+// Webhookは Cookie ではなく Stripe 署名で認証する(route 側で raw body の署名を検証)。
+const PUBLIC_PATHS = ["/login", "/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/api/health", "/api/stripe/webhook"];
 
 function isPublicPath(pathname: string) {
   return (

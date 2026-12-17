@@ -186,7 +186,7 @@ export default async function DashboardPage({
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-navy">ダッシュボード</h1>
+          <h1 className="text-xl font-bold text-primary">ダッシュボード</h1>
           <p className="text-sm text-muted-foreground">{formatMonth(targetMonth)}の状況</p>
         </div>
         <TargetMonthForm targetMonth={targetMonth} />
@@ -195,7 +195,7 @@ export default async function DashboardPage({
       <section aria-labelledby="monthly-workflow-title" className="flex flex-col gap-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h2 id="monthly-workflow-title" className="text-lg font-bold text-navy">
+            <h2 id="monthly-workflow-title" className="text-lg font-bold text-primary">
               今月の給与処理
             </h2>
             <p className="text-sm text-muted-foreground">上から順に進めると給与処理が完了します。</p>
@@ -277,15 +277,15 @@ function WorkflowCard({ step, index }: { step: WorkflowStep; index: number }) {
     step.status === "complete" ? CheckCircle2 : step.status === "needs-attention" ? CircleAlert : CircleDashed;
 
   return (
-    <Link href={step.href} className={`group flex min-h-44 flex-col rounded-lg border p-4 transition-shadow hover:shadow-md ${statusClass}`}>
+    <Link href={step.href} className={`group flex min-h-44 flex-col rounded-lg border p-4 transition-colors hover:border-primary ${statusClass}`}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-muted-foreground">STEP {index}</span>
-        <span className="inline-flex items-center gap-1 text-xs font-semibold text-navy">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-primary">
           <Icon className="h-4 w-4" aria-hidden="true" />
           {statusLabel}
         </span>
       </div>
-      <h3 className="mt-3 font-semibold text-navy">{step.title}</h3>
+      <h3 className="mt-3 font-semibold text-primary">{step.title}</h3>
       <p className="mt-2 flex-1 text-xs leading-5 text-muted-foreground">{step.description}</p>
       <span className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-primary group-hover:underline">
         {step.action}
@@ -315,7 +315,7 @@ function StatCard({
   return (
     <div className={`rounded-lg border p-4 ${cls}`}>
       <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-1 text-xl font-bold tabular-nums text-navy">{value}</p>
+      <p className="mt-1 text-xl font-bold tabular-nums text-primary">{value}</p>
     </div>
   );
 }

@@ -151,7 +151,7 @@ describe("DBロールの分離(アプリ通常ロール / バッチ・移行ロ�
 describe("RLSの網羅(全テナント表・旧表)", () => {
   it("すべてのテーブルでRLSが有効で、ポリシーを持つ。テナント表は companyId が NOT NULL・空文字不可・変更不可で、先頭に companyId を持つ索引がある", async () => {
     const tables = await tenantTables();
-    expect(tables.length).toBe(24);
+    expect(tables.length).toBe(28); // 業務25 + 契約・課金2 + 個人情報1(employee_private_profiles)(billing_accounts / billing_checkout_sessions)
     await withClient("admin", async (c) => {
       const all = await c.query(
         `SELECT n.nspname AS schema, c.relname AS name, c.relrowsecurity AS rls,
@@ -159,7 +159,7 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relname <> '_prisma_migrations'`
       );
-      expect(all.rows.length).toBe(24 + 1 + 7); // テナント表24 + companies + legacy 7
+      expect(all.rows.length).toBe(28 + 1 + 7); // テナント表28 + companies + legacy 7
       for (const r of all.rows) {
         expect(r.rls, `${r.schema}.${r.name} のRLS`).toBe(true);
         expect(r.policies, `${r.schema}.${r.name} のポリシー`).toBeGreaterThanOrEqual(1);
@@ -198,7 +198,7 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
            AND (SELECT count(*) FROM unnest(conkey) k JOIN pg_attribute a ON a.attrelid = conrelid AND a.attnum = k WHERE a.attname = 'companyId') = 1
            AND array_length(conkey, 1) = 2`
       );
-      expect(fk.rows.length).toBe(28);
+      expect(fk.rows.length).toBe(31); // 28 + store_staffing_requirements(storeId, companyId) + billing_checkout_sessions(userId, companyId) + employee_private_profiles(employeeId, companyId)
       const trg = await c.query(`SELECT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'trg_same_company_refs'`);
       expect(trg.rows.map((r) => r.t).sort()).toEqual(
         ["attendance_closes", "attendance_corrections", "audit_logs", "deduction_decisions", "holiday_dates", "monthly_overtime_inputs", "pay_rules", "payroll_outputs", "payroll_run_lines", "payroll_runs", "shift_change_logs", "shift_publications"].sort()

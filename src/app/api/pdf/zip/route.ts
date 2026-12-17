@@ -59,7 +59,7 @@ export async function POST(request: NextRequest) {
     detail: `targetMonth=${targetMonth} count=${records.length}`,
   });
 
-  const zipFileName = `THE_MOR_給与明細_${formatMonth(targetMonth)}.zip`;
+  const zipFileName = `TALMO_給与明細_${formatMonth(targetMonth)}.zip`;
 
   return new NextResponse(new Uint8Array(zipBuffer), {
     status: 200,

@@ -21,10 +21,29 @@ export const BATCH_ROLE = "talmo_batch";
 
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
+  "store_staffing_requirements",
   "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs",
   "time_events", "attendance_corrections", "attendance_closes", "attendance_records",
   "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions",
   "payroll_runs", "payroll_run_lines", "payroll_outputs", "audit_logs",
+  // 契約・課金(Stripe)。アプリ通常ロールは自法人のSELECTだけ(書込は app_billing の関数だけ)。他のテナント表と同じ名前のポリシーを持つ
+  "billing_accounts", "billing_checkout_sessions",
+  // 本人の個人情報・振込口座(暗号化済み)。アプリは本人/給与担当の行だけ読め、本人だけが書ける。バッチには権限もポリシーもない
+  "employee_private_profiles",
+] as const;
+/** 個人情報の表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=self_insert / UPDATE=self_update。batch用なし。DELETEなし) */
+export const PRIVATE_PROFILE_TABLE = "employee_private_profiles";
+/** 契約・課金の法人所有表。アプリ通常ロールには SELECT だけを与える(INSERT/UPDATE/DELETE 権限なし。ポリシーも SELECT のみ) */
+export const BILLING_TABLES = ["billing_accounts", "billing_checkout_sessions"] as const;
+/** 法人を持たない処理済みWebhookイベントの台帳(app_billing)。アプリ・バッチのどちらにも表の権限を与えない */
+export const BILLING_LEDGER = "app_billing.webhook_events";
+/** app_billing の関数(アプリ通常ロールだけが実行できる。バッチ・PUBLICには実行権限なし) */
+export const BILLING_FUNCTIONS = [
+  "app_billing.begin_checkout(text)",
+  "app_billing.attach_checkout(text,text)",
+  "app_billing.fail_checkout(text)",
+  "app_billing.is_entitled()",
+  "app_billing.apply_event(text,text,timestamp with time zone,text,text,text,text,text,text,text,timestamp with time zone,boolean,integer)",
 ] as const;
 /** 外部キーの親から子の順(読込もこの順) */
 export const LEGACY_TABLES = [
@@ -201,7 +220,18 @@ export interface Inspection {
 }
 
 const ROLE_COLS = "rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls";
-const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard"];
+const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_billing"];
+
+/**
+ * baseline(20261216000100)と 20261216000200 の tenant_secret 以外で、migration が新しく作る表。
+ * 追補(upgradeable)で DBの履歴が先頭一致のとき、未適用のmigrationが作る表は「まだ無くて正しい」ので期待から外す。
+ * 表を追加するmigrationを足したら、ここにも書く(tests/talmo/managed-bootstrap.test.ts が migration の CREATE TABLE と突き合わせる)。
+ */
+export const RELATIONS_ADDED_BY: Record<string, string[]> = {
+  "20261217000100_weekday_time_staffing_requirements": ["public.store_staffing_requirements"],
+  "20261217000300_employee_private_profile": ["public.employee_private_profiles"],
+  "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
+};
 
 export function expectedRelations(): string[] {
   return [
@@ -209,6 +239,7 @@ export function expectedRelations(): string[] {
     "public._prisma_migrations",
     ...LEGACY_TABLES.map((t) => `legacy.${t}`),
     "app_private.tenant_secret",
+    BILLING_LEDGER,
   ].sort();
 }
 
@@ -265,9 +296,6 @@ export async function inspectTarget(c: Client, migrations: RepoMigration[]): Pro
   if (rels.length === 0 && schemas.length === 0) {
     state = "pristine";
   } else {
-    const want = expectedRelations();
-    const extra = rels.filter((r) => !want.includes(r));
-    const missing = want.filter((r) => !rels.includes(r));
     const names = migrations.map((m) => m.name);
     const histOk =
       !!history &&
@@ -279,6 +307,12 @@ export async function inspectTarget(c: Client, migrations: RepoMigration[]): Pro
       history.length > 0 &&
       history.length < migrations.length &&
       history.every((h, i) => h.migration_name === names[i] && h.checksum === migrations[i].checksum && h.finished && !h.rolledBack);
+    // 追補のときは、未適用のmigrationだけが作る表を期待から外す。それ以外の表の過不足は従来どおり停止する
+    const pendingNames = prefixOk ? names.slice(history!.length) : [];
+    const notYet = new Set(pendingNames.flatMap((n) => RELATIONS_ADDED_BY[n] ?? []));
+    const want = expectedRelations().filter((r) => !notYet.has(r));
+    const extra = rels.filter((r) => !want.includes(r));
+    const missing = want.filter((r) => !rels.includes(r));
     if (extra.length === 0 && missing.length === 0 && histOk) state = "migrated";
     else if (extra.length === 0 && missing.length === 0 && prefixOk) {
       state = "upgradeable";
@@ -369,14 +403,14 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
   {
     const rels = await q(
       `SELECT n.nspname || '.' || c.relname AS rel, pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy','app_private','app_auth','app_guard') ORDER BY 1`,
+       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy','app_private','app_auth','app_guard','app_billing') ORDER BY 1`,
     );
     const names = rels.map((r) => r.rel as string).sort();
     checks.push(cmp("tables", JSON.stringify(names) === JSON.stringify(expectedRelations()), `${names.length}表が期待どおり`, "表の構成が期待と一致しません"));
     const wrongOwner = rels.filter((r) => r.owner !== me).length;
     checks.push(cmp("table-ownership", wrongOwner === 0, `全${rels.length}表の所有者は管理ロール(${me})`, `${wrongOwner}表の所有者が管理ロールではありません`));
     const procs = await q(
-      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private') AND pg_get_userbyid(p.proowner) <> current_user`,
+      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private','app_billing') AND pg_get_userbyid(p.proowner) <> current_user`,
     );
     checks.push(cmp("function-ownership", procs[0].n === 0, "補助スキーマの関数の所有者は管理ロール", `${procs[0].n}個の関数の所有者が管理ロールではありません`));
     const owned = await q(
@@ -418,7 +452,15 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
        FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace ORDER BY 1, 2`,
     );
     const expected: Array<[string, string, string]> = [];
-    for (const t of TENANT_TABLES) expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
+    for (const t of TENANT_TABLES) {
+      if (t === PRIVATE_PROFILE_TABLE) continue;
+      expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
+    }
+    expected.push(
+      [`public.${PRIVATE_PROFILE_TABLE}`, "tenant_isolation", APP_ROLE],
+      [`public.${PRIVATE_PROFILE_TABLE}`, "self_insert", APP_ROLE],
+      [`public.${PRIVATE_PROFILE_TABLE}`, "self_update", APP_ROLE],
+    );;
     expected.push(["public.companies", "tenant_isolation", APP_ROLE], ["public.companies", "tenant_isolation_batch", BATCH_ROLE]);
     for (const t of LEGACY_TABLES) expected.push([`legacy.${t}`, "legacy_only_outside_tenant", APP_ROLE], [`legacy.${t}`, "legacy_batch_outside_tenant", BATCH_ROLE]);
     const got = pol.map((p) => `${p.rel}|${p.polname}|${normalizePgTextArray(p.roles).join(",")}`).sort();
@@ -427,6 +469,8 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     checks.push(cmp("rls-no-public-policy", pol.every((p) => !p.pub), "PUBLIC向けのポリシーなし", "PUBLIC向けのポリシーがあります"));
     const companies = pol.filter((p) => p.rel === "public.companies").every((p) => p.polcmd === "r");
     checks.push(cmp("rls-companies-select-only", companies, "companiesのポリシーはSELECTのみ", "companiesに書込ポリシーがあります"));
+    const billingApp = pol.filter((p) => (BILLING_TABLES as readonly string[]).includes(String(p.rel).replace("public.", "")) && normalizePgTextArray(p.roles).join(",") === APP_ROLE);
+    checks.push(cmp("rls-billing-app-select-only", billingApp.length === BILLING_TABLES.length && billingApp.every((p) => p.polcmd === "r"), "契約・課金表のアプリ用ポリシーはSELECTのみ", "契約・課金表のアプリ用ポリシーがSELECTのみではありません"));
   }
 
   // 5. 権限(最小権限・DDL不可・バイパス不可)
@@ -446,9 +490,40 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     assertions.push(
       ["app: migration_history を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.migration_history()', 'EXECUTE')`, false],
       ["batch: migration_history を実行可(読み取り専用の履歴確認)", `has_function_privilege('${BATCH_ROLE}', 'app_auth.migration_history()', 'EXECUTE')`, true],
+      ["app: user_proof を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.user_proof(text,text)', 'EXECUTE')`, false],
+      ["batch: user_proof を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.user_proof(text,text)', 'EXECUTE')`, false],
+      ["app: current_user_id を実行可", `has_function_privilege('${APP_ROLE}', 'app_auth.current_user_id()', 'EXECUTE')`, true],
+      ["batch: current_user_id を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.current_user_id()', 'EXECUTE')`, false],
       ["app: enter_tenant_system を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.enter_tenant_system(text)', 'EXECUTE')`, false],
       ["batch: enter_tenant_system を実行可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.enter_tenant_system(text)', 'EXECUTE')`, true],
       ["app: 監査ログは追記のみ", `has_table_privilege('${APP_ROLE}', 'public.audit_logs', 'UPDATE,DELETE')`, false],
+    );
+    // 契約・課金: アプリは自法人のSELECTだけ。台帳には誰も直接触れない。関数はアプリだけが実行できる
+    for (const t of BILLING_TABLES) {
+      assertions.push(
+        [`app: ${t} はSELECTのみ`, `has_table_privilege('${APP_ROLE}', 'public.${t}', 'SELECT') AND NOT has_table_privilege('${APP_ROLE}', 'public.${t}', 'INSERT,UPDATE,DELETE')`, true],
+      );
+    }
+    for (const r of [APP_ROLE, BATCH_ROLE]) {
+      assertions.push(
+        [`${r}: 台帳 webhook_events に直接触れない`, `has_table_privilege('${r}', '${BILLING_LEDGER}', 'SELECT,INSERT,UPDATE,DELETE')`, false],
+        [`${r}: 台帳に触れる列の権限もない`, `has_any_column_privilege('${r}', '${BILLING_LEDGER}', 'SELECT,INSERT,UPDATE')`, false],
+      );
+    }
+    // 個人情報: アプリは SELECT/INSERT/UPDATE だけ(DELETEなし)。バッチは何も触れない
+    assertions.push(
+      [`app: ${PRIVATE_PROFILE_TABLE} は SELECT/INSERT/UPDATE のみ`, `has_table_privilege('${APP_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'SELECT,INSERT,UPDATE') AND NOT has_table_privilege('${APP_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'DELETE')`, true],
+      [`batch: ${PRIVATE_PROFILE_TABLE} に触れない`, `has_any_column_privilege('${BATCH_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'SELECT,INSERT,UPDATE') OR has_table_privilege('${BATCH_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'DELETE')`, false],
+    );
+    for (const f of BILLING_FUNCTIONS) {
+      assertions.push(
+        [`app: ${f} を実行可`, `has_function_privilege('${APP_ROLE}', '${f}', 'EXECUTE')`, true],
+        [`batch: ${f} を実行不可`, `has_function_privilege('${BATCH_ROLE}', '${f}', 'EXECUTE')`, false],
+      );
+    }
+    assertions.push(
+      ["batch: app_billing スキーマを使えない", `has_schema_privilege('${BATCH_ROLE}', 'app_billing', 'USAGE')`, false],
+      ["app: app_billing に CREATE 不可", `has_schema_privilege('${APP_ROLE}', 'app_billing', 'CREATE')`, false],
     );
     const failed: string[] = [];
     for (const [label, expr, want] of assertions) {
@@ -462,6 +537,23 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
        WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy') AND has_table_privilege(r.rolname, c.oid, p.priv)`,
     );
     checks.push(cmp("no-truncate-references-trigger", bad[0].n === 0, "どの表にも TRUNCATE / REFERENCES / TRIGGER 権限なし", `${bad[0].n}件の権限が過剰です`));
+  }
+
+  // 5b. app_billing の関数: PUBLICに実行権限なし、SECURITY DEFINER は search_path 固定(is_entitled だけは呼び出し側の権限=INVOKER)
+  {
+    const fns = await q(
+      `SELECT p.oid::regprocedure::text AS sig, p.prosecdef AS definer, coalesce(p.proconfig, '{}') AS cfg,
+              EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x WHERE x.grantee = 0) AS public_exec
+       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_billing' ORDER BY 1`,
+    );
+    const bad: string[] = [];
+    for (const f of fns) {
+      const cfg = normalizePgTextArray(f.cfg);
+      if (f.public_exec) bad.push(`${f.sig}: PUBLICが実行できる`);
+      if (!cfg.includes("search_path=pg_catalog")) bad.push(`${f.sig}: search_path が固定されていない`);
+      if (String(f.sig).startsWith("app_billing.is_entitled") ? f.definer : !f.definer) bad.push(`${f.sig}: SECURITY ${f.definer ? "DEFINER" : "INVOKER"} が想定と違う`);
+    }
+    checks.push(cmp("app-billing-functions", fns.length === BILLING_FUNCTIONS.length && bad.length === 0, `app_billing の関数${fns.length}個: PUBLIC実行なし・search_path固定`, `app_billing の関数が期待と一致しません(${fns.length}個): ${bad.join(" / ")}`));
   }
 
   // 6. ロール本人としての接続試験
@@ -488,7 +580,8 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
 
       // 法人コンテキストが無ければ、テナント表は0行(バイパスしていないこと)
       let visible = 0;
-      for (const t of PUBLIC_TABLES) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
+      // バッチには個人情報の表の権限を与えていない(読めない)ので、その表は数えない。権限が無いこと自体は 5. で検査する
+      for (const t of PUBLIC_TABLES) if (!(name === BATCH_ROLE && t === PRIVATE_PROFILE_TABLE)) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
       checks.push(cmp(`rls-fail-closed:${name}`, visible === 0, "法人コンテキスト無しではテナント表が0行", `法人コンテキスト無しで${visible}行が見えます`));
 
       if (name === BATCH_ROLE) {

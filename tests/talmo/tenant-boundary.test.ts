@@ -355,13 +355,25 @@ describe("旧admin APIとTALMO APIの境界", () => {
     });
 
   it("旧APIの route.ts は全て requireApiAdmin で旧管理者だけに限定(認証系・TALMOを除く)", () => {
-    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`));
+    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`) && !/api\/(billing|stripe|health)\//.test(f));
     expect(routes.length).toBeGreaterThanOrEqual(14);
     for (const f of routes) {
       const src = read(f);
       expect(src, `${f} が requireApiAdmin を呼ぶ`).toMatch(/await requireApiAdmin\(\)/);
       expect(src, `${f} がTALMOのActor/サービスを使わない`).not.toMatch(/lib\/talmo/);
     }
+  });
+
+  it("課金・Webhook・ヘルスのAPIは旧管理者の認可を使わない(課金は給与担当のActor、Webhookは署名、ヘルスは非機密)", () => {
+    const billing = walk("src/app/api/billing").filter((f) => f.endsWith("route.ts"));
+    expect(billing.length).toBeGreaterThanOrEqual(3);
+    for (const f of billing) {
+      const src = read(f);
+      expect(src, f).toContain("withActor(");
+      expect(src, f).not.toContain("requireApiAdmin");
+      expect(src, f).not.toMatch(/searchParams\.get\(["']companyId["']\)|body\??\.companyId/);
+    }
+    expect(read("src/app/api/stripe/webhook/route.ts")).toContain("handleWebhook");
   });
 
   it("TALMO API は旧管理者の認可を使わず、必ずDBから引いたActorで処理する", () => {

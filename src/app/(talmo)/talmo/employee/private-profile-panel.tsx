@@ -1,0 +1,185 @@
+"use client";
+
+/**
+ * 従業員本人: 個人情報・振込口座。
+ * - 保存済みの口座番号は画面にも通信にも載らない(末尾4桁と「登録済み」だけ)。変更するときだけ新しい番号を入力する。
+ * - 入力内容は localStorage / sessionStorage / URL に残さない(この画面の状態だけ)。
+ * - マイナンバー・扶養家族・控除証明書の入力欄は作らない。
+ */
+import { useCallback, useEffect, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
+import { type ApiOutcome, Field, Section, StateBadge, StatusLine, api, selectCls, useAction } from "../kit";
+
+type Fields = {
+  name: string; nameKana: string; birthDate: string;
+  postalCode: string; prefecture: string; city: string; street: string; building: string;
+  currentSameAsResident: boolean;
+  currentPostalCode: string; currentPrefecture: string; currentCity: string; currentStreet: string; currentBuilding: string;
+  lineName: string; stationName: string; phone: string; email: string;
+  bankCode: string; bankName: string; branchCode: string; branchName: string; accountType: "" | "ordinary" | "checking"; accountHolderKana: string;
+};
+type View = Fields & { bankAccountLast4: string; bankAccountConfigured: boolean };
+type GetRes = { exists: boolean; version: number; profile: View | null; updatedAt: string | null; complete: boolean; missing: string[] };
+type SaveRes = { saved: boolean; version: number; complete: boolean; missing: string[]; bankAccountConfigured: boolean; bankAccountLast4: string };
+
+const EMPTY: Fields = {
+  name: "", nameKana: "", birthDate: "", postalCode: "", prefecture: "", city: "", street: "", building: "",
+  currentSameAsResident: true, currentPostalCode: "", currentPrefecture: "", currentCity: "", currentStreet: "", currentBuilding: "",
+  lineName: "", stationName: "", phone: "", email: "", bankCode: "", bankName: "", branchCode: "", branchName: "", accountType: "", accountHolderKana: "",
+};
+
+export function PrivateProfilePanel() {
+  const [f, setF] = useState<Fields>(EMPTY);
+  const [account, setAccount] = useState(""); // 新しい口座番号の入力だけ。既存の値は持たない
+  const [version, setVersion] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const [missing, setMissing] = useState<string[]>([]);
+  const [complete, setComplete] = useState(false);
+  const [bank, setBank] = useState<{ configured: boolean; last4: string }>({ configured: false, last4: "" });
+  const act = useAction();
+
+  const apply = useCallback((r: ApiOutcome<GetRes>) => {
+    if (!r.ok) {
+      act.setPhase("error");
+      act.setMessage(`失敗: ${r.error}`);
+      return;
+    }
+    setVersion(r.data.version);
+    setMissing(r.data.missing);
+    setComplete(r.data.complete);
+    if (r.data.profile) {
+      const { bankAccountConfigured, bankAccountLast4, ...rest } = r.data.profile;
+      setF(rest);
+      setBank({ configured: bankAccountConfigured, last4: bankAccountLast4 });
+    }
+    setLoaded(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const load = useCallback(() => api<GetRes>("employee/private-profile").then(apply), [apply]);
+  useEffect(() => {
+    void api<GetRes>("employee/private-profile").then(apply);
+  }, [apply]);
+
+  const set = (patch: Partial<Fields>) => {
+    setF((cur) => ({ ...cur, ...patch }));
+    act.markUnsaved();
+  };
+  const text = (key: keyof Fields) => ({
+    value: f[key] as string,
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => set({ [key]: e.target.value } as Partial<Fields>),
+  });
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const r = await act.run(() => api<SaveRes>("employee/private-profile", { method: "POST", body: { ...f, accountNumber: account, expectedVersion: version } }));
+    if (r.ok) {
+      setVersion(r.data.version);
+      setMissing(r.data.missing);
+      setComplete(r.data.complete);
+      setBank({ configured: r.data.bankAccountConfigured, last4: r.data.bankAccountLast4 });
+      setAccount(""); // 入力した口座番号を画面に残さない
+    } else if (r.status === 409) {
+      // 他の端末で更新された。入力中の内容は残したまま、最新の版だけ読み直させる
+      act.setMessage(`失敗: ${r.error}`);
+    }
+  }
+
+  if (!loaded) return act.phase === "error" ? <StatusLine phase={act.phase} message={act.message} /> : <p className="text-sm">読み込み中…</p>;
+
+  return (
+    <form onSubmit={save} className="flex flex-col gap-6" autoComplete="off">
+      <Section title="入力状況">
+        <div className="flex flex-wrap items-center gap-2">
+          {complete ? <StateBadge kind="ok">すべて入力済み</StateBadge> : <StateBadge kind="warn">未入力の項目があります</StateBadge>}
+          {version > 0 && <StateBadge kind="done">保存済み</StateBadge>}
+        </div>
+        {missing.length > 0 && (
+          <p className="mt-2 text-sm text-warn-text">未入力: {missing.join("、")}</p>
+        )}
+        <p className="mt-2 text-xs text-muted-foreground">
+          入力した内容は暗号化して保存され、本人と給与担当者だけが扱います(店長には表示されません)。マイナンバーはこの画面では入力しません。
+        </p>
+      </Section>
+
+      <Section title="本人情報">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="氏名(漢字)" htmlFor="pp-name"><Input id="pp-name" maxLength={60} autoComplete="name" {...text("name")} /></Field>
+          <Field label="氏名(カナ・全角)" htmlFor="pp-kana"><Input id="pp-kana" maxLength={60} {...text("nameKana")} /></Field>
+          <Field label="生年月日" htmlFor="pp-birth"><Input id="pp-birth" type="date" max="9999-12-31" {...text("birthDate")} /></Field>
+        </div>
+      </Section>
+
+      <Section title="住民票の住所">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="郵便番号(7桁)" htmlFor="pp-zip"><Input id="pp-zip" inputMode="numeric" maxLength={8} placeholder="1234567" {...text("postalCode")} /></Field>
+          <Field label="都道府県" htmlFor="pp-pref"><Input id="pp-pref" maxLength={10} placeholder="東京都" {...text("prefecture")} /></Field>
+          <Field label="市区町村" htmlFor="pp-city"><Input id="pp-city" maxLength={60} {...text("city")} /></Field>
+          <Field label="町名・番地" htmlFor="pp-street"><Input id="pp-street" maxLength={100} {...text("street")} /></Field>
+          <Field label="建物名・部屋番号(任意)" htmlFor="pp-bldg" className="sm:col-span-2"><Input id="pp-bldg" maxLength={100} {...text("building")} /></Field>
+        </div>
+      </Section>
+
+      <Section title="現住所">
+        <label className="flex min-h-10 items-center gap-2 text-sm">
+          <Checkbox checked={f.currentSameAsResident} onCheckedChange={(v) => set({ currentSameAsResident: v === true })} aria-label="現住所は住民票の住所と同じ" />
+          現住所は住民票の住所と同じ
+        </label>
+        {!f.currentSameAsResident && (
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="郵便番号(7桁)" htmlFor="pp-czip"><Input id="pp-czip" inputMode="numeric" maxLength={8} {...text("currentPostalCode")} /></Field>
+            <Field label="都道府県" htmlFor="pp-cpref"><Input id="pp-cpref" maxLength={10} {...text("currentPrefecture")} /></Field>
+            <Field label="市区町村" htmlFor="pp-ccity"><Input id="pp-ccity" maxLength={60} {...text("currentCity")} /></Field>
+            <Field label="町名・番地" htmlFor="pp-cstreet"><Input id="pp-cstreet" maxLength={100} {...text("currentStreet")} /></Field>
+            <Field label="建物名・部屋番号(任意)" htmlFor="pp-cbldg" className="sm:col-span-2"><Input id="pp-cbldg" maxLength={100} {...text("currentBuilding")} /></Field>
+          </div>
+        )}
+      </Section>
+
+      <Section title="最寄駅・連絡先">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="路線名(任意)" htmlFor="pp-line"><Input id="pp-line" maxLength={60} {...text("lineName")} /></Field>
+          <Field label="最寄駅" htmlFor="pp-station"><Input id="pp-station" maxLength={60} {...text("stationName")} /></Field>
+          <Field label="電話番号" htmlFor="pp-phone"><Input id="pp-phone" type="tel" inputMode="tel" maxLength={14} autoComplete="tel" {...text("phone")} /></Field>
+          <Field label="個人メールアドレス" htmlFor="pp-mail"><Input id="pp-mail" type="email" maxLength={254} autoComplete="email" {...text("email")} /></Field>
+        </div>
+      </Section>
+
+      <Section title="振込口座">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="金融機関コード(4桁)" htmlFor="pp-bcode"><Input id="pp-bcode" inputMode="numeric" maxLength={4} placeholder="0001" {...text("bankCode")} /></Field>
+          <Field label="金融機関名" htmlFor="pp-bname"><Input id="pp-bname" maxLength={60} {...text("bankName")} /></Field>
+          <Field label="支店コード(3桁)" htmlFor="pp-brcode"><Input id="pp-brcode" inputMode="numeric" maxLength={3} placeholder="001" {...text("branchCode")} /></Field>
+          <Field label="支店名" htmlFor="pp-brname"><Input id="pp-brname" maxLength={60} {...text("branchName")} /></Field>
+          <Field label="口座種別" htmlFor="pp-type">
+            <select id="pp-type" className={selectCls} value={f.accountType} onChange={(e) => set({ accountType: e.target.value as Fields["accountType"] })}>
+              <option value="">選択してください</option>
+              <option value="ordinary">普通</option>
+              <option value="checking">当座</option>
+            </select>
+          </Field>
+          <Field label={bank.configured ? "口座番号(変更する場合のみ入力)" : "口座番号(4〜8桁)"} htmlFor="pp-acct">
+            <Input
+              id="pp-acct" inputMode="numeric" maxLength={8} autoComplete="off" spellCheck={false}
+              placeholder={bank.configured ? `登録済み(末尾 ${bank.last4})` : ""}
+              value={account} onChange={(e) => { setAccount(e.target.value); act.markUnsaved(); }}
+            />
+          </Field>
+          <Field label="口座名義(カナ・全角)" htmlFor="pp-holder" className="sm:col-span-2"><Input id="pp-holder" maxLength={60} {...text("accountHolderKana")} /></Field>
+        </div>
+        <p className="mt-2 text-sm">
+          {bank.configured ? <>口座番号: <span className="font-semibold tabular-nums">登録済み(末尾 {bank.last4})</span></> : <span className="text-warn-text">口座番号: 未登録</span>}
+        </p>
+      </Section>
+
+      <div>
+        <Button type="submit" className="h-12 w-full sm:w-auto" disabled={act.phase === "saving"}>保存する</Button>
+        <StatusLine phase={act.phase} message={act.message} />
+        {act.phase === "error" && version >= 0 && (
+          <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => void load()}>最新の状態を読み込み直す(入力中の内容は破棄されます)</Button>
+        )}
+      </div>
+    </form>
+  );
+}

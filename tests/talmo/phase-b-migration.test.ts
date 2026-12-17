@@ -48,18 +48,50 @@ describe("migration の適用とロールバック(空のDB)", () => {
     const state = async () => {
       const [rls] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relrowsecurity`);
       const [pol] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_policy`);
-      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private')`);
+      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private','app_billing')`);
       const [trg] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_trigger WHERE NOT tgisinternal`);
       const [tbl] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname IN ('public','legacy') AND tablename <> '_prisma_migrations'`);
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
     const applied = await state();
-    expect(applied.tables).toBe(32); // companies + テナント表24 + legacy 7
-    expect(applied.rls).toBe(32);
-    expect(applied.policies).toBe(64); // app用32 + batch用32(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)
-    expect(applied.helperSchemas).toBe(3);
-    expect(applied.triggers).toBe(38); // 法人不変24 + 同法人参照12 + loginId重複2
+    expect(applied.tables).toBe(36); // companies + テナント表28(契約・課金2・個人情報1を含む) + legacy 7。処理済みWebhookの台帳(app_billing)は別スキーマで数えない
+    expect(applied.rls).toBe(36);
+    expect(applied.policies).toBe(73); // app用35 + 個人情報は3つ(SELECT/INSERT/UPDATE。batch用なし)で追加3 + batch用35(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)。契約・課金2表のapp用はSELECTのみ
+    expect(applied.helperSchemas).toBe(4); // app_auth / app_guard / app_private / app_billing
+    expect(applied.triggers).toBe(46); // 法人不変27 + 同法人参照12 + loginId重複2 + 必要人数の時間帯重複禁止1 + 契約・課金の不変条件2 + 個人情報の法人不変・不変条件2
+
+    // ロールバック(6/6): 本人の個人情報の表。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
+    const withoutPrivate = await state();
+    expect(withoutPrivate).toEqual({ rls: 35, policies: 70, helperSchemas: 4, triggers: 44, tables: 35 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname = 'private_profile_guard'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('public.employee_private_profiles') AS t`))[0]).toEqual({ t: null });
+    await exec(adminUrl, sql("prisma/migrations/20261217000300_employee_private_profile/migration.sql"));
+    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
+
+    // ロールバック(5/6): 契約・課金(Stripe)の保存層。最も新しいmigrationなので最初に外す。2回流しても失敗しない(IF EXISTS)
+    await exec(adminUrl, sql("prisma/rollback/20261217000200_billing_stripe.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000200_billing_stripe.down.sql"));
+    const withoutBilling = await state();
+    expect(withoutBilling).toEqual({ rls: 33, policies: 66, helperSchemas: 3, triggers: 40, tables: 33 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_billing' OR p.proname LIKE 'billing\\_%\\_guard'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('app_billing.webhook_events') AS t, to_regclass('public.billing_accounts') AS a, to_regclass('public.billing_checkout_sessions') AS c`))[0]).toEqual({ t: null, a: null, c: null });
+    await exec(adminUrl, sql("prisma/migrations/20261217000200_billing_stripe/migration.sql"));
+    expect(await state()).toEqual(withoutPrivate); // 再適用で、個人情報を外した直前の状態に戻る(個人情報は上で外し済み)
+    await exec(adminUrl, sql("prisma/rollback/20261217000200_billing_stripe.down.sql"));
+
+    // ロールバック(4/5): 曜日・時間帯別の必要人数の表を外す
+    await exec(adminUrl, sql("prisma/rollback/20261217000100_weekday_time_staffing_requirements.down.sql"));
+    const withoutStaffing = await state();
+    expect(withoutStaffing.tables).toBe(32);
+    expect(withoutStaffing.triggers).toBe(38);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname = 'forbid_overlapping_staffing'`)).length).toBe(0);
+    await exec(adminUrl, sql("prisma/migrations/20261217000100_weekday_time_staffing_requirements/migration.sql"));
+    expect(await state()).toEqual(withoutBilling); // 再適用で、課金を外した直前の状態に戻る(課金は上で外し済み)
+    await exec(adminUrl, sql("prisma/rollback/20261217000100_weekday_time_staffing_requirements.down.sql"));
 
     // ロールバック(3/3 → 2/2): batch用ポリシー、続いてRLS・トリガー・関数・権限を外す。表は残る
     await exec(adminUrl, sql("prisma/rollback/20261216000400_phase_b_migration_history_probe.down.sql"));
@@ -72,7 +104,15 @@ describe("migration の適用とロールバック(空のDB)", () => {
     await exec(adminUrl, sql("prisma/migrations/20261216000200_phase_b_rls_roles/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261216000300_phase_b_batch_no_bypass/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261216000400_phase_b_migration_history_probe/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000100_weekday_time_staffing_requirements/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000200_billing_stripe/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000300_employee_private_profile/migration.sql"));
     expect(await state()).toEqual(applied);
+
+    await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
+
+    await exec(adminUrl, sql("prisma/rollback/20261217000200_billing_stripe.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000100_weekday_time_staffing_requirements.down.sql"));
 
     // baselineまで戻す(全データ削除)
     await exec(adminUrl, sql("prisma/rollback/20261216000400_phase_b_migration_history_probe.down.sql"));

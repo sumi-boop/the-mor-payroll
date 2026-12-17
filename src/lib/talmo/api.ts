@@ -6,17 +6,27 @@ import { z } from "zod";
 import { type Actor, type Db, HttpError, requireRole, type TalmoRole } from "./authz";
 import { withTenant } from "./tenantContext";
 import * as shift from "./services/shift";
+import * as staffing from "./services/staffing";
 import * as punch from "./services/punch";
 import * as att from "./services/attendance";
 import * as pay from "./services/payroll";
 import * as out from "./services/outputs";
+import * as profile from "./services/privateProfile";
+import { saveProfileInput } from "./privateProfile";
+import { checkRateLimit } from "./rateLimit";
 
 export type ApiResult =
   | { kind: "json"; data: unknown }
   | { kind: "binary"; body: Buffer; contentType: string; fileName: string };
 
 type Ctx = { db: Db; actor: Actor; query: URLSearchParams; body: unknown };
-type Route = { roles: TalmoRole[]; schema?: z.ZodType; handler: (ctx: Ctx, input: never) => Promise<ApiResult | unknown> };
+type Route = {
+  roles: TalmoRole[];
+  schema?: z.ZodType;
+  /** 個人情報API: 利用者ごとの1分あたりの上限と、入力の不備を項目名つきで返すか */
+  limit?: number;
+  detailedErrors?: boolean;
+  handler: (ctx: Ctx, input: never) => Promise<ApiResult | unknown> };
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
@@ -30,6 +40,16 @@ function route<S extends z.ZodType>(
   handler: (ctx: Ctx, input: z.infer<S>) => Promise<unknown>
 ): Route {
   return { roles, schema: schema ?? undefined, handler: handler as Route["handler"] };
+}
+
+/** 個人情報APIの設定(レート制限つき。入力の不備は値を含めず項目名と案内文だけ返す) */
+function sensitive<S extends z.ZodType>(
+  roles: TalmoRole[],
+  schema: S | null,
+  limit: number,
+  handler: (ctx: Ctx, input: z.infer<S>) => Promise<unknown>
+): Route {
+  return { ...route(roles, schema, handler), limit, detailedErrors: true };
 }
 
 const q = (ctx: Ctx, key: string) => ctx.query.get(key) ?? "";
@@ -96,6 +116,33 @@ export const ROUTES: Record<string, Route> = {
   ),
   "POST manager/close": route(["manager"], z.object({ storeId: id, periodStart: date, periodEnd: date }), ({ db, actor }, input) => att.closeAttendance(db, actor, input)),
 
+  // ---- 本人情報・振込口座・年末調整基礎情報(本人=自分の1件 / 給与担当=自法人。店長は給与担当のルートを呼べない) ----
+  "GET employee/private-profile": sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfile(db, actor)),
+  "POST employee/private-profile": sensitive(["employee", "manager", "payroll"], saveProfileInput, 20, ({ db, actor }, input) => profile.saveMyProfile(db, actor, input)),
+  "GET payroll/private-profiles": sensitive(["payroll"], null, 60, ({ db, actor }) => profile.listProfiles(db, actor)),
+  // 年末調整用CSV(口座情報なし)。対象の従業員IDは「選択」であり、法人IDではない(法人は常にActorで決まる)
+  "POST payroll/private-profiles/export": sensitive(["payroll"], z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT) }), 10, async ({ db, actor }, input) => ({
+    kind: "binary" as const,
+    ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: false })),
+  })),
+  // 完全な口座番号を含める専用操作。確認の合言葉(confirm)が無ければ実行しない。監査ログは別の操作名
+  "POST payroll/private-profiles/export-with-bank": sensitive(
+    ["payroll"],
+    z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT), confirm: z.literal("INCLUDE_FULL_BANK_ACCOUNT") }),
+    5,
+    async ({ db, actor }, input) => ({ kind: "binary" as const, ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: true })) })
+  ),
+
+  // ---- 曜日・時間帯別の必要人数(店長=担当店舗 / 給与担当=自法人の全店舗)。法人はActorで決め、入力の法人IDは読まない ----
+  "GET staffing/stores": route(["manager", "payroll"], null, ({ db, actor }) => staffing.listStaffingStores(db, actor)),
+  "GET staffing/requirements": route(["manager", "payroll"], null, ({ db, actor, query }) => staffing.getStaffing(db, actor, { storeId: query.get("storeId") ?? "" })),
+  "POST staffing/requirements": route(
+    ["manager", "payroll"],
+    // 各行の形式(曜日・時刻・人数)と重複はサービス側で行番号つきの理由を返す。法人IDなど余計なキーは読み捨てる
+    z.object({ storeId: id, slots: z.array(z.unknown()).max(100) }),
+    ({ db, actor }, input) => staffing.saveStaffing(db, actor, input)
+  ),
+
   // ---- 給与担当 ----
   "GET payroll/setup": route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? "")),
   "POST payroll/pay-term": route(
@@ -141,10 +188,17 @@ export async function dispatch(
   const r = ROUTES[`${method} ${path}`];
   if (!r) throw new HttpError(404, "見つかりません");
   requireRole(actor, ...r.roles);
+  if (r.limit) checkRateLimit(actor.userId, `${method} ${path}`, r.limit);
   let input: unknown = undefined;
   if (r.schema) {
     const parsed = r.schema.safeParse(rawBody);
-    if (!parsed.success) throw new HttpError(400, "入力内容が正しくありません");
+    if (!parsed.success) {
+      // 個人情報APIは、入力値を含まない案内文(自作の検証文言)だけを返す。未知のキー(マイナンバー等)は名前も返さない
+      const issue = parsed.error.issues[0];
+      const known = r.detailedErrors && issue && /[ぁ-んァ-ヶ一-龠]/.test(issue.message) ? issue.message : undefined;
+      if (r.detailedErrors && issue?.code === "unrecognized_keys") throw new HttpError(400, "受け付けられない項目が含まれています");
+      throw new HttpError(400, known ?? "入力内容が正しくありません");
+    }
     input = parsed.data;
   }
   // リクエスト全体を、Actor(DBから引いた本人の法人)の検証済みコンテキストの1トランザクションで実行する。URL・bodyの法人IDは使わない

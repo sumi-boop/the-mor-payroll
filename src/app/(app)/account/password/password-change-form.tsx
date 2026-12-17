@@ -49,7 +49,7 @@ export function PasswordChangeForm() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="rounded-xl border border-border bg-card p-5 shadow-sm sm:p-6">
+    <form onSubmit={handleSubmit} className="rounded-lg border border-border bg-card p-5 sm:p-6">
       {error && (
         <Alert variant="error" className="mb-4">
           <AlertDescription>{error}</AlertDescription>

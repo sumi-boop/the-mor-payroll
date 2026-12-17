@@ -57,6 +57,7 @@
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "server-only": "^0.0.1",
+    "stripe": "23.2.0",
     "tailwind-merge": "^3.6.0",
     "tailwindcss": "^4",
     "tsx": "^4.23.12",

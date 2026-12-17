@@ -183,17 +183,17 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-1 rounded-lg border border-border bg-secondary p-1">
+        <div className="flex gap-4 border-b border-border">
           {(Object.keys(STATUS_FILTER_LABEL) as StatusFilter[]).map((key) => (
             <button
               key={key}
               type="button"
               onClick={() => setStatusFilter(key)}
               className={
-                "rounded-md px-3 py-1.5 text-sm font-medium transition-colors " +
+                "-mb-px border-b-2 px-1 py-1.5 text-sm font-medium transition-colors " +
                 (statusFilter === key
-                  ? "bg-card text-navy shadow-sm"
-                  : "text-muted-foreground hover:text-navy")
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-primary")
               }
             >
               {STATUS_FILTER_LABEL[key]}({filterCounts[key]})
@@ -206,7 +206,7 @@ export function EmployeeManager({ initialEmployees }: { initialEmployees: Employ
         <Table className="min-w-[900px]">
           <TableHeader>
             <TableRow>
-              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-card">氏名</TableHead>
               <TableHead>従業員番号</TableHead>
               <TableHead>在籍状況</TableHead>
               <TableHead>雇用形態</TableHead>

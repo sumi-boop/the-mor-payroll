@@ -16,7 +16,7 @@ export default async function EmployeesPage() {
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h1 className="text-xl font-bold text-navy">従業員マスタ</h1>
+        <h1 className="text-xl font-bold text-primary">従業員マスタ</h1>
         <p className="text-sm text-muted-foreground">
           従業員の基本情報・社会保険加入状況・扶養情報などを管理します。個人番号(マイナンバー)は保存しません。
         </p>

@@ -4,15 +4,26 @@ import { prisma } from "@/lib/db";
 import { getOptionalSession } from "@/lib/auth/dal";
 import { HttpError, loadActor } from "@/lib/talmo/authz";
 import { dispatch } from "@/lib/talmo/api";
+import { isSameOriginRequest } from "@/lib/talmo/csrf";
+import { enforceSubscription } from "@/lib/billing/enforce";
+
+// 個人情報・給与を含む応答は、ブラウザ・CDN・プロキシに保存させない
+const PRIVATE_HEADERS = { "Cache-Control": "no-store, private", "X-Content-Type-Options": "nosniff" } as const;
 
 async function handle(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   try {
+    // 状態を変える要求は同一オリジンだけ(SameSite=Laxに加えた多層防御)
+    if (request.method !== "GET" && !isSameOriginRequest(request.headers)) {
+      return NextResponse.json({ error: "この操作を行う権限がありません" }, { status: 403, headers: PRIVATE_HEADERS });
+    }
     // 認証 → 本人の権限範囲をDBから引く(リクエストの会社ID・店舗IDは使わない)
     const session = await getOptionalSession();
-    if (!session) return NextResponse.json({ error: "認証が必要です" }, { status: 401 });
+    if (!session) return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: PRIVATE_HEADERS });
     const actor = await loadActor(prisma, session.userId);
 
     const { path } = await context.params;
+    // TALMO_ENFORCE_SUBSCRIPTION が false 以外のとき、契約が有効でない法人の業務APIは403(DBの契約状態から判定)
+    await enforceSubscription(prisma, actor, `${request.method} ${path.join("/")}`);
     let body: unknown = undefined;
     if (request.method !== "GET") {
       body = await request.json().catch(() => {
@@ -26,16 +37,16 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
         headers: {
           "Content-Type": result.contentType,
           "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(result.fileName)}`,
-          "Cache-Control": "no-store",
+          ...PRIVATE_HEADERS,
         },
       });
     }
-    return NextResponse.json(result.data, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json(result.data, { headers: PRIVATE_HEADERS });
   } catch (e) {
-    if (e instanceof HttpError) return NextResponse.json({ error: e.message }, { status: e.status });
+    if (e instanceof HttpError) return NextResponse.json({ error: e.message }, { status: e.status, headers: PRIVATE_HEADERS });
     // 例外の中身(給与額・個人情報を含みうる)はログに出さず、種別だけ残す
     console.error("talmo api error:", e instanceof Error ? e.name : "unknown");
-    return NextResponse.json({ error: "処理に失敗しました。時間をおいて再度お試しください" }, { status: 500 });
+    return NextResponse.json({ error: "処理に失敗しました。時間をおいて再度お試しください" }, { status: 500, headers: PRIVATE_HEADERS });
   }
 }
 

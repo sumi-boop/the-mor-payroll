@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { PrivateProfilePanel } from "./private-profile-panel";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, eachDay, hhmm, selectCls, textareaCls, todayJst, useAction, yen } from "../kit";
 
 type PunchStateRes = {
@@ -34,6 +35,7 @@ export function EmployeeApp() {
         { value: "shifts", label: "シフト", content: <ShiftPanel /> },
         { value: "fix", label: "修正申請", content: <CorrectionPanel /> },
         { value: "slips", label: "給与明細", content: <PayslipPanel /> },
+        { value: "private", label: "個人情報・振込口座", content: <PrivateProfilePanel /> },
       ]}
     />
   );

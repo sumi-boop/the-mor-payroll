@@ -19,7 +19,7 @@ export default async function SalariedPayrollPage({
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h1 className="text-xl font-bold text-navy">正社員給与入力</h1>
+        <h1 className="text-xl font-bold text-primary">正社員給与入力</h1>
         <p className="text-sm text-muted-foreground">
           正社員の給与はCSV取込を使わず、ここで直接入力します。基本給・通勤手当・インセンティブは一度入力すると翌月以降も同じ金額を引き継ぎます(変更があった月だけ直してください)。出勤日数は毎月入力してください。
         </p>

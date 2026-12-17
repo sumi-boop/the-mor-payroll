@@ -52,7 +52,7 @@ export function useAction() {
 const PHASE_STYLE: Record<Phase, string> = {
   idle: "hidden",
   unsaved: "border-warn-field-border bg-warn-field text-warn-text",
-  saving: "border-border bg-secondary text-foreground",
+  saving: "border-border bg-card text-foreground",
   saved: "border-result-field-border bg-result-field text-foreground",
   error: "border-error-field-border bg-error-field text-error-text",
 };
@@ -72,9 +72,9 @@ export function StatusLine({ phase, message }: { phase: Phase; message: string }
 }
 
 export const selectCls =
-  "flex h-10 w-full rounded-md border border-input-field-border bg-input-field px-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+  "flex h-10 w-full rounded-md border border-input-field-border bg-input-field px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 export const textareaCls =
-  "flex min-h-20 w-full rounded-md border border-input-field-border bg-input-field px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "flex min-h-20 w-full rounded-md border border-input-field-border bg-input-field px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 export function Field({ label, htmlFor, children, className }: { label: string; htmlFor: string; children: React.ReactNode; className?: string }) {
   return (
@@ -87,8 +87,8 @@ export function Field({ label, htmlFor, children, className }: { label: string; 
 
 export function Section({ title, children, className }: { title: string; children: React.ReactNode; className?: string }) {
   return (
-    <section className={cn("rounded-lg border border-border bg-card p-3 shadow-sm sm:p-4", className)}>
-      <h2 className="mb-2 text-base font-bold text-navy">{title}</h2>
+    <section className={cn("border-t border-border bg-card pt-4 first:border-t-0 first:pt-0", className)}>
+      <h2 className="mb-3 text-base font-bold text-primary">{title}</h2>
       {children}
     </section>
   );
@@ -96,13 +96,13 @@ export function Section({ title, children, className }: { title: string; childre
 
 export function TabShell({ tabs, defaultValue }: { tabs: { value: string; label: string; content: React.ReactNode }[]; defaultValue?: string }) {
   return (
-    <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex flex-col gap-3">
-      <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-1 rounded-lg bg-secondary p-1">
+    <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex flex-col gap-6">
+      <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-border">
         {tabs.map((t) => (
           <Tabs.Trigger
             key={t.value}
             value={t.value}
-            className="min-h-10 min-w-[6.5rem] flex-1 rounded-md px-2 py-2 text-sm font-medium data-[state=active]:bg-card data-[state=active]:text-navy data-[state=active]:shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="-mb-px min-h-10 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {t.label}
           </Tabs.Trigger>

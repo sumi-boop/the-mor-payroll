@@ -241,7 +241,7 @@ export function SalariedPayrollManager({ targetMonth }: { targetMonth: string })
         <Table className="min-w-[900px]">
           <TableHeader>
             <TableRow>
-              <TableHead className="sticky left-0 z-10 bg-secondary">氏名</TableHead>
+              <TableHead className="sticky left-0 z-10 bg-card">氏名</TableHead>
               <TableHead>出勤日数</TableHead>
               <TableHead>基本給</TableHead>
               <TableHead>通勤手当</TableHead>
