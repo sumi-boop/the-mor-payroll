@@ -206,6 +206,64 @@ describe("初期登録(本人確認 → パスワード設定)", () => {
     expect(await A.acceptInvitation(base)).toEqual({ ok: true });
   });
 
+  describe("従業員番号による本人確認(生年月日なし)。架空データ", () => {
+    /** 生年月日なし・従業員番号つきの従業員と、その招待(既存のユーザー経路 A.acceptInvitation で受諾する) */
+    async function numberedInvite(no: string, loginSuffix: string) {
+      const e = await admin.employee.create({ data: { companyId: w.d.companyA.id, name: "番号 花子", nameNormalized: "番号花子", employeeNumber: no } });
+      await admin.employeeStore.create({ data: { companyId: w.d.companyA.id, employeeId: e.id, storeId: w.d.store1.id, kind: "primary" } });
+      const r = await acc.createInvitation(db, w.payA, { employeeId: e.id, role: "employee" });
+      const input = { token: tokenOf(r.linkPath), loginId: `num-${loginSuffix}`, password: PW, confirmPassword: PW, emailNotify: false };
+      return { e, r, input };
+    }
+
+    it("既存形式(半角英数)は従来どおり通る。大文字小文字・前後の空白は無視", async () => {
+      const { e, input } = await numberedInvite("N-001", "a");
+      expect((await A.inspectInvitation(input.token)).verifierKind).toBe("employee_number");
+      expect(await A.acceptInvitation({ ...input, verifier: "  n-001 " })).toEqual({ ok: true });
+      expect(await admin.user.count({ where: { employeeId: e.id } })).toBe(1);
+    });
+
+    it("全角で保存された番号「１」は、半角「1」の入力で通る(従業員レコードは書き換わらない)", async () => {
+      const { e, input } = await numberedInvite("１", "b");
+      expect(await A.acceptInvitation({ ...input, verifier: "1" })).toEqual({ ok: true });
+      expect(await admin.user.count({ where: { employeeId: e.id } })).toBe(1);
+      expect((await admin.employee.findUniqueOrThrow({ where: { id: e.id } })).employeeNumber).toBe("１");
+    });
+
+    it("全角で保存された番号は全角の入力でも通る(アプリ側が半角に正規化する)", async () => {
+      const { input } = await numberedInvite("ＡＢ－１２", "c");
+      expect(await A.acceptInvitation({ ...input, verifier: "ＡＢ－１２" })).toEqual({ ok: true });
+    });
+
+    it("半角で保存された番号は全角の入力でも通る", async () => {
+      const { input } = await numberedInvite("12", "d");
+      expect(await A.acceptInvitation({ ...input, verifier: "１２" })).toEqual({ ok: true });
+    });
+
+    it("異なる番号は拒否し、失敗回数が増え、招待は消費されない。5回でロック(任意の番号は通らない)", async () => {
+      const { e, r, input } = await numberedInvite("１", "e");
+      await rejects(A.acceptInvitation({ ...input, verifier: "2" }), 400);
+      await rejects(A.acceptInvitation({ ...input, verifier: "11" }), 400);
+      await rejects(A.acceptInvitation({ ...input, verifier: "１０" }), 400);
+      await rejects(A.acceptInvitation({ ...input, verifier: "0" }), 400);
+      expect((await admin.accountInvitation.findUniqueOrThrow({ where: { id: r.id } })).failedAttempts).toBe(4);
+      await rejects(A.acceptInvitation({ ...input, verifier: "9" }), 410); // 5回目の失敗でロック
+      await rejects(A.acceptInvitation({ ...input, verifier: "1" }), 410); // 以降は正しい番号でも拒否
+      expect(await admin.user.count({ where: { employeeId: e.id } })).toBe(0);
+    });
+
+    it("DB関数に直接、未正規化の入力を渡しても、別の番号は通らない(全角「１」と「2」)", async () => {
+      const { e, r } = await numberedInvite("１", "f");
+      const h = hashToken(tokenOf(r.linkPath));
+      const call = (verifier: string, n: number) =>
+        acceptInvitationDb(db, { tokenHash: h, now: new Date(), verifier, loginId: `num-direct-${n}`, passwordHash: "$2a$10$dummydummydummydummydu", userId: `num-direct-user-${n}`, emailNotify: false });
+      expect(await call("2", 1)).toBe("verify_failed");
+      expect(await call("", 2)).toBe("verify_failed");
+      expect(await call("１", 3)).toBe("ok"); // DB側も保存値と入力を同じ規則で正規化する
+      expect(await admin.user.count({ where: { employeeId: e.id } })).toBe(1);
+    });
+  });
+
   it("不正な形式のトークンはDBに触れず400", async () => {
     await rejects(A.acceptInvitation({ token: "short", verifier: "x", loginId: "abc", password: PW, confirmPassword: PW, emailNotify: false }), 400);
     expect((await A.inspectInvitation(undefined)).status).toBe("invalid");

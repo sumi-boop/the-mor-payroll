@@ -57,6 +57,20 @@ describe("migration の適用とロールバック(空のDB)", () => {
     const appliedWithVisibility = await state();
     expect(appliedWithVisibility).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 69, tables: 46 }); // 2FA・break-glassの関数専用3表(RLS有効・ポリシーなし)+ トリガー6(users版数1・回復コード1・追記専用1・法人不変3)+ 店舗の公開範囲の変更権限トリガー1
 
+    // 招待の従業員番号の正規化(関数の差し替えのみ。表・ポリシー・トリガーの数は変わらない)。down で 20261217000600 の定義に戻り、再適用で戻る
+    const acceptDef = async () => (await query<{ d: string }>(adminUrl, `SELECT pg_get_functiondef('app_auth.accept_invitation(text,timestamptz,text,text,text,text,boolean)'::regprocedure) AS d`))[0].d;
+    const acceptAcl = async () => (await query<{ a: string }>(adminUrl, `SELECT proacl::text AS a FROM pg_proc WHERE oid = 'app_auth.accept_invitation(text,timestamptz,text,text,text,text,boolean)'::regprocedure`))[0].a;
+    expect(await acceptDef()).toContain("normalize(");
+    const normalizedAcl = await acceptAcl();
+    await exec(adminUrl, sql("prisma/rollback/20261217000850_invitation_employee_number_normalization.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000850_invitation_employee_number_normalization.down.sql"));
+    expect(await acceptDef()).not.toContain("normalize(");
+    expect(await state()).toEqual(appliedWithVisibility);
+    await exec(adminUrl, sql("prisma/migrations/20261217000850_invitation_employee_number_normalization/migration.sql"));
+    expect(await acceptDef()).toContain("normalize(");
+    expect(await acceptAcl()).toBe(normalizedAcl); // EXECUTE の権限は変わらない
+    expect(await state()).toEqual(appliedWithVisibility);
+
     // ロールバック(11/11): 従業員向けシフト公開範囲(列・CHECK・変更権限トリガー)。最も新しいmigrationなので最初に外す。2回流しても失敗しない
     await exec(adminUrl, sql("prisma/rollback/20261217000800_employee_shift_visibility.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000800_employee_shift_visibility.down.sql"));

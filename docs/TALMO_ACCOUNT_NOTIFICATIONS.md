@@ -7,6 +7,7 @@
 |---|---|
 | `20261217000500_notification_outbox` | `shift_periods.submitDeadline`、`notifications`(in-app)、`notification_deliveries`(outbox)、`notification_preferences`、`user_contacts`、schema `app_notify`(enqueue / claim / finish / scan_shift_deadlines / purge ほか) |
 | `20261217000600_account_invitations_password_reset` | `account_invitations`、`password_reset_tokens`、`app_auth` の招待・再設定関数、退職時の利用者無効化トリガー(+既存退職者の無効化) |
+| `20261217000850_invitation_employee_number_normalization` | `app_auth.accept_invitation` の差し替えのみ(従業員番号の照合を、保存値・入力の両側で NFKC → 前後の空白除去 → lower に揃える)。データは変更しない。down: 同名 `.down.sql` |
 
 rollback SQL: `prisma/rollback/` の同名 `.down.sql`(0600 → 0500 の順で適用)。いずれも複合FK `(id, companyId)`・RLS・最小権限(`talmo_batch` には権限なし)。
 
@@ -15,7 +16,7 @@ rollback SQL: `prisma/rollback/` の同名 `.down.sql`(0600 → 0500 の順で�
 - 有効期間: 招待 48時間 / パスワード再設定 30分。単回使用。再発行すると旧リンクは同時に失効。取消可。1人につき有効な招待・再設定は1件(部分一意)。
 - 消費は DB関数内で行ロック(`FOR UPDATE`)→原子的。並行10回の承諾でも成立1回(試験済み)。
 - リンクはURLの **fragment**(`/invite#t=…`, `/reset-password#t=…`)。ページが読み取り後に `history.replaceState` で消し、APIへはPOST本文で送る。クエリ・パスに秘密を載せない。`Referrer-Policy: no-referrer`、`no-store`、`noindex`。
-- 本人確認: 生年月日(なければ従業員番号)。5回失敗で招待が失効(ロック)。登録時にパスワードhash(bcrypt, 既存方式)で `users` を作成し、従業員へ紐付け。
+- 本人確認: 生年月日(なければ従業員番号。全角/半角・大文字小文字・前後の空白は同一視)。5回失敗で招待が失効(ロック)。登録時にパスワードhash(bcrypt, 既存方式)で `users` を作成し、従業員へ紐付け。
 - パスワード方針: 12文字以上・72バイト以下、よく使われる語/連番/繰り返し/ID・氏名を含むものを拒否。文字種は強制しない。
 - 再設定成功時: `passwordHash` が変わる → セッションは `credentialVersion`(hashのSHA-256)で全て失効。他の未使用リンクも失効。セキュリティ通知(in-app+メール。opt-out不可)。
 - 本人申請は同一応答(存在・連絡先・送信可否に依らない、処理時間も揃える)。ユーザーごと 3件/時間(DB)+IP/ID別のメモリ内制限。
