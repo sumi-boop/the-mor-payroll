@@ -60,6 +60,7 @@ export async function createCheckout(db: PrismaClient, actor: Actor, rawPlan: un
   try {
     const terms = `${config.baseUrl}/legal/terms`;
     const privacy = `${config.baseUrl}/legal/privacy`;
+    const commercial = `${config.baseUrl}/legal/commercial-transactions`;
     session = await stripe.checkout.sessions.create(
       {
         mode: "subscription",
@@ -74,7 +75,7 @@ export async function createCheckout(db: PrismaClient, actor: Actor, rawPlan: un
         ...(config.collectConsent
           ? {
               consent_collection: { terms_of_service: "required" },
-              custom_text: { terms_of_service_acceptance: { message: `[利用規約](${terms})と[プライバシーポリシー](${privacy})に同意します。` } },
+              custom_text: { terms_of_service_acceptance: { message: `[利用規約](${terms})、[プライバシーポリシー](${privacy})、[特定商取引法に基づく表示](${commercial})を確認し、自動更新・解約・返金の条件に同意します。` } },
             }
           : {}),
         // payment_method_types は渡さない(動的な支払方法)。無料トライアル・自動税計算(Stripe Tax)・数量変更は使わない

@@ -94,21 +94,14 @@ describe("Stripe SDKの使い方", () => {
 describe("公開ページ・proxy", () => {
   it("料金・成功・キャンセル・規約・プライバシー・ヘルス・Webhook は未ログインで到達できる。業務画面は含めない", () => {
     const proxy = read("src/proxy.ts");
-    for (const p of ["/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/api/health", "/api/stripe/webhook", "/login"]) expect(proxy).toContain(`"${p}"`);
+    for (const p of ["/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/legal/commercial-transactions", "/api/health", "/api/stripe/webhook", "/login"]) expect(proxy).toContain(`"${p}"`);
     expect(proxy).not.toMatch(/PUBLIC_PATHS = \[[^\]]*"\/(talmo|api\/talmo|api\/billing)/);
   });
 
-  it("規約・プライバシーの草案は『05確認用草案・契約には使用しません』を表示し、契約主体・住所・代表者を断定せず、電話は 070-7379-0517 だけ", () => {
-    expect(read("src/app/(public)/legal/draft-banner.tsx")).toContain("05確認用草案・契約には使用しません");
-    for (const f of ["src/app/(public)/legal/terms/page.tsx", "src/app/(public)/legal/privacy/page.tsx"]) {
-      const t = read(f);
-      expect(t, f).toContain("DraftBanner");
-      expect(t, f).toMatch(/確定していません/);
-      expect(t, f).not.toMatch(/株式会社|合同会社|代表取締役|東京都|大阪府|〒/);
-    }
+  it("電話は 070-7379-0517 だけで、公開ページに直書きしない(既存定数を使う)", () => {
     expect(read("src/lib/contact.ts")).toContain("070-7379-0517");
     const phones = new Set<string>();
-    for (const f of walk("src/app/(public)").concat(["src/lib/contact.ts"])) for (const m of read(f).matchAll(/0\d0-\d{4}-\d{4}|0\d{1,3}-\d{2,4}-\d{4}/g)) phones.add(m[0]);
+    for (const f of walk("src/app/(public)").concat(["src/lib/contact.ts", "src/lib/legal/conditions.ts"])) for (const m of read(f).matchAll(/0\d0-\d{4}-\d{4}|0\d{1,3}-\d{2,4}-\d{4}/g)) phones.add(m[0]);
     expect([...phones]).toEqual(["070-7379-0517"]);
   });
 
@@ -124,7 +117,9 @@ describe("公開ページ・proxy", () => {
 
   it("料金ページに税込月額と人数・店舗数の上限を明示し、Price IDや秘密値は出さない", () => {
     const t = read("src/app/(public)/pricing/page.tsx");
-    for (const w of ["7,700円", "25人・3店舗まで", "16,500円", "60人・10店舗まで", "(税込)", "現在は草案です"]) expect(t).toContain(w);
+    const c = read("src/lib/legal/conditions.ts");
+    for (const w of ["7,700円", "people: 25", "stores: 3", "16,500円", "people: 60", "stores: 10"]) expect(c).toContain(w);
+    for (const w of ["PLAN_TERMS", "(税込)"]) expect(t).toContain(w);
     expect(t).not.toMatch(/price_[A-Za-z0-9]|sk_(live|test)|whsec_|STRIPE_/);
   });
 

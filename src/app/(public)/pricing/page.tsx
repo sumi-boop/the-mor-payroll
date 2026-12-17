@@ -1,17 +1,18 @@
 import type { Metadata } from "next";
-import Link from "next/link";
 import { loadBillingConfig } from "@/lib/billing/config";
 import { PLAN_LABEL, PLANS, type Plan } from "@/lib/billing/plans";
+import { PLAN_TERMS } from "@/lib/legal/conditions";
 import { PlanActions } from "./plan-actions";
+import { BillingTerms } from "../legal/billing-terms";
 
 export const metadata: Metadata = { title: "料金 | TALMO" };
 // 環境変数(受付可否)をリクエスト時に読む。ビルド時に固定しない
 export const dynamic = "force-dynamic";
 
-// 税込月額と上限(合意済み)。Price ID等のStripe設定値はここに置かない
+// 税込月額と上限は法務条件(src/lib/legal/conditions.ts)と同一の定数から表示する。Price ID等のStripe設定値はここに置かない
 const PLAN_DETAIL: Record<Plan, { price: string; limit: string }> = {
-  STANDARD: { price: "7,700円", limit: "25人・3店舗まで" },
-  PRO: { price: "16,500円", limit: "60人・10店舗まで" },
+  STANDARD: { price: PLAN_TERMS.STANDARD.price, limit: `${PLAN_TERMS.STANDARD.people}人・${PLAN_TERMS.STANDARD.stores}店舗まで` },
+  PRO: { price: PLAN_TERMS.PRO.price, limit: `${PLAN_TERMS.PRO.people}人・${PLAN_TERMS.PRO.stores}店舗まで` },
 };
 
 export default function PricingPage() {
@@ -40,11 +41,8 @@ export default function PricingPage() {
           </li>
         ))}
       </ul>
+      <BillingTerms />
       <PlanActions accepting={accepting} />
-      <p className="mt-8 text-sm text-muted-foreground">
-        お申込みの前に、<Link href="/legal/terms" className="text-primary underline">利用規約</Link>と
-        <Link href="/legal/privacy" className="text-primary underline">プライバシーポリシー</Link>をご確認ください(現在は草案です)。
-      </p>
     </div>
   );
 }
