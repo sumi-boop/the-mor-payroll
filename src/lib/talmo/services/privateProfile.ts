@@ -16,7 +16,7 @@ const UNAVAILABLE = "この機能は現在ご利用いただけません。管�
 const CONFLICT = "他の端末または別の操作で情報が更新されています。画面を読み込み直してから、もう一度入力してください";
 export const MAX_EXPORT = 500;
 
-function mapCrypto(e: unknown): never {
+export function mapCrypto(e: unknown): never {
   if (e instanceof PiiCryptoError) {
     // 鍵の設定不備は 503、復号不能は 500。どちらも個人情報・鍵・暗号文は出さない
     throw new HttpError(e.kind === "config" ? 503 : 500, e.kind === "config" ? UNAVAILABLE : "情報を読み出せませんでした。管理者へお問い合わせください");

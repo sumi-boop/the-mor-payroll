@@ -95,7 +95,7 @@ async function finalizeAndVerify(employeeId: string, actor: World["emp4"], expec
   const csv = await out.transferCsv(db, w.payA, draft.id);
   const csvRows = csv.body.toString("utf8").replace(/^﻿/, "").trim().split("\r\n").slice(1);
   const mine = csvRows.find((r) => r.includes(line.employeeName));
-  if (line.netPayment > 0) expect(Number(mine!.split('","')[4])).toBe(line.netPayment);
+  if (line.netPayment > 0) expect(Number(mine!.split('","')[10])).toBe(line.netPayment);
   expect(csv.totalAmount).toBe(tl.totalAmount);
 
   // 本人の確定済み明細

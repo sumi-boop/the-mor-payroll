@@ -6,6 +6,8 @@ import type { PayslipData } from "@/lib/pdf/payslipDocument";
 import { payslipFileName, renderPayslipPdf } from "@/lib/pdf/renderPayslip";
 import { summarize } from "./payroll";
 import { tenantDb } from "../tenant";
+import { type BankDetails, accountTypeLabel, maskDigitRuns, maskedBankLabel } from "../privateProfile";
+import { openBank } from "./bank";
 
 type LineRow = Awaited<ReturnType<typeof loadFinalized>>["lines"][number];
 
@@ -113,39 +115,91 @@ async function payslipZipImpl(db: Db, actor: Actor, runId: string) {
 /** CSVセルの無害化(数式として解釈される先頭文字を無効化)と引用 */
 export function csvCell(v: string | number): string {
   let s = String(v);
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (/^[=+\-@\t\r\n]/.test(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
-export function buildTransferRows(run: { id: string; companyId: string; targetMonth: string; version: number; lines: LineRow[] }) {
-  return run.lines
-    .filter((l) => l.payableDelta > 0)
-    .map((l) => ({
+type RunForTransfer = { id: string; companyId: string; targetMonth: string; version: number; bankSnapshotVersion: number; lines: LineRow[] };
+/** 振込の1件。口座は完全な形(bank)か、旧方式の自由記述(legacyText)のどちらか。呼び出し側(CSV)だけが使い、画面へは出さない */
+type TransferRow = {
+  key: string;
+  employeeNumber: string;
+  employeeName: string;
+  amount: number;
+  kind: string;
+  bank: BankDetails | null;
+  legacyText: string;
+};
+
+/**
+ * 振込の行を作る。新方式(bankSnapshotVersion>=1)の版は、確定時の暗号化スナップショットだけが振込先の原本
+ * (明細の bankInfo も、本人の現在の口座も見ない)。スナップショットが無い・復号できない・鍵が無い場合は例外(fail closed)。
+ * 旧方式の確定版だけ、明細の bankInfo(ダミー口座)を読み取り互換として使う。
+ */
+async function transferRows(db: Db, actor: Actor, run: RunForTransfer): Promise<TransferRow[]> {
+  const targets = run.lines.filter((l) => l.payableDelta > 0);
+  const snapshots =
+    run.bankSnapshotVersion >= 1 && targets.length > 0
+      ? new Map((await tenantDb(db, actor).payrollBankSnapshots.forRun(run.id)).map((x) => [x.runLineId, x]))
+      : new Map<string, never>();
+  return targets.map((l) => {
+    let bank: BankDetails | null = null;
+    if (run.bankSnapshotVersion >= 1) {
+      const snap = snapshots.get(l.id);
+      if (!snap || snap.employeeId !== l.employeeId || snap.companyId !== run.companyId) {
+        throw new HttpError(500, "振込先が確定されていないため、出力できません。管理者へお問い合わせください");
+      }
+      bank = openBank(snap);
+    }
+    return {
       // 銀行・会計への再取込で二重計上しないための振込管理キー(版×従業員で固定)
       key: `TALMO-${run.targetMonth}-v${run.version}-${l.employeeId}`,
       employeeNumber: l.employeeNumber ?? "",
       employeeName: l.employeeName,
-      bankInfo: l.bankInfo ?? "",
       amount: l.payableDelta,
       kind: run.version > 1 ? "訂正差額" : "通常",
-    }));
+      bank,
+      legacyText: bank ? "" : (l.bankInfo ?? ""),
+    };
+  });
 }
 
 async function transferListImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await loadFinalized(db, actor.companyId, runId);
-  const rows = buildTransferRows(run);
+  const full = await transferRows(db, actor, run);
+  // 画面へは、口座番号をマスクした表示だけを返す(完全な口座番号・名義・コードは返さない)
+  const rows = full.map(({ bank, legacyText, ...r }) => ({
+    ...r,
+    bankInfo: bank ? maskedBankLabel(bank) : maskDigitRuns(legacyText),
+    bankSource: bank ? ("snapshot" as const) : ("legacy" as const),
+  }));
   const overpaid = run.lines.filter((l) => l.paidBefore > l.netPayment).map((l) => ({ employeeName: l.employeeName, amount: l.paidBefore - l.netPayment }));
+  // 口座を復号して表示した操作は、件数だけを監査ログに残す
+  if (run.bankSnapshotVersion >= 1) await auditLog(db, actor, "payroll_transfer_list_view", "PayrollRun", run.id, `count=${rows.length}`);
   return { runId: run.id, targetMonth: run.targetMonth, version: run.version, payDate: run.payDate, rows, count: rows.length, totalAmount: rows.reduce((s, r) => s + r.amount, 0), overpaid, summary: summarize(run.lines) };
 }
 
+/**
+ * 振込一覧CSV(給与担当のみ)。新方式の版は、確定時のスナップショットから完全な口座番号を含める(唯一の経路)。
+ * 全セルをCSV数式注入対策つきで引用する。出力記録と監査ログは件数・合計・ハッシュだけ(口座は入れない)。
+ */
 async function transferCsvImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await loadFinalized(db, actor.companyId, runId);
-  const rows = buildTransferRows(run);
-  const header = ["振込管理キー", "従業員番号", "氏名", "振込先", "振込額", "区分", "支給日"].map(csvCell).join(",");
-  const body = rows.map((r) => [r.key, r.employeeNumber, r.employeeName, r.bankInfo, r.amount, r.kind, run.payDate].map(csvCell).join(","));
-  const text = "﻿" + [header, ...body].join("\r\n") + "\r\n";
+  const rows = await transferRows(db, actor, run);
+  const snapshot = run.bankSnapshotVersion >= 1;
+  const header = (snapshot
+    ? ["振込管理キー", "従業員番号", "氏名", "金融機関コード", "金融機関名", "支店コード", "支店名", "口座種別", "口座番号", "口座名義カナ", "振込額", "区分", "支給日"]
+    : ["振込管理キー", "従業員番号", "氏名", "振込先", "振込額", "区分", "支給日"]
+  ).map(csvCell).join(",");
+  const body = rows.map((r) =>
+    (r.bank
+      ? [r.key, r.employeeNumber, r.employeeName, r.bank.bankCode, r.bank.bankName, r.bank.branchCode, r.bank.branchName, accountTypeLabel(r.bank.accountType), r.bank.accountNumber, r.bank.accountHolderKana, r.amount, r.kind, run.payDate]
+      : [r.key, r.employeeNumber, r.employeeName, r.legacyText, r.amount, r.kind, run.payDate]
+    ).map(csvCell).join(",")
+  );
+  const text = "\uFEFF" + [header, ...body].join("\r\n") + "\r\n";
   const total = rows.reduce((s, r) => s + r.amount, 0);
   await recordOutput(db, actor, run.id, "transfer_csv", rows.length, total, sha256(text));
   const suffix = run.version > 1 ? `_訂正第${run.version}版` : "";

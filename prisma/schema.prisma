@@ -121,6 +121,7 @@ model Employee {
   corrections        AttendanceCorrection[]
   records            AttendanceRecord[]
   privateProfile     EmployeePrivateProfile?
+  bankSnapshots      PayrollLineBankSnapshot[]
 
   @@unique([id, companyId])
   @@unique([companyId, employeeNumber])
@@ -539,6 +540,10 @@ model PayrollRun {
   finalizedAt   DateTime?
   finalizedById String? // app_guard トリガーが同じ法人か検査する
   rulesJson     String    @default("{}") // 計算に使った規則(週起算日・休日ルール・丸め)の記録
+  // 振込先の保存方式。0=旧(確定時点の Employee.bankInfo の写しを PayrollRunLine.bankInfo へ。移行互換・デモのみ)
+  //                  1=本人の暗号化口座(EmployeePrivateProfile)を確定時に暗号化スナップショット化(PayrollLineBankSnapshot)。新規の版は常に1
+  // DBが、0→1(下書きのみ)以外の変更を拒否する。1の版では PayrollRunLine.bankInfo(平文)を保存できない
+  bankSnapshotVersion Int @default(0)
   createdAt     DateTime  @default(now())
 
   lines   PayrollRunLine[]
@@ -588,15 +593,43 @@ model PayrollRunLine {
   otherDeductionLabel String?
   totalDeduction      Int        @default(0)
   netPayment          Int        @default(0)
-  bankInfo            String? // 確定時点の振込先(ダミー口座のみ)
+  bankInfo            String? // 旧方式(bankSnapshotVersion=0)の振込先の写し(ダミー口座のみ)。新方式の版では常にNULL(DBが強制)。完全な口座は PayrollLineBankSnapshot にだけ暗号化して持つ
+  bankProfileVersion  Int? // この明細が根拠にした本人口座情報(EmployeePrivateProfile.version)。非機微。確定前の再計算との照合(口座変更の検出)に使う
   flagsJson           String     @default("[]") // 要確認コード
   paidBefore          Int        @default(0) // 前の確定版で振込対象にした差引支給額
   payableDelta        Int        @default(0) // この版で新たに振り込む額(訂正版は差額のみ)
 
+  bankSnapshot        PayrollLineBankSnapshot?
+
   @@unique([runId, employeeId])
+  @@unique([id, companyId, runId, employeeId])
   @@index([companyId, runId])
   @@index([companyId, employeeId])
   @@map("payroll_run_lines")
+  @@schema("public")
+}
+
+// 確定版の振込先(暗号化スナップショット)。給与確定の時点の本人口座を、AES-256-GCM(src/lib/talmo/pii.ts)で明細ごとに保存する。
+// 本人があとで口座を変えても確定版は変わらない(追記のみ。UPDATE不可。アプリにDELETE権限なし)。
+// AAD に companyId / employeeId / runLineId / 鍵版 を含むため、別の明細・別の法人へ暗号文をコピーしても復号できない。
+// 読み書きできるのは同法人の給与担当だけ(RLS)。バッチには権限もポリシーもない。平文の口座番号・名義は保存しない。
+model PayrollLineBankSnapshot {
+  id                   String         @id @default(cuid())
+  companyId            String
+  runId                String
+  runLineId            String         @unique
+  employeeId           String
+  runLine              PayrollRunLine @relation(fields: [runLineId, companyId, runId, employeeId], references: [id, companyId, runId, employeeId], onUpdate: Restrict)
+  employee             Employee       @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  encryptedPayload     String
+  keyVersion           Int
+  sourceProfileVersion Int // 根拠にした EmployeePrivateProfile.version(非機微。監査用)
+  createdAt            DateTime       @default(now())
+
+  @@unique([runLineId, companyId, runId, employeeId])
+  @@index([companyId, runId])
+  @@index([employeeId, companyId])
+  @@map("payroll_line_bank_snapshots")
   @@schema("public")
 }
 

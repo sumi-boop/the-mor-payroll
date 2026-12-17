@@ -62,6 +62,31 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
         ),
     },
 
+    /**
+     * 給与の振込先の原本(本人の暗号化口座)。暗号文と版だけを返す(復号は services/bank.ts)。
+     * RLSにより、同法人の給与担当の接続でだけ行が返る(店長・従業員・別法人は0行 = 口座未登録として扱われ、確定できない)。
+     */
+    privateProfiles: {
+      bankSources: (employeeIds: string[]) =>
+        run((tx) =>
+          tx.employeePrivateProfile.findMany({
+            where: { companyId, employeeId: { in: employeeIds } },
+            select: { companyId: true, employeeId: true, encryptedPayload: true, keyVersion: true, version: true },
+          })
+        ),
+    },
+
+    /** 確定版の振込先(暗号化スナップショット)。給与担当の接続でだけ読める(RLS)。復号は services/bank.ts */
+    payrollBankSnapshots: {
+      forRun: (runId: string) =>
+        run((tx) =>
+          tx.payrollLineBankSnapshot.findMany({
+            where: { companyId, runId },
+            select: { companyId: true, employeeId: true, runLineId: true, encryptedPayload: true, keyVersion: true, sourceProfileVersion: true },
+          })
+        ),
+    },
+
     stores: {
       get: (id: string) => run((tx) => tx.store.findFirst({ where: { id, companyId } })),
       listByIds: (ids: string[]) =>

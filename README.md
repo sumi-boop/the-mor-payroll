@@ -126,7 +126,7 @@ npm run dev
 
 値はここにも Git にも書かないでください(実行環境の秘密情報として設定します)。
 
-- `TALMO_PII_ENCRYPTION_KEY_V1`: 32 byte の鍵を base64 にした文字列(例: `openssl rand -base64 32` で生成)。未設定・不正な場合、個人情報の保存・表示は 503 で停止します(fail closed)。
+- `TALMO_PII_ENCRYPTION_KEY_V1`: 32 byte の鍵を base64 にした文字列(例: `openssl rand -base64 32` で生成)。未設定・不正な場合、個人情報の保存・表示は 503 で停止します(fail closed)。給与の計算・確定・振込一覧も、本人の暗号化口座(給与の振込先の唯一の原本)を復号するため同様に 503 で停止します。
 - `TALMO_PII_CURRENT_KEY_VERSION`(任意・既定 1): 新規保存に使う鍵の版。ローテーション時は `TALMO_PII_ENCRYPTION_KEY_V2` を追加して 2 にし、旧版の鍵は残します。
 
 詳細は `docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md` の §14。

@@ -18,7 +18,7 @@ beforeAll(() => {
   process.env.TALMO_PII_ENCRYPTION_KEY_V1 = randomBytes(32).toString("base64"); // 試験専用の使い捨て鍵(実行ごとに生成)
 });
 beforeEach(async () => {
-  w = await freshWorld();
+  w = await freshWorld({ skipBank: true }); // 本人が未登録の状態から始める
   resetRateLimits();
   process.env.TALMO_PII_ENCRYPTION_KEY_V1 ||= randomBytes(32).toString("base64");
 });

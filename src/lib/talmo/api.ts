@@ -171,8 +171,9 @@ export const ROUTES: Record<string, Route> = {
   "GET payroll/run": route(["payroll"], null, ({ db, actor, query }) => pay.getRun(db, actor, query.get("id") ?? "")),
   "POST payroll/compute": route(["payroll"], z.object({ targetMonth: month, payDate: date }), ({ db, actor }, input) => pay.computeDraft(db, actor, input)),
   "POST payroll/finalize": route(["payroll"], z.object({ runId: id }), ({ db, actor }, input) => pay.finalizeRun(db, actor, input)),
-  "GET payroll/transfer-list": route(["payroll"], null, ({ db, actor, query }) => out.transferList(db, actor, query.get("id") ?? "")),
-  "GET payroll/transfer-csv": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) })),
+  // 振込一覧: 確定時の暗号化スナップショットを復号する経路(画面は口座番号をマスク / CSVは完全な口座番号)。給与担当のみ・レート制限つき
+  "GET payroll/transfer-list": sensitive(["payroll"], null, 60, ({ db, actor, query }) => out.transferList(db, actor, query.get("id") ?? "")),
+  "GET payroll/transfer-csv": sensitive(["payroll"], null, 10, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) })),
   "GET payroll/payslip-zip": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipZip(db, actor, query.get("id") ?? "")) })),
   "GET payroll/payslip-pdf": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipPdfByLine(db, actor, query.get("id") ?? "")) })),
 };

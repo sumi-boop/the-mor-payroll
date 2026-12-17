@@ -1,5 +1,6 @@
 import { appPrisma, testPrisma, resetDb, disconnectAll } from "../testDb";
-import { seedDemo, type Demo } from "@/lib/talmo/demoData";
+import { seedDemo, seedDemoBankProfiles, type Demo } from "@/lib/talmo/demoData";
+import { randomBytes } from "node:crypto";
 import { loadActor, type Actor } from "@/lib/talmo/authz";
 import { punch } from "@/lib/talmo/services/punch";
 import { addDays, parseJst } from "@/lib/talmo/time";
@@ -19,9 +20,15 @@ export type World = {
   payA: Actor; payB: Actor;
 };
 
-export async function freshWorld(): Promise<World> {
+/**
+ * 給与の振込先は本人の暗号化口座が唯一の原本なので、試験の既定では全従業員に架空の暗号化口座を登録する。
+ * 鍵は試験専用の使い捨て(実行ごとに生成。既に設定されていればそれを使う)。未登録の試験は skipBank で除く。
+ */
+export async function freshWorld(opts: { skipBank?: boolean } = {}): Promise<World> {
   await resetDb();
+  process.env.TALMO_PII_ENCRYPTION_KEY_V1 ||= randomBytes(32).toString("base64");
   const d = await seedDemo(admin);
+  if (!opts.skipBank) await seedDemoBankProfiles(admin, d);
   const a = (id: string) => loadActor(db, id);
   return {
     d,

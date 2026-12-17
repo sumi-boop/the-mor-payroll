@@ -318,7 +318,7 @@ describe("適用(Render相当: CREATEROLEあり・BYPASSRLSなし)", () => {
     await su(async (c) => {
       const owners = (await c.query(`SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('public','legacy','app_private')`)).rows.map((r) => r.tableowner);
       expect(owners).toEqual([ADMIN_ROLE]);
-      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(73); // 66 + 契約・課金4 + 個人情報3(SELECT/INSERT/UPDATE。batch用なし)
+      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(75); // 66 + 契約・課金4 + 個人情報3(SELECT/INSERT/UPDATE。batch用なし) + 振込先スナップショット2(SELECT/INSERT。batch用なし)
       const hist = (await c.query(`SELECT migration_name FROM _prisma_migrations ORDER BY 1`)).rows.map((r) => r.migration_name);
       expect(hist).toEqual(repoMigrations().map((m) => m.name));
     }, DB);

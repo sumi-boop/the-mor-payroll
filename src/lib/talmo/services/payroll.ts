@@ -8,6 +8,7 @@ import {
   auditLog,
   isUniqueViolation,
   requireRole,
+  serializeOn,
 } from "../authz";
 import { tenantDb } from "../tenant";
 import { withTenant } from "../tenantContext";
@@ -35,6 +36,8 @@ import {
 } from "../payEngine";
 import { MONTH_RE, isValidDate, monthRange, sumByDate, workBreakdown } from "../time";
 import { parseBreaks } from "./attendance";
+import { maskDigitRuns } from "../privateProfile";
+import { type BankStatus, loadBankSources, readBank, resolveBanks, sealBank } from "./bank";
 
 /** 画面・確定版に出す要確認コード。blocking=true は解消するまで確定できない */
 export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
@@ -43,7 +46,9 @@ export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
   attendance_unclosed: { label: "店長が締めていない打刻があります", blocking: true },
   deduction_unset: { label: "控除が未設定です(金額・確認済み0円・適用なしのいずれかを承認してください)", blocking: true },
   deduction_exceeds_payment: { label: "控除合計が総支給額を超えています", blocking: true },
-  bank_missing: { label: "振込先が未登録です", blocking: true },
+  // 振込先の原本は本人の暗号化口座だけ(Employee.bankInfo は見ない)。未登録の間は確定できない
+  bank_missing: { label: "本人の振込口座が未登録です(本人がスマホの「本人情報」で登録するまで確定できません)", blocking: true },
+  bank_unreadable: { label: "本人の振込口座を読み出せません(管理者へお問い合わせください)", blocking: true },
   pay_rule_missing: { label: "給与計算ルール(週の起算日・法定休日)が未設定です。設定してから再計算してください", blocking: true },
   overtime_target_unset: { label: "固定残業代の対象となる、月次の法定時間外の実績額が未承認です", blocking: true },
   break_position_unknown: { label: "休憩の時間帯が不明のため、深夜時間は通常時間帯から先に休憩を差し引いて計算しました", blocking: false },
@@ -85,7 +90,8 @@ export type LineDraft = {
   otherDeductionLabel: string | null;
   totalDeduction: number;
   netPayment: number;
-  bankInfo: string | null;
+  /** 根拠にした本人の暗号化口座の版(EmployeePrivateProfile.version。非機微)。口座が使えない/不要なら null。口座そのものは持たない */
+  bankProfileVersion: number | null;
   flags: Flag[];
 };
 
@@ -95,7 +101,7 @@ const LINE_KEYS = [
   "overtimeOver60Minutes", "holidayMinutes", "hourlyWage", "baseSalary", "overtimeAllowance", "overtimeOver60Allowance",
   "holidayAllowance", "nightAllowance", "fixedOvertimeAmount", "overtimeTargetAmount", "fixedOvertimeExcess", "fixedOvertimePay",
   "commuteAllowance", "totalPayment", "healthInsurance", "careInsurance", "pensionInsurance", "employmentInsurance", "incomeTax",
-  "residentTax", "otherDeduction", "otherDeductionLabel", "totalDeduction", "netPayment", "bankInfo", "flags",
+  "residentTax", "otherDeduction", "otherDeductionLabel", "totalDeduction", "netPayment", "bankProfileVersion", "flags",
 ] as const satisfies readonly (keyof LineDraft)[];
 const _lineKeysComplete: Exclude<keyof LineDraft, (typeof LINE_KEYS)[number]> extends never ? true : never = true;
 void _lineKeysComplete;
@@ -355,6 +361,8 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
     where: { companyId, employeeId: { in: ids }, workDate: { gte: first, lte: last } },
     select: { employeeId: true, storeId: true, workDate: true },
   });
+  // 振込先の原本は本人の暗号化口座(暗号文は給与担当の接続でだけ読める)。復号は支払いのある人だけ、下で行う
+  const bankSources = await loadBankSources(db, companyId, ids);
 
   const lines: LineDraft[] = [];
   for (const e of employees) {
@@ -447,7 +455,13 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
     };
     const totalDeduction = calcTotalDeduction(d);
     if (totalDeduction > totalPayment) flags.push({ code: "deduction_exceeds_payment" });
-    if (!e.bankInfo && totalPayment > 0) flags.push({ code: "bank_missing" });
+    let bankProfileVersion: number | null = null;
+    if (totalPayment > 0) {
+      // 同法人・本人の暗号化口座を復号して、振込先としてそろっているか検証する(鍵の不備は例外で止まる)
+      const bank: BankStatus = readBank(bankSources.get(e.id));
+      if (bank.state === "ok") bankProfileVersion = bank.profileVersion;
+      else flags.push({ code: bank.state === "missing" ? "bank_missing" : "bank_unreadable" });
+    }
 
     lines.push({
       employeeId: e.id,
@@ -463,7 +477,7 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
       otherDeductionLabel: ded.otherLabel,
       totalDeduction,
       netPayment: calcNetPayment(totalPayment, totalDeduction),
-      bankInfo: e.bankInfo,
+      bankProfileVersion,
       flags,
     });
   }
@@ -478,7 +492,8 @@ function lineToCreate(companyId: string, runId: string, l: LineDraft, extra: { p
   // 前の版の行をそのまま写す場合に、旧の id / runId / companyId を持ち込まないよう、この版の値を最後に置く
   const { flags, ...rest } = l as LineDraft & { id?: string; runId?: string; companyId?: string };
   delete rest.id;
-  return { ...rest, companyId, runId, flagsJson: JSON.stringify(flags), ...extra };
+  // 新方式の版は平文の振込先(bankInfo)を持たない(前の版の行を写す場合も NULL にする。DBも拒否する)
+  return { ...rest, bankInfo: null, companyId, runId, flagsJson: JSON.stringify(flags), ...extra };
 }
 
 async function latestFinalized(db: Db, companyId: string, targetMonth: string) {
@@ -510,9 +525,10 @@ async function computeDraftImpl(db: Db, actor: Actor, input: { targetMonth: stri
     const runId = await atomic(db, async (t) => {
       let run = await t.payrollRun.findUnique({ where: { companyId_targetMonth_version: { companyId: actor.companyId, targetMonth: input.targetMonth, version } } });
       if (run && run.status === "finalized") throw new HttpError(409, "この版は既に確定されています");
-      if (!run) run = await t.payrollRun.create({ data: { companyId: actor.companyId, targetMonth: input.targetMonth, version, payDate: input.payDate, rulesJson } });
-      else await t.payrollRun.update({ where: { id: run.id }, data: { payDate: input.payDate, rulesJson } });
-      await t.payrollRunLine.deleteMany({ where: { runId: run.id } });
+      // 旧方式の下書き(平文の振込先の写しを持つ)は、明細を消してから新方式(bankSnapshotVersion=1)へ切り替える。新規の版は常に新方式
+      if (run) await t.payrollRunLine.deleteMany({ where: { runId: run.id } });
+      if (!run) run = await t.payrollRun.create({ data: { companyId: actor.companyId, targetMonth: input.targetMonth, version, payDate: input.payDate, rulesJson, bankSnapshotVersion: 1 } });
+      else await t.payrollRun.update({ where: { id: run.id }, data: { payDate: input.payDate, rulesJson, bankSnapshotVersion: 1 } });
       for (const l of lines) {
         const paidBefore = paid.get(l.employeeId) ?? 0;
         await t.payrollRunLine.create({ data: lineToCreate(actor.companyId, run.id, l, { paidBefore, payableDelta: Math.max(0, l.netPayment - paidBefore) }) });
@@ -520,7 +536,7 @@ async function computeDraftImpl(db: Db, actor: Actor, input: { targetMonth: stri
       for (const p of prevOnly) {
         const paidBefore = paid.get(p.employeeId) ?? 0;
         await t.payrollRunLine.create({
-          data: lineToCreate(actor.companyId, run.id, { ...(p as unknown as LineDraft), netPayment: 0, totalPayment: 0, flags: [] }, { paidBefore, payableDelta: 0 }),
+          data: lineToCreate(actor.companyId, run.id, { ...(p as unknown as LineDraft), netPayment: 0, totalPayment: 0, bankProfileVersion: null, flags: [] }, { paidBefore, payableDelta: 0 }),
         });
       }
       return run.id;
@@ -538,7 +554,8 @@ async function getRunImpl(db: Db, actor: Actor, runId: string) {
   requireRole(actor, "payroll");
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
-  const lines = run.lines.map((l) => ({ ...l, flags: JSON.parse(l.flagsJson) as Flag[] }));
+  // 旧方式(確定済みの既存の版)の振込先の写しは、画面・API応答では数字列をマスクする(新方式の版は常にNULL)
+  const lines = run.lines.map((l) => ({ ...l, bankInfo: l.bankInfo === null ? null : maskDigitRuns(l.bankInfo), flags: JSON.parse(l.flagsJson) as Flag[] }));
   const flagged = lines.filter((l) => isBlocking(l.flags));
   return {
     id: run.id,
@@ -575,17 +592,25 @@ async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
 /**
  * 給与期間の確定。要確認が残る/計算後にデータが変わった場合は確定しない。
  * 同じ版を何度確定しても、確定版は1つのまま(並行実行でも勝つのは1件)。
+ *
+ * 振込先: 確定の時点で、同法人・本人の暗号化口座を復号して検証し、明細ごとに暗号化スナップショットとして保存する。
+ * 以後に本人が口座を変えても確定版は変わらない。口座が未登録・読み出せない・鍵が無い場合は確定しない(fail closed)。
+ * 下書きの計算後に本人が口座を変えた場合も(口座の版が変わるため)確定せず、再計算を求める。
  */
 async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
   requireRole(actor, "payroll");
+  // 同じ版の同時確定を直列化する(トランザクション終了までのロック)。ロック取得後に読み直すので、負けた側は「確定済み」を見て終わる
+  await serializeOn(db, `payroll-finalize:${actor.companyId}:${input.runId}`);
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(input.runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
   if (run.status === "finalized") return { ...(await getRun(db, actor, run.id)), alreadyFinalized: true };
+  // 旧方式(平文の振込先の写し)の下書きは確定させない。再計算すると新方式へ切り替わる
+  if (run.bankSnapshotVersion < 1) throw new HttpError(409, "この下書きは旧方式で作られています。再計算してから確定してください");
 
   const lines = run.lines.map((l) => ({ ...l, flags: JSON.parse(l.flagsJson) as Flag[] }));
   if (lines.some((l) => isBlocking(l.flags))) throw new HttpError(409, "要確認の従業員がいます。解消して再計算してから確定してください");
 
-  // 画面に出した計算結果と、いま計算し直した結果が同じことを確認する
+  // 画面に出した計算結果と、いま計算し直した結果が同じことを確認する(本人の口座の版も含む)
   const fresh = await buildLines(db, actor.companyId, run.targetMonth); // 規則は最新の設定を読み直す
   const stored = lines.filter((l) => fresh.some((f) => f.employeeId === l.employeeId));
   const strip = (l: LineDraft | (typeof lines)[number]): LineDraft => Object.fromEntries(LINE_KEYS.map((k) => [k, l[k]])) as unknown as LineDraft;
@@ -594,11 +619,31 @@ async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
     throw new HttpError(409, "計算後にデータが更新されました。再計算してから確定してください");
   }
 
-  const won = await db.payrollRun.updateMany({
-    where: { id: run.id, status: "draft" },
-    data: { status: "finalized", finalizedAt: new Date(), finalizedById: actor.userId },
+  // 振込先を、確定の時点の本人の暗号化口座から明細ごとに暗号化する(すべて用意できてから書き込む)
+  const payable = lines.filter((l) => l.bankProfileVersion !== null);
+  const banks = await resolveBanks(db, actor.companyId, payable.map((l) => l.employeeId));
+  const sealed = payable.map((l) => {
+    const b = banks.get(l.employeeId);
+    if (!b || b.state !== "ok" || b.profileVersion !== l.bankProfileVersion) throw new HttpError(409, "計算後に本人の振込口座が更新されました。再計算してから確定してください");
+    return { line: l, profileVersion: b.profileVersion, ...sealBank(b.bank, { companyId: actor.companyId, employeeId: l.employeeId, runLineId: l.id }) };
   });
-  if (won.count === 1) await auditLog(db, actor, "payroll_finalize", "PayrollRun", run.id, `month=${run.targetMonth} version=${run.version}`);
+
+  const won = await atomic(db, async (t) => {
+    for (const x of sealed) {
+      await t.payrollLineBankSnapshot.create({
+        data: {
+          companyId: actor.companyId, runId: run.id, runLineId: x.line.id, employeeId: x.line.employeeId,
+          encryptedPayload: x.encryptedPayload, keyVersion: x.keyVersion, sourceProfileVersion: x.profileVersion,
+        },
+      });
+    }
+    return t.payrollRun.updateMany({
+      where: { id: run.id, status: "draft" },
+      data: { status: "finalized", finalizedAt: new Date(), finalizedById: actor.userId },
+    });
+  });
+  // 監査ログには件数だけ(口座・氏名は入れない)
+  if (won.count === 1) await auditLog(db, actor, "payroll_finalize", "PayrollRun", run.id, `month=${run.targetMonth} version=${run.version} bankSnapshots=${sealed.length}`);
   return { ...(await getRun(db, actor, run.id)), alreadyFinalized: won.count !== 1 };
 }
 

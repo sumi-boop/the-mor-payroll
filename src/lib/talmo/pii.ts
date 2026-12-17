@@ -6,7 +6,7 @@
  * - 現行の鍵版は TALMO_PII_CURRENT_KEY_VERSION(既定 1)。新規保存と更新は常に現行鍵で暗号化する(復号後の更新で再暗号化=ローテーション)。
  *   旧版の行を復号するため、旧版の鍵(TALMO_PII_ENCRYPTION_KEY_V1 等)は残しておく。
  * - 更新ごとにランダムな 12 byte の nonce を使う。認証タグ(16 byte)で改ざんを検出する。
- * - AAD に「用途・companyId・employeeId・keyVersion」を含める。別の行・別の法人・別の鍵版へ暗号文をコピーしても復号できない。
+ * - AAD に「用途・companyId・employeeId・(振込先スナップショットは runLineId)・keyVersion」を含める。別の行・別の法人・別の鍵版へ暗号文をコピーしても復号できない。
  * - 保存形式: v1.<nonce>.<tag>.<ciphertext>(すべて base64url)。DBのCHECKも同じ形式を要求し、平文を保存させない。
  * - エラー文に平文・鍵・暗号文を含めない。
  */
@@ -19,7 +19,11 @@ export class PiiCryptoError extends Error {
   }
 }
 
-export type PiiBinding = { companyId: string; employeeId: string };
+/**
+ * 暗号文を結び付ける対象。runLineId があれば「確定版の振込先スナップショット」(明細1件に固定)、無ければ本人の個人情報。
+ * 2つはAADの形が違うので、本人情報の暗号文を明細へ(またはその逆に)コピーしても復号できない。
+ */
+export type PiiBinding = { companyId: string; employeeId: string; runLineId?: string };
 
 const FORMAT = "v1";
 const ALGORITHM = "aes-256-gcm";
@@ -56,6 +60,10 @@ export function isPiiEncryptionConfigured(env: NodeJS.ProcessEnv = process.env):
 
 function aad(b: PiiBinding, keyVersion: number): Buffer {
   if (!b.companyId || !b.employeeId) throw new PiiCryptoError("config", "個人情報の暗号化の対象が不正です");
+  if (b.runLineId !== undefined) {
+    if (!b.runLineId) throw new PiiCryptoError("config", "個人情報の暗号化の対象が不正です");
+    return Buffer.from(JSON.stringify(["talmo-pii-bank-snapshot", FORMAT, b.companyId, b.employeeId, b.runLineId, keyVersion]), "utf8");
+  }
   return Buffer.from(JSON.stringify(["talmo-pii", FORMAT, b.companyId, b.employeeId, keyVersion]), "utf8");
 }
 

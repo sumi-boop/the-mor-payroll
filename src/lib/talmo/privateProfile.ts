@@ -99,6 +99,50 @@ export const COMPLETE_ALL = 31;
 
 const filled = (...v: string[]) => v.every((x) => x.length > 0);
 
+// ---------------------------------------------------------------------------
+// 振込口座(給与の振込先)。EmployeePrivateProfile の暗号化された口座が唯一の原本。
+// ---------------------------------------------------------------------------
+
+/** 給与の振込先として使う口座(確定版の暗号化スナップショットにも、この形で保存される) */
+export type BankDetails = {
+  bankCode: string;
+  bankName: string;
+  branchCode: string;
+  branchName: string;
+  accountType: "ordinary" | "checking";
+  accountNumber: string;
+  accountHolderKana: string;
+};
+
+/** 口座情報がすべてそろっているか(振込先として使える状態か) */
+export function hasCompleteBank(p: ProfilePayload): boolean {
+  return filled(p.bankCode, p.bankName, p.branchCode, p.branchName, p.accountType, p.accountNumber, p.accountHolderKana);
+}
+
+/** 口座がそろっていれば取り出す。そろっていなければ null(給与の確定をblockingする) */
+export function bankOf(p: ProfilePayload): BankDetails | null {
+  if (!hasCompleteBank(p) || (p.accountType !== "ordinary" && p.accountType !== "checking")) return null;
+  return {
+    bankCode: p.bankCode, bankName: p.bankName, branchCode: p.branchCode, branchName: p.branchName,
+    accountType: p.accountType, accountNumber: p.accountNumber, accountHolderKana: p.accountHolderKana,
+  };
+}
+
+/** 保存済みの暗号文の復号結果(信頼できない形かもしれない)から口座を取り出す。形が不正なら null */
+export function bankOfStored(raw: unknown): BankDetails | null {
+  return bankOf(normalizeStored(raw));
+}
+
+/** 旧方式の自由記述(Employee.bankInfo の写し)から、5桁以上の数字列を末尾4桁以外マスクする(画面・API応答用) */
+export const maskDigitRuns = (t: string) => t.replace(/\d{5,}/g, (m) => `****${m.slice(-4)}`);
+
+export const accountTypeLabel = (t: BankDetails["accountType"] | string) => (t === "ordinary" ? "普通" : t === "checking" ? "当座" : "");
+
+/** 画面用のマスク。口座番号は末尾4桁だけ。名義・コードは出さない */
+export function maskedBankLabel(b: BankDetails): string {
+  return `${b.bankName} ${b.branchName} ${accountTypeLabel(b.accountType)} ****${last4(b.accountNumber)}`;
+}
+
 export function completenessOf(p: ProfilePayload): number {
   let bits = 0;
   if (filled(p.name, p.nameKana, p.birthDate)) bits |= 1;
@@ -107,7 +151,7 @@ export function completenessOf(p: ProfilePayload): number {
   if (resident && current) bits |= 2;
   if (filled(p.stationName)) bits |= 4;
   if (filled(p.phone, p.email)) bits |= 8;
-  if (filled(p.bankCode, p.bankName, p.branchCode, p.branchName, p.accountType, p.accountNumber, p.accountHolderKana)) bits |= 16;
+  if (hasCompleteBank(p)) bits |= 16;
   return bits;
 }
 

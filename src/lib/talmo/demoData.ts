@@ -4,6 +4,8 @@
  */
 import bcrypt from "bcryptjs";
 import type { PrismaClient } from "@prisma/client";
+import { encryptPii } from "./pii";
+import { EMPTY_PROFILE, type ProfilePayload, completenessOf } from "./privateProfile";
 
 export const DEMO_PASSWORD = "Demo-Pass-1234!";
 
@@ -70,4 +72,34 @@ export async function seedDemo(db: Pick<PrismaClient, "company" | "store" | "emp
     emp1, emp2, emp3, emp4, empB,
     users: { uEmp1, uEmp2, uEmp3, uEmp4, uEmpB, mgr1, mgr2, mgrB, payA, payB },
   };
+}
+
+/**
+ * 架空の暗号化口座(EmployeePrivateProfile)を、従業員ごとに登録する。本番の給与の振込先の原本は、この本人の暗号化口座だけ。
+ * 暗号鍵(TALMO_PII_ENCRYPTION_KEY_V<n>)が必要(無ければ例外。fail closed)。実在の口座とは無関係なダミー値。
+ * Employee.bankInfo(旧デモの平文)は互換のため残るが、新しい給与経路では使われない。
+ */
+export async function seedDemoBankProfiles(
+  db: Pick<PrismaClient, "employeePrivateProfile">,
+  demo: Pick<Demo, "emp1" | "emp2" | "emp3" | "emp4" | "empB">,
+  opts: { skip?: string[] } = {}
+) {
+  for (const e of [demo.emp1, demo.emp2, demo.emp3, demo.emp4, demo.empB]) {
+    if (opts.skip?.includes(e.id)) continue;
+    const payload: ProfilePayload = {
+      ...EMPTY_PROFILE,
+      name: e.name,
+      bankCode: "9999",
+      bankName: "ダミー銀行",
+      branchCode: "999",
+      branchName: "ダミー支店",
+      accountType: "ordinary",
+      accountNumber: `000${(e.employeeNumber ?? "0000").replace(/\D/g, "").padStart(4, "0").slice(-4)}`,
+      accountHolderKana: "シケン",
+    };
+    const enc = encryptPii(payload, { companyId: e.companyId, employeeId: e.id });
+    await db.employeePrivateProfile.create({
+      data: { companyId: e.companyId, employeeId: e.id, encryptedPayload: enc.encryptedPayload, keyVersion: enc.keyVersion, completeness: completenessOf(payload) },
+    });
+  }
 }

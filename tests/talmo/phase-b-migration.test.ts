@@ -55,13 +55,25 @@ describe("migration の適用とロールバック(空のDB)", () => {
     };
 
     const applied = await state();
-    expect(applied.tables).toBe(36); // companies + テナント表28(契約・課金2・個人情報1を含む) + legacy 7。処理済みWebhookの台帳(app_billing)は別スキーマで数えない
-    expect(applied.rls).toBe(36);
-    expect(applied.policies).toBe(73); // app用35 + 個人情報は3つ(SELECT/INSERT/UPDATE。batch用なし)で追加3 + batch用35(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)。契約・課金2表のapp用はSELECTのみ
+    expect(applied.tables).toBe(37); // companies + テナント表29(契約・課金2・個人情報1・振込先スナップショット1を含む) + legacy 7。処理済みWebhookの台帳(app_billing)は別スキーマで数えない
+    expect(applied.rls).toBe(37);
+    expect(applied.policies).toBe(75); // 振込先スナップショットは2つ(SELECT/INSERT。batch用なし)で追加2。app用35 + 個人情報は3つ(SELECT/INSERT/UPDATE。batch用なし)で追加3 + batch用35(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)。契約・課金2表のapp用はSELECTのみ
     expect(applied.helperSchemas).toBe(4); // app_auth / app_guard / app_private / app_billing
-    expect(applied.triggers).toBe(46); // 法人不変27 + 同法人参照12 + loginId重複2 + 必要人数の時間帯重複禁止1 + 契約・課金の不変条件2 + 個人情報の法人不変・不変条件2
+    expect(applied.triggers).toBe(50); // 法人不変27 + 同法人参照12 + loginId重複2 + 必要人数の時間帯重複禁止1 + 契約・課金の不変条件2 + 個人情報の法人不変・不変条件2 + 振込先スナップショットの法人不変・追記のみ2 + 給与期間・明細の振込先ガード2
 
-    // ロールバック(6/6): 本人の個人情報の表。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    // ロールバック(7/7): 確定版の振込先スナップショット(表・列・トリガー)。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
+    const withoutSnapshot = await state();
+    expect(withoutSnapshot).toEqual({ rls: 36, policies: 73, helperSchemas: 4, triggers: 46, tables: 36 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname IN ('bank_snapshot_guard','payroll_run_bank_guard','payroll_line_bank_guard')`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('bankSnapshotVersion','bankProfileVersion')`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('public.payroll_line_bank_snapshots') AS t`))[0]).toEqual({ t: null });
+    await exec(adminUrl, sql("prisma/migrations/20261217000400_payroll_bank_snapshot/migration.sql"));
+    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
+
+    // ロールバック(6/7): 本人の個人情報の表。2回流しても失敗しない
     await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
     const withoutPrivate = await state();
@@ -69,7 +81,7 @@ describe("migration の適用とロールバック(空のDB)", () => {
     expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname = 'private_profile_guard'`)).length).toBe(0);
     expect((await query(adminUrl, `SELECT to_regclass('public.employee_private_profiles') AS t`))[0]).toEqual({ t: null });
     await exec(adminUrl, sql("prisma/migrations/20261217000300_employee_private_profile/migration.sql"));
-    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    expect(await state()).toEqual(withoutSnapshot); // 再適用で元に戻る(振込先スナップショットは上で外し済み)
     await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
 
     // ロールバック(5/6): 契約・課金(Stripe)の保存層。最も新しいmigrationなので最初に外す。2回流しても失敗しない(IF EXISTS)
@@ -107,8 +119,10 @@ describe("migration の適用とロールバック(空のDB)", () => {
     await exec(adminUrl, sql("prisma/migrations/20261217000100_weekday_time_staffing_requirements/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261217000200_billing_stripe/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261217000300_employee_private_profile/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000400_payroll_bank_snapshot/migration.sql"));
     expect(await state()).toEqual(applied);
 
+    await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
 
     await exec(adminUrl, sql("prisma/rollback/20261217000200_billing_stripe.down.sql"));

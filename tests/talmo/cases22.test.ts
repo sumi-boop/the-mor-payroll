@@ -514,7 +514,7 @@ describe("C21 画面・確定版・明細PDF・振込一覧の件数・金額一
     const csv = await out.transferCsv(db, w.payA, draft.id);
     const rows = csv.body.toString("utf8").replace(/^﻿/, "").trim().split("\r\n").slice(1);
     expect(rows).toHaveLength(tl.count);
-    const csvTotal = rows.reduce((s, r) => s + Number(r.split('","')[4]), 0);
+    const csvTotal = rows.reduce((s, r) => s + Number(r.split('","')[10]), 0);
     expect(csvTotal).toBe(tl.totalAmount);
     expect(csv.count).toBe(tl.count);
 

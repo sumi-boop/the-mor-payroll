@@ -30,9 +30,15 @@ export const TENANT_TABLES = [
   "billing_accounts", "billing_checkout_sessions",
   // 本人の個人情報・振込口座(暗号化済み)。アプリは本人/給与担当の行だけ読め、本人だけが書ける。バッチには権限もポリシーもない
   "employee_private_profiles",
+  // 確定版の振込先(暗号化スナップショット)。アプリは同法人の給与担当の行だけ読め・追記できる(UPDATE/DELETEなし)。バッチには権限もポリシーもない
+  "payroll_line_bank_snapshots",
 ] as const;
 /** 個人情報の表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=self_insert / UPDATE=self_update。batch用なし。DELETEなし) */
 export const PRIVATE_PROFILE_TABLE = "employee_private_profiles";
+/** 確定版の振込先スナップショットの表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=payroll_insert。batch用なし。UPDATE/DELETEなし) */
+export const BANK_SNAPSHOT_TABLE = "payroll_line_bank_snapshots";
+/** 個人情報系で、バッチに権限もポリシーもない表 */
+export const BATCH_BLIND_TABLES = [PRIVATE_PROFILE_TABLE, BANK_SNAPSHOT_TABLE] as const;
 /** 契約・課金の法人所有表。アプリ通常ロールには SELECT だけを与える(INSERT/UPDATE/DELETE 権限なし。ポリシーも SELECT のみ) */
 export const BILLING_TABLES = ["billing_accounts", "billing_checkout_sessions"] as const;
 /** 法人を持たない処理済みWebhookイベントの台帳(app_billing)。アプリ・バッチのどちらにも表の権限を与えない */
@@ -230,6 +236,7 @@ const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_b
 export const RELATIONS_ADDED_BY: Record<string, string[]> = {
   "20261217000100_weekday_time_staffing_requirements": ["public.store_staffing_requirements"],
   "20261217000300_employee_private_profile": ["public.employee_private_profiles"],
+  "20261217000400_payroll_bank_snapshot": ["public.payroll_line_bank_snapshots"],
   "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
 };
 
@@ -453,14 +460,16 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     );
     const expected: Array<[string, string, string]> = [];
     for (const t of TENANT_TABLES) {
-      if (t === PRIVATE_PROFILE_TABLE) continue;
+      if ((BATCH_BLIND_TABLES as readonly string[]).includes(t)) continue;
       expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
     }
     expected.push(
       [`public.${PRIVATE_PROFILE_TABLE}`, "tenant_isolation", APP_ROLE],
       [`public.${PRIVATE_PROFILE_TABLE}`, "self_insert", APP_ROLE],
       [`public.${PRIVATE_PROFILE_TABLE}`, "self_update", APP_ROLE],
-    );;
+      [`public.${BANK_SNAPSHOT_TABLE}`, "tenant_isolation", APP_ROLE],
+      [`public.${BANK_SNAPSHOT_TABLE}`, "payroll_insert", APP_ROLE],
+    );
     expected.push(["public.companies", "tenant_isolation", APP_ROLE], ["public.companies", "tenant_isolation_batch", BATCH_ROLE]);
     for (const t of LEGACY_TABLES) expected.push([`legacy.${t}`, "legacy_only_outside_tenant", APP_ROLE], [`legacy.${t}`, "legacy_batch_outside_tenant", BATCH_ROLE]);
     const got = pol.map((p) => `${p.rel}|${p.polname}|${normalizePgTextArray(p.roles).join(",")}`).sort();
@@ -514,6 +523,9 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     assertions.push(
       [`app: ${PRIVATE_PROFILE_TABLE} は SELECT/INSERT/UPDATE のみ`, `has_table_privilege('${APP_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'SELECT,INSERT,UPDATE') AND NOT has_table_privilege('${APP_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'DELETE')`, true],
       [`batch: ${PRIVATE_PROFILE_TABLE} に触れない`, `has_any_column_privilege('${BATCH_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'SELECT,INSERT,UPDATE') OR has_table_privilege('${BATCH_ROLE}', 'public.${PRIVATE_PROFILE_TABLE}', 'DELETE')`, false],
+      // 確定版の振込先スナップショット: アプリは SELECT/INSERT だけ(UPDATE/DELETEなし=追記のみ)。バッチは何も触れない
+      [`app: ${BANK_SNAPSHOT_TABLE} は SELECT/INSERT のみ`, `has_table_privilege('${APP_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'SELECT,INSERT') AND NOT has_table_privilege('${APP_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'UPDATE,DELETE')`, true],
+      [`batch: ${BANK_SNAPSHOT_TABLE} に触れない`, `has_any_column_privilege('${BATCH_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'SELECT,INSERT,UPDATE') OR has_table_privilege('${BATCH_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'DELETE')`, false],
     );
     for (const f of BILLING_FUNCTIONS) {
       assertions.push(
@@ -581,7 +593,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
       // 法人コンテキストが無ければ、テナント表は0行(バイパスしていないこと)
       let visible = 0;
       // バッチには個人情報の表の権限を与えていない(読めない)ので、その表は数えない。権限が無いこと自体は 5. で検査する
-      for (const t of PUBLIC_TABLES) if (!(name === BATCH_ROLE && t === PRIVATE_PROFILE_TABLE)) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
+      for (const t of PUBLIC_TABLES) if (!(name === BATCH_ROLE && (BATCH_BLIND_TABLES as readonly string[]).includes(t))) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
       checks.push(cmp(`rls-fail-closed:${name}`, visible === 0, "法人コンテキスト無しではテナント表が0行", `法人コンテキスト無しで${visible}行が見えます`));
 
       if (name === BATCH_ROLE) {

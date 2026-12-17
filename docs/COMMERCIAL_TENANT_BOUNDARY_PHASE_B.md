@@ -199,3 +199,13 @@ RLS の `WITH CHECK` が第4の防壁として働き、他法人の `companyId` 
 - **共通の防御**: POST の同一オリジン確認（`csrf.ts`）、個人情報 API の利用者別レート制限（`rateLimit.ts`。メモリ内）、API 応答の `Cache-Control: no-store, private` と `nosniff`、`next.config.ts` のセキュリティヘッダー（CSP・frame-ancestors・Referrer-Policy・Permissions-Policy、HSTS は本番のみ）。
 - **移行**: 既存の平文 `employees.bankInfo` / `address` は移行しない（別途、明示承認とバックアップの後）。
 - **対象外**: マイナンバー、扶養家族、控除証明書、法定帳票、e-Tax/eLTAX。
+
+## 15. 給与の振込先の一本化（確定版の暗号化スナップショット `payroll_line_bank_snapshots`）
+
+- **原本は1つ**: 給与の振込先は、本人がスマホで登録した暗号化口座（`employee_private_profiles`）だけ。`Employee.bankInfo`（平文の手入力）は新しい給与経路では読まない・書かない（旧デモ・移行互換のために列は残る）。
+- **計算（下書き）**: 支払いのある人ごとに、同法人・本人の暗号化口座を復号し、口座情報（金融機関・支店・種別・番号・名義）がそろっているか検証する。未登録・不完全は要確認 `bank_missing`、復号できない行は `bank_unreadable`（どちらも確定をblocking。下書きの画面にフラグで表示）。明細には口座そのものを持たず、根拠にした口座の版 `bankProfileVersion`（非機微）だけを持つ。暗号鍵が無い場合は 503（fail closed。下書きも作らない）。
+- **確定**: 同じ版の同時確定を `serializeOn` で直列化し、確定の時点の口座を再度復号して、明細ごとに `payroll_line_bank_snapshots` へ暗号化して保存する（AAD = `companyId・employeeId・runLineId・keyVersion`、用途名つき。本人情報の暗号文とは相互に復号できない）。下書きの計算後に本人が口座を変えると（`bankProfileVersion` が変わる）409で再計算を求める。確定後に本人が口座を変えても確定版は変わらず、次の訂正版は新しい口座を使う。
+- **表 `payroll_line_bank_snapshots`**: migration `20261217000400_payroll_bank_snapshot`（down: `prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql`）。`(runLineId, companyId, runId, employeeId)` → `payroll_run_lines` の複合FK、`(employeeId, companyId)` → `employees` の複合FK、1明細1件、暗号文の形式CHECK、`companyId` 不変。UPDATE はトリガーで拒否、アプリに UPDATE/DELETE 権限なし。RLS（talmo_app）は同法人の給与担当だけが SELECT/INSERT（店長・従業員は本人でも0行）。`talmo_batch` には権限もポリシーもない。追加できるのは新方式の下書きの版だけ。
+- **保存方式 `payroll_runs.bankSnapshotVersion`**: 0 = 旧方式（確定時点の `Employee.bankInfo` の写しを `PayrollRunLine.bankInfo` へ。既存の確定版の読み取り互換だけ）/ 1 = 暗号化スナップショット（新規の版は常に1）。DBが 0→1（下書きのみ）以外の変更を拒否し、1の版の明細は平文の `bankInfo` を保存できず、振込対象の明細すべてにスナップショットがなければ確定できず、0の版は確定できない。旧方式の下書きは再計算で新方式へ切り替わる。
+- **振込一覧**: 画面は口座番号を末尾4桁にマスク（完全な番号・名義・コードは返さない）、CSVは給与担当のみで完全な口座番号を含む（新方式の版は金融機関コード〜口座名義カナの列、旧方式の版は従来の「振込先」1列）。全セルをCSV数式注入対策つきで引用。復号は出力の都度だけ。スナップショットが欠損・復号不能・鍵なしの場合は出力しない（fail closed。本人の現在の口座では代用しない）。API は `no-store, private`、利用者別レート制限、出力記録・監査ログは件数・合計・ハッシュのみ。
+- **運用上の注意**: 実運用DBへの migration 適用は別途の承認・バックアップの後。旧版の暗号鍵は、その版の行（本人情報・スナップショット）が無くなるまで残すこと。ロールバックすると新方式の版の振込先は失われる。

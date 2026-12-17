@@ -6,7 +6,8 @@
 import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { DEMO_PASSWORD, seedDemo } from "../src/lib/talmo/demoData";
+import { DEMO_PASSWORD, seedDemo, seedDemoBankProfiles } from "../src/lib/talmo/demoData";
+import { isPiiEncryptionConfigured } from "../src/lib/talmo/pii";
 import { assertLocalDisposableUrl } from "../scripts/lib/local-db";
 
 async function main() {
@@ -20,6 +21,9 @@ async function main() {
     return;
   }
   const demo = await seedDemo(db, { realHash: true });
+  // 給与の振込先は本人の暗号化口座だけが原本。暗号鍵が設定されているときだけ、架空の口座を登録する(無ければ、給与の確定でbank_missingになる)
+  if (isPiiEncryptionConfigured()) await seedDemoBankProfiles(db, demo);
+  else console.log("TALMO_PII_ENCRYPTION_KEY_V<n> が未設定のため、架空の暗号化口座は登録しませんでした(給与の確定は、本人が口座を登録するまでできません)。");
   // 曜日・時間帯別の必要人数の見本(架空・本店)。平日は昼1人・夕方2人、土曜は終日2人、日曜は設定なし
   for (const weekday of [1, 2, 3, 4, 5]) {
     await db.storeStaffingRequirement.createMany({

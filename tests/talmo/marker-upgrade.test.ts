@@ -59,8 +59,8 @@ afterAll(() => {
 });
 
 describe("前提", () => {
-  it("リポジトリは旧4件に3件を足した7件(試験の前提)", () => {
-    expect(all.length).toBe(7);
+  it("リポジトリは旧4件に4件を足した8件(試験の前提)", () => {
+    expect(all.length).toBe(8);
     expect(isStrictPrefix(OLD, all)).toBe(true);
   });
   it("厳密な先頭一致のみ候補(同一・空・順序違い・途中欠落・余分・非配列は不可)", () => {
