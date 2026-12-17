@@ -11,6 +11,6 @@ export function createStripe(apiKey: string): StripeLike {
 }
 
 /** Webhook の署名検証(キー不要。シークレットだけで検証できる)。raw body の文字列をそのまま渡すこと */
-export function verifyWebhook(rawBody: string, signature: string, secret: string): Stripe.Event {
+export function verifyWebhook(rawBody: Buffer | string, signature: string, secret: string): Stripe.Event {
   return Stripe.webhooks.constructEvent(rawBody, signature, secret);
 }

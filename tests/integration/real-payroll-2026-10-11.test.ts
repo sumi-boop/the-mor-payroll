@@ -470,7 +470,12 @@ async function preview(period: Period) {
   form.set("targetMonth", period);
   // 支給日は照合対象外(資料に記載なし)。試験用の仮値
   form.set("payDate", `${period}-28`);
-  const res = await previewPOST(new NextRequest(`${URL_BASE}/api/import/preview`, { method: "POST", body: form }));
+  // 実ブラウザ同様 Content-Length を付ける(欠落したmultipartは安全側で拒否される)
+  const probe = new Request(URL_BASE, { method: "POST", body: form });
+  const bytes = new Uint8Array(await probe.arrayBuffer());
+  const res = await previewPOST(
+    new NextRequest(`${URL_BASE}/api/import/preview`, { method: "POST", body: bytes, headers: { "content-type": probe.headers.get("content-type")!, "content-length": String(bytes.byteLength) } })
+  );
   return json<{
     headerValid: boolean;
     encoding: string;

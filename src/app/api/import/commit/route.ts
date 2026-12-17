@@ -5,6 +5,7 @@ import { prisma } from "@/lib/db";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 const RowSchema = z.object({
   rowNumber: z.number(),
@@ -46,7 +47,9 @@ export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacyImportCommit);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const parsed = CommitSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(

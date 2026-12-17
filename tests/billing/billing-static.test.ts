@@ -83,10 +83,10 @@ describe("Stripe SDKの使い方", () => {
     }
   });
 
-  it("Webhookは raw body(request.text())で署名を検証し、先にJSONとして読まない", () => {
+  it("Webhookは raw bytes(512KiBのストリーム上限つき)で署名を検証し、先にJSONとして読まない", () => {
     const c = code("src/app/api/stripe/webhook/route.ts");
-    expect(c).toContain("request.text()");
-    expect(c).not.toMatch(/request\.json\(\)/);
+    expect(c).toContain("readBodyBytes(request, BODY_LIMITS.stripeWebhook)");
+    expect(c).not.toMatch(/request\.(json|text|formData)\(\)/);
     expect(code("src/lib/billing/stripeClient.ts")).toContain("webhooks.constructEvent");
   });
 });

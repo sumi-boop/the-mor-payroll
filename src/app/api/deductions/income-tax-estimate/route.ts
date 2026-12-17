@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { estimateIncomeTax } from "@/lib/payroll/incomeTax";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 /**
  * 対象の従業員・対象年月について、所得税(源泉徴収税額)の概算を計算して返す。
@@ -13,7 +14,9 @@ export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacySmall);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const employeeId: string | undefined = body?.employeeId;
   const targetMonth: string | undefined = body?.targetMonth;
   const healthInsurance = Number(body?.healthInsurance) || 0;

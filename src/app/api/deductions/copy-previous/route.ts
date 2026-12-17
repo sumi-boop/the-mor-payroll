@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 function previousMonth(targetMonth: string): string {
   const [y, m] = targetMonth.split("-").map(Number);
@@ -19,7 +20,9 @@ export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacySmall);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const targetMonth: string | undefined = body?.targetMonth;
   if (!targetMonth) {
     return NextResponse.json({ error: "targetMonth は必須です" }, { status: 400 });

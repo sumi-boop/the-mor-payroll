@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { HttpError } from "@/lib/talmo/httpError";
 import { isSameOriginRequest } from "@/lib/talmo/csrf";
 import { checkRateLimit } from "@/lib/talmo/rateLimit";
+import { BODY_LIMITS, readJsonBody } from "@/lib/http/bodyLimit";
 
 /** 未ログインの公開APIの応答ヘッダー: 保存させない・検索に載せない・Refererを出さない */
 export const PUBLIC_HEADERS = {
@@ -31,14 +32,9 @@ export function limitBy(value: string, name: string, max: number, windowMs = 60_
   checkRateLimit(createHash("sha256").update(value).digest("hex").slice(0, 24), name, max, windowMs);
 }
 
-export async function readJson(request: Request): Promise<unknown> {
-  const text = await request.text();
-  if (text.length > 4096) throw new HttpError(413, "リクエストが大きすぎます");
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new HttpError(400, "リクエストの形式が不正です");
-  }
+/** 公開APIの本文は4KiBまで(UTF-8のbytes。ストリームを読みながら超過した時点で413) */
+export function readJson(request: Request): Promise<unknown> {
+  return readJsonBody(request, BODY_LIMITS.publicAuth);
 }
 
 export function json(data: unknown, status = 200) {

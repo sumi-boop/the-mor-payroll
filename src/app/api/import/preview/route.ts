@@ -5,13 +5,18 @@ import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { validateCsvFile } from "@/lib/validation/fileUpload";
 import { decodeCsvBuffer } from "@/lib/csv/encoding";
 import { parseCsvText } from "@/lib/csv/parseCsv";
+import { BODY_LIMITS, BodyReadError, readFormDataBody } from "@/lib/http/bodyLimit";
 
 export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const formData = await request.formData().catch(() => null);
-  if (!formData) {
+  // Content-Length が必須(無ければ拒否)。上限内のときだけ本文を読む
+  let formData: FormData;
+  try {
+    formData = await readFormDataBody(request, BODY_LIMITS.importMultipart);
+  } catch (e) {
+    if (e instanceof BodyReadError) return NextResponse.json({ error: e.status === 411 ? "リクエストの形式が不正です(Content-Length が必要です)" : e.message }, { status: e.status });
     return NextResponse.json({ error: "フォームの送信内容が不正です" }, { status: 400 });
   }
 

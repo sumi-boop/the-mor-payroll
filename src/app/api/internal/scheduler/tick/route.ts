@@ -4,6 +4,7 @@ import { schedulerSecret } from "@/lib/notify/config";
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, verifySchedulerSignature } from "@/lib/notify/schedulerAuth";
 import { runSchedulerTick } from "@/lib/notify/scheduler";
 import { checkRateLimit } from "@/lib/talmo/rateLimit";
+import { BODY_LIMITS, BodyLimitError, readTextBody } from "@/lib/http/bodyLimit";
 
 export const dynamic = "force-dynamic";
 
@@ -16,8 +17,14 @@ const H = { "Cache-Control": "no-store, private", "X-Robots-Tag": "noindex, nofo
 export async function POST(request: Request) {
   const secret = schedulerSecret();
   if (!secret) return NextResponse.json({ error: "定時実行が未設定です(TALMO_SCHEDULER_SECRET)" }, { status: 503, headers: H });
-  const raw = await request.text();
-  if (raw.length > 1024 || !verifySchedulerSignature({ secret, timestamp: request.headers.get(TIMESTAMP_HEADER), signature: request.headers.get(SIGNATURE_HEADER), rawBody: raw })) {
+  let raw: string;
+  try {
+    raw = await readTextBody(request, BODY_LIMITS.scheduler);
+  } catch (e) {
+    if (e instanceof BodyLimitError) return NextResponse.json({ error: e.message }, { status: 413, headers: H });
+    return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: H });
+  }
+  if (!verifySchedulerSignature({ secret, timestamp: request.headers.get(TIMESTAMP_HEADER), signature: request.headers.get(SIGNATURE_HEADER), rawBody: raw })) {
     return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: H });
   }
   try {

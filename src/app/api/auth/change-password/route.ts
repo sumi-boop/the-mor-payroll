@@ -9,6 +9,7 @@ import { checkPassword } from "@/lib/auth/passwordPolicy";
 import { checkRateLimit } from "@/lib/talmo/rateLimit";
 import { deleteSession } from "@/lib/auth/session";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, BodyLimitError, readJsonBody } from "@/lib/http/bodyLimit";
 
 const ChangePasswordSchema = z
   .object({
@@ -28,8 +29,9 @@ export async function POST(request: Request) {
 
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
+    body = await readJsonBody(request, BODY_LIMITS.passwordChange);
+  } catch (e) {
+    if (e instanceof BodyLimitError) return NextResponse.json({ error: e.message }, { status: 413 });
     return NextResponse.json({ error: "リクエストの形式が不正です" }, { status: 400 });
   }
 

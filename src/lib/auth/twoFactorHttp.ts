@@ -12,6 +12,7 @@ import { requiresTwoFactor } from "./twoFactorPolicy";
 import { verifyPassword } from "./password";
 import { createSession, type SessionPayload } from "./session";
 import { verifySecondFactor, type SecondFactorInput, type TfUser, type VerifyResult } from "./twoFactor";
+import { BODY_LIMITS, BodyLimitError, readJsonBody } from "@/lib/http/bodyLimit";
 
 export const NO_STORE = { "Cache-Control": "no-store, private", "X-Content-Type-Options": "nosniff" } as const;
 export const json = (body: unknown, status = 200, extra: Record<string, string> = {}) => NextResponse.json(body, { status, headers: { ...NO_STORE, ...extra } });
@@ -35,7 +36,13 @@ export async function openTwoFactorRequest<S extends z.ZodType>(
   }
   let body: unknown = undefined;
   if (opts.schema) {
-    const raw = await request.json().catch(() => undefined);
+    let raw: unknown;
+    try {
+      raw = await readJsonBody(request, BODY_LIMITS.twoFactor);
+    } catch (e) {
+      if (e instanceof BodyLimitError) return { error: json({ error: e.message }, 413) };
+      raw = undefined; // 不正なJSONは下の入力検証で400
+    }
     const parsed = opts.schema.safeParse(raw);
     if (!parsed.success) return { error: json({ error: "入力内容を確認してください" }, 400) };
     body = parsed.data;

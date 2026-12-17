@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { DeductionInputSchema } from "@/lib/validation/deduction";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 export async function GET(request: NextRequest) {
   const auth = await requireApiAdmin();
@@ -26,7 +27,9 @@ export async function PUT(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacyStandard);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const parsed = DeductionInputSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(

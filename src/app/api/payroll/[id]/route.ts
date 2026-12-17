@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 export async function PATCH(
   request: NextRequest,
@@ -12,7 +13,9 @@ export async function PATCH(
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacyStandard);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const remarks: string | null = body?.remarks ?? null;
 
   const existing = await prisma.payrollRecord.findUnique({ where: { id } });

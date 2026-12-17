@@ -7,12 +7,15 @@ import { buildPayslipData } from "@/lib/pdf/buildPayslipData";
 import { renderPayslipPdf, payslipFileName } from "@/lib/pdf/renderPayslip";
 import { formatMonth } from "@/lib/format";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacySmall);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const targetMonth: string | undefined = body?.targetMonth;
   if (!targetMonth) {
     return NextResponse.json({ error: "targetMonth は必須です" }, { status: 400 });

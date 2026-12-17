@@ -8,6 +8,7 @@ import { isStepUpFresh } from "@/lib/auth/session";
 import { isSameOriginRequest } from "@/lib/talmo/csrf";
 import { enforceSubscription } from "@/lib/billing/enforce";
 import { kickDispatch } from "@/lib/notify/kick";
+import { BODY_LIMITS, readJsonBody } from "@/lib/http/bodyLimit";
 
 // 個人情報・給与を含む応答は、ブラウザ・CDN・プロキシに保存させない
 const PRIVATE_HEADERS = { "Cache-Control": "no-store, private", "X-Content-Type-Options": "nosniff" } as const;
@@ -32,9 +33,7 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
     await enforceSubscription(prisma, actor, `${request.method} ${path.join("/")}`);
     let body: unknown = undefined;
     if (request.method !== "GET") {
-      body = await request.json().catch(() => {
-        throw new HttpError(400, "リクエストの形式が不正です");
-      });
+      body = await readJsonBody(request, BODY_LIMITS.talmoApi); // 超過は413、不正なJSONは400
     }
     const result = await dispatch(prisma, actor, request.method, path.join("/"), request.nextUrl.searchParams, body);
     // 業務の変更でoutboxに積まれたメールを、応答の後で早めに送る(外部cronを待たない)。失敗しても業務の応答には影響しない

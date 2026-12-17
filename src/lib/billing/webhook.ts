@@ -13,7 +13,7 @@ export const GRACE_DAYS = 7;
 export const MAX_BODY_BYTES = 512 * 1024;
 
 export type WebhookDeps = {
-  verify: (raw: string, signature: string, secret: string) => Stripe.Event;
+  verify: (raw: Buffer | string, signature: string, secret: string) => Stripe.Event;
   /** チャージバック・不正申告の顧客を引く(charge の取得)。Stripe のキーが無ければ null */
   stripeForLookup: () => StripeLike | null;
   env?: Readonly<Record<string, string | undefined>>;
@@ -21,11 +21,11 @@ export type WebhookDeps = {
 
 export type WebhookResult = { status: number; body: { received: boolean; outcome?: ApplyOutcome | "skipped" | "error" } };
 
-export async function handleWebhook(db: PrismaClient, raw: string, signature: string | null, deps: WebhookDeps): Promise<WebhookResult> {
+export async function handleWebhook(db: PrismaClient, raw: Buffer | string, signature: string | null, deps: WebhookDeps): Promise<WebhookResult> {
   const env = deps.env ?? process.env;
   const secret = loadWebhookSecret(env);
   if (!secret) return { status: 503, body: { received: false, outcome: "error" } }; // 設定不備は fail closed
-  if (!signature || Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) return { status: 400, body: { received: false } };
+  if (!signature || (typeof raw === "string" ? Buffer.byteLength(raw, "utf8") : raw.byteLength) > MAX_BODY_BYTES) return { status: 400, body: { received: false } };
 
   let event: Stripe.Event;
   try {

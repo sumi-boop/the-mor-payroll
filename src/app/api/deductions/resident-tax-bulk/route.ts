@@ -5,6 +5,7 @@ import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { ResidentTaxBulkSchema } from "@/lib/validation/deduction";
 import { residentTaxMonthRange } from "@/lib/payroll/calc";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 /**
  * 特別徴収税額決定通知書に基づく住民税の月割額を
@@ -14,7 +15,9 @@ export async function POST(request: NextRequest) {
   const auth = await requireApiAdmin();
   if ("error" in auth) return auth.error;
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacyStandard);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const parsed = ResidentTaxBulkSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(

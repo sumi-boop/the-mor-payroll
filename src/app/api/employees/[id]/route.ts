@@ -5,6 +5,7 @@ import { requireApiAdmin } from "@/lib/auth/apiAuth";
 import { normalizeName } from "@/lib/name";
 import { EmployeeInputSchema } from "@/lib/validation/employee";
 import { recordAuditLog } from "@/lib/audit";
+import { BODY_LIMITS, readJsonOrNull } from "@/lib/http/bodyLimit";
 
 export async function GET(
   _request: NextRequest,
@@ -29,7 +30,9 @@ export async function PATCH(
   if ("error" in auth) return auth.error;
 
   const { id } = await ctx.params;
-  const body = await request.json().catch(() => null);
+  const read = await readJsonOrNull(request, BODY_LIMITS.legacyStandard);
+  if (!read.ok) return read.response;
+  const body = read.body;
   const parsed = EmployeeInputSchema.partial().safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
