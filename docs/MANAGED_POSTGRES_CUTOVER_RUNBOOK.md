@@ -175,7 +175,47 @@ npm run db:legacy:verify -- --source "$SRC" --expect-sha256 "$SHA" --url-env TAL
 6. **受入まで保持**: SQLite原本(`prod.db`)・不変バックアップ・旧サービス(旧デプロイ/旧環境)は**受入完了まで残す**。ロールバックは§8(アプリを旧SQLite版へ戻す)。**旧サービスの解約・削除や、SQLiteファイルの削除は別途の承認事項で、本書のスクリプトでは一切行わない。**
 7. 受入後: `TALMO_BATCH_DATABASE_URL`・`TALMO_LEGACY_MIGRATION_ACK` を無効化/ローテーション(§9)。
 
-> **順序の注意**: マーカーはリポジトリの全migration名を記録し、以後の起動で完全一致を要求する。したがって初回起動の**前に**、§3 の bootstrap でリポジトリの全migration(`20261216000400` まで)を適用しておくこと。初回起動後にmigrationを追加する場合は、マーカーの扱い(再作成の承認)を別途決裁する。
+> **順序の注意**: マーカーはリポジトリの全migration名を記録し、以後の起動で完全一致を要求する。したがって初回起動の**前に**、§3 の bootstrap でリポジトリの全migration(`20261216000400` まで)を適用しておくこと。初回起動後にmigrationを追加する場合は、次の §7-A に従う(マーカーの再作成・手編集は行わない)。
+
+## 7-A. 初回起動後にmigrationが追加されたとき(マーカーの schemaMigrations 更新)
+
+**症状**: 追加migrationを含むコードを再デプロイすると、起動ラッパーが「マーカーの `schemaMigrations` がリポジトリと不一致」で停止する(終了コード3)。これは安全側の停止で、Next は起動しない(Renderは旧インスタンスを維持する)。
+
+**方針**: 追加migrationはPostgreSQLへ **managed bootstrap(§3)で適用** し、適用済みであることを**読み取り専用で検証できた後にだけ**、マーカーの `schemaMigrations` を更新する。マーカーを先に更新したり、手で編集・削除・再作成したりしない(移行元SHA・証跡ダイジェスト・初回 `completedAt` の来歴が失われる)。このツールもDBへは書かない(DDL/DMLなし)。SQLiteも変更しない。
+
+**前提(すべて満たす。1つでも欠けたら中止)**
+- オーナーの承認(日時・担当者を記録)。本番のDB・Renderへの操作は人が行う。
+- 追加migrationのレビュー済み。**加算のみ**であること(既存表の破壊・DROP/TRUNCATE/DELETEなし)。
+- 追加migrationのSQL・checksumは**リポジトリのファイルと同一**(適用後の編集は不可。ツールは名前とchecksumを検証する)。
+- マーカーの `schemaMigrations` が、リポジトリのmigration列の**厳密な先頭一致**(順序・名前が一致し、末尾に新規が足されているだけ)。それ以外(順序違い・途中欠落・未知名・リポジトリより多い)は**更新対象外**で拒否される(終了コード3)。この場合は更新せず、原因を調べてオーナーが決裁する。
+- `TALMO_SOURCE_SQLITE_PATH`(不変バックアップ)がSHA-256どおり無変更で存在する。
+
+**手順**
+
+1. **マーカーの控え**: `/data/talmo-cutover-complete.json` を別の場所へコピーして内容を記録する(ツールも同じディレクトリに自動バックアップを作るが、人の控えも残す)。
+2. **追加migrationの適用**: §3 の(1)計画 → (2)適用を実行する。計画は状態 `upgradeable` と未適用のmigration名を表示する。`upgradeable` 以外(`unexpected` 等)は停止し、§10 に従う。適用後の事後条件がすべて合格(終了コード0)であることを確認する。
+3. **plan(既定・ファイル変更なし)**: 起動ラッパーと同じenv(`TALMO_BATCH_DATABASE_URL` / `TALMO_SOURCE_SQLITE_PATH` / `TALMO_SOURCE_SHA256` / `TALMO_EXPECT_DB_HOST` / `TALMO_EXPECT_DB_NAME` / `TALMO_CUTOVER_MARKER_PATH`)で、`DATABASE_URL`(管理ロール)は**設定せずに**実行する。
+   ```bash
+   npm run db:marker:upgrade
+   ```
+   ツールは、マーカーの形式・移行元SHA・移行先host/DB・証跡ダイジェスト・完了時刻を確認し、`schemaMigrations` が真の先頭一致であることを確認したうえで、**起動時と同じ読み取り専用検証**(全migration履歴の名前・checksum・完了状態、legacy 7表の定義、SQLite不変性)を行う。合格すると更新内容と**確認値**を表示して終了する(ファイルは変更しない)。
+   - 終了コード0で `plan: ファイルは変更していません` と確認値が出ること。
+   - 検証不合格(終了コード5)は「追加migrationが未適用」の可能性が高い。手順2へ戻る。
+4. **apply(承認後)**: plan が表示した確認値を、内容(接続先host/DB・移行元SHA先頭12桁・更新前後の件数・最後のmigration名)を目視で確認してから設定して実行する。
+   ```bash
+   export TALMO_MARKER_UPGRADE_ACK='UPGRADE-TALMO-CUTOVER-MARKER:<host>/<db>:<SHA先頭12桁>:<更新前件数>-><更新後件数>:<最後のmigration名>'
+   npm run db:marker:upgrade -- --apply
+   unset TALMO_MARKER_UPGRADE_ACK
+   ```
+   適用の中身: ① マーカーを再読込して計画時と同一であることを確認(競合変更は中止) → ② 同じディレクトリに `talmo-cutover-complete.json.bak-<時刻>-<旧件数>to<新件数>` を作成(既存名は上書きしない。fsync・内容照合) → ③ 新内容を一時ファイルに書いてfsync → ④ `rename` で原子的に置換 → ⑤ ディレクトリfsync。**更新するのは `schemaMigrations` だけ**で、`sourceSha256`・`destHost`・`destDatabase`・`evidenceDigest`・初回の `completedAt` は元の値のまま。途中で失敗しても元マーカーは変わらない(終了コード6)。
+5. **再デプロイと確認**: 再デプロイし、起動ラッパーが「検証合格」で Next を起動すること(終了コード3/5で止まらないこと)と、§7-5 のスモークが通ることを確認する。ログに秘密値が出ていないことも確認する。
+6. **後始末**: バックアップファイルは受入完了まで残す(削除は別途の承認事項。ツールは削除しない)。実行ログ(確認値・終了コード・更新前後の `schemaMigrations`)を証跡として保存する。
+
+**終了コード**: 0=成功(planの合格・適用・「更新不要」を含む) / 2=設定不備(env欠落・`DATABASE_URL`設定済み・SHA形式・相対パス・host/DB不一致・マーカー読込不可) / 3=更新対象外または確認値の不備(マーカーの形式・SHA・host/DB・ダイジェスト不一致、先頭一致でない、確認値が未設定・不一致) / 5=読み取り専用検証の不合格 / 6=書込失敗。いずれもマーカーは変更されない(6でも元マーカーは無傷。バックアップだけ残ることがある)。
+
+**ロールバック**: 更新後に問題が出たら、アプリを止めた状態で、バックアップ(`.bak-…`)を `cp` で元のパスへ戻す(手順1の控えと内容が一致することを確認)。その場合、起動ラッパーは再び不一致で停止するため、DB側の追加migrationの扱い(§8「migrationの巻戻し」は構造のみで、公開中は実行しない)をオーナーが決裁してから進める。**マーカーの削除は行わない**(マーカー無し=初回扱いになるが、移行先が空でないため移行は拒否され停止する。§7-4)。
+
+**このツールがしないこと**: DBへの書込(DDL/DMLなし)・migrationの適用・SQLiteの変更や削除・マーカーの新規作成/削除・Render/Git/Stripeへの接続。
 
 ## 8. ロールバック
 
