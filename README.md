@@ -6,6 +6,8 @@
 > 旧給与アプリのデータ移行(SQLite → PostgreSQL `legacy` schema)は**未実行**です。外部DB・デプロイは未決裁です。
 > マネージドPostgreSQL(Render)の初期化・一回限りの移行・検証・切替・ロールバック・資格情報ローテーションの手順は
 > [docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md](docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md)。スクリプトは既定で書込まず、確認値なしでは本番に何も実行しません。
+>
+> **2段階認証・DB接続制限・復旧(優先項目6)**: [2段階認証(TOTP+回復コード)](docs/TALMO_TWO_FACTOR_AUTH.md) / [DB接続制限・最小権限 runbook](docs/TALMO_DB_ACCESS_HARDENING_RUNBOOK.md) / [バックアップ・復旧 runbook](docs/TALMO_BACKUP_RESTORE_RUNBOOK.md) / [break-glass(二者承認の緊急解除)](docs/TALMO_BREAK_GLASS.md)。本番(`NODE_ENV=production`)は起動時に環境変数を検査し、不備があれば起動しません(`npm run ops:check-env` で事前確認)。
 
 
 毎月のCSVを取り込み、勤怠実績と支給額から給与明細を計算・確認し、A4の給与明細PDF(個別/ZIP一括)を発行する社内向け給与明細作成アプリです。

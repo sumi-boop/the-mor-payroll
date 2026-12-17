@@ -5,13 +5,16 @@ import { findTenantUserById } from "@/lib/talmo/authz";
 import { withTenant } from "@/lib/talmo/tenantContext";
 import { requireApiSession } from "@/lib/auth/apiAuth";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
+import { checkPassword } from "@/lib/auth/passwordPolicy";
+import { checkRateLimit } from "@/lib/talmo/rateLimit";
 import { deleteSession } from "@/lib/auth/session";
 import { recordAuditLog } from "@/lib/audit";
 
 const ChangePasswordSchema = z
   .object({
     currentPassword: z.string().min(1),
-    newPassword: z.string().min(12, "新しいパスワードは12文字以上で入力してください"),
+    // 長さ・推測されやすさは下で passwordPolicy(初期登録・再設定と同じ方針)により判定する。現在のパスワードは旧方針(短いもの)でも受け付ける
+    newPassword: z.string().min(1, "新しいパスワードを入力してください").max(500),
     confirmPassword: z.string().min(1),
   })
   .refine((value) => value.newPassword === value.confirmPassword, {
@@ -38,6 +41,11 @@ export async function POST(request: Request) {
     );
   }
 
+  try {
+    checkRateLimit(auth.session.userId, "change-password", 10);
+  } catch {
+    return NextResponse.json({ error: "操作が多すぎます。しばらく待ってからお試しください" }, { status: 429 });
+  }
   const isLegacy = auth.session.role === "admin";
   const user = isLegacy
     ? await prisma.legacyUser.findUnique({ where: { id: auth.session.userId } })
@@ -50,6 +58,10 @@ export async function POST(request: Request) {
   if (!currentPasswordValid) {
     return NextResponse.json({ error: "現在のパスワードが正しくありません" }, { status: 400 });
   }
+
+  // 初期登録・パスワード再設定と同じ方針(12文字以上・よく使われる/連番/ID・氏名を含むものは不可)。既存の短いパスワードでのログインは妨げない
+  const policy = checkPassword(parsed.data.newPassword, { loginId: user.loginId, names: [user.name] });
+  if (!policy.ok) return NextResponse.json({ error: policy.message }, { status: 400 });
 
   const sameAsCurrent = await verifyPassword(parsed.data.newPassword, user.passwordHash);
   if (sameAsCurrent) {

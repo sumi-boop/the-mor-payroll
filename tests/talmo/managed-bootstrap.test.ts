@@ -223,10 +223,13 @@ describe("sslmode=disable は Render 内部ホストを期待ホストと完全�
   const url = (h: string, mode = "disable") => `postgresql://talmo_app:pw-value-123@${h}:5432/talmo?sslmode=${mode}`;
   const parse = (h: string, expectHost = h, mode = "disable") => parseTarget(url(h, mode), "u", { host: expectHost, database: "talmo" });
 
-  it("内部ホスト(dpg-...、ドットなし)+ disable は合格。ホスト・DB名は従来どおり照合される", () => {
-    for (const h of ["dpg-abc123-a", "dpg-d1a2b3c4d5e6f7g8-a", "dpg-xyz"]) expect(parse(h).host).toBe(h);
-    expect(() => parse("dpg-abc123-a", "dpg-abc123-b")).toThrow(/expect-host/); // 期待ホスト不一致
-    expect(() => parseTarget(url("dpg-abc123-a"), "u", { host: "dpg-abc123-a", database: "other" })).toThrow(/DB名/);
+  it("内部ホスト(dpg-...、ドットなし)でも disable は拒否(平文の例外なし)。require 以上は合格し、ホスト・DB名は従来どおり照合される", () => {
+    for (const h of ["dpg-abc123-a", "dpg-d1a2b3c4d5e6f7g8-a", "dpg-xyz"]) {
+      expect(() => parse(h), h).toThrow(/sslmode/);
+      expect(parse(h, h, "require").host).toBe(h);
+    }
+    expect(() => parse("dpg-abc123-a", "dpg-abc123-b", "require")).toThrow(/expect-host/); // 期待ホスト不一致
+    expect(() => parseTarget(url("dpg-abc123-a", "require"), "u", { host: "dpg-abc123-a", database: "other" })).toThrow(/DB名/);
     expect(() => parseTarget(url("dpg-abc123-a"), "u", { host: undefined, database: "talmo" })).toThrow(/expect-host/);
   });
 
@@ -501,7 +504,7 @@ describe("既存DBへの追補(upgradeable): 履歴が厳密な先頭一致で�
     for (const m of repoMigrations().slice(1)) {
       const text = fs.readFileSync(path.join(dir, m.name, "migration.sql"), "utf8").split("\n").filter((l) => !l.trim().startsWith("--")).join("\n");
       for (const hit of text.matchAll(/CREATE TABLE\s+(?:IF NOT EXISTS\s+)?(?:(\w+)\.)?"?(\w+)"?/gi)) {
-        if (hit[1] === "app_private") continue; // 秘密値の表は期待の固定部分(expectedRelations)に含まれる
+        if (hit[1] === "app_private" && hit[2] === "tenant_secret") continue; // 秘密値の表は期待の固定部分(expectedRelations)に含まれる(break_glass_approver は追補対象のため含める)
         created.push(`${hit[1] ?? "public"}.${hit[2]}`);
       }
     }

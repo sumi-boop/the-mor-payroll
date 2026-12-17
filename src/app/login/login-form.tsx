@@ -30,7 +30,9 @@ export function LoginForm() {
         setLoading(false);
         return;
       }
-      router.push("/");
+      const data = (await res.json().catch(() => ({}))) as { next?: string };
+      // 2段階認証が必要なら、その画面へ(未完了のうちは業務の画面には進めない)
+      router.push(typeof data.next === "string" && data.next.startsWith("/") && !data.next.startsWith("//") ? data.next : "/");
       router.refresh();
     } catch {
       setError("通信エラーが発生しました");

@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { verifySession } from "@/lib/auth/dal";
 import { homePathFor } from "@/lib/talmo/home";
 import { TalmoHeader } from "./talmo/talmo-header";
+import { StepUpHost } from "./talmo/step-up-host";
 
 const ROLE_LABEL: Record<string, string> = { employee: "従業員", manager: "店長", payroll: "給与担当" };
 
@@ -11,6 +12,7 @@ export default async function TalmoLayout({ children }: { children: React.ReactN
   return (
     <div className="flex min-h-full flex-1 flex-col">
       <TalmoHeader userName={session.name} role={session.role} roleLabel={ROLE_LABEL[session.role]} />
+      <StepUpHost />
       <main id="main" className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 sm:px-4">
         {children}
       </main>

@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { type ApiOutcome, Section, StateBadge, StatusLine, api, useAction } from "../kit";
+import { type ApiOutcome, Section, StateBadge, StatusLine, api, fetchWithStepUp, useAction } from "../kit";
 
 type Row = { employeeId: string; employeeNumber: string; name: string; registered: boolean; updatedAt: string | null; complete: boolean; missing: string[] };
 type ListRes = { maxExport: number; total: number; completeCount: number; employees: Row[] };
@@ -19,7 +19,7 @@ const CONFIRM_WORD = "口座番号を含める";
 
 async function download(path: string, body: unknown): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
-    const res = await fetch(`/api/talmo/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const res = await fetchWithStepUp(`/api/talmo/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) return { ok: false, error: ((await res.json().catch(() => ({}))) as { error?: string }).error ?? "出力に失敗しました" };
     const blob = await res.blob();
     const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get("Content-Disposition") ?? "")?.[1];

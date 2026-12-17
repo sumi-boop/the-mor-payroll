@@ -6,11 +6,49 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
+// 高感度操作(給与確定・口座CSVなど)は、サーバーが step_up_required を返す。画面の追加確認ダイアログ(StepUpHost)を開き、
+// 認証アプリのコードが確認できたら、同じ要求を一度だけやり直す。ダイアログが無い画面では、そのままエラーとして扱う。
+let stepUpPrompt: (() => Promise<boolean>) | null = null;
+export function registerStepUpPrompt(fn: () => Promise<boolean>) {
+  stepUpPrompt = fn;
+  return () => { if (stepUpPrompt === fn) stepUpPrompt = null; };
+}
+
+export async function fetchWithStepUp(input: string, init?: RequestInit): Promise<Response> {
+  let res = await fetch(input, init);
+  if (res.status === 403 && stepUpPrompt) {
+    const body = (await res.clone().json().catch(() => null)) as { code?: string } | null;
+    if (body?.code === "step_up_required" && (await stepUpPrompt())) res = await fetch(input, init);
+  }
+  return res;
+}
+
+/** ファイル(CSV等)を、step-up付きで取得して保存する。<a href> のGETだと追加確認ができないため、この関数を使う */
+export async function downloadWithStepUp(path: string, fallbackName: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithStepUp(`/api/talmo/${path}`);
+    if (!res.ok) return { ok: false, error: ((await res.json().catch(() => ({}))) as { error?: string }).error ?? "ダウンロードに失敗しました" };
+    const blob = await res.blob();
+    const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get("Content-Disposition") ?? "")?.[1];
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name ? decodeURIComponent(name) : fallbackName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "通信に失敗しました" };
+  }
+}
+
 export type ApiOutcome<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
 
 export async function api<T = unknown>(path: string, init?: { method?: "GET" | "POST"; body?: unknown }): Promise<ApiOutcome<T>> {
   try {
-    const res = await fetch(`/api/talmo/${path}`, {
+    const res = await fetchWithStepUp(`/api/talmo/${path}`, {
       method: init?.method ?? "GET",
       headers: init?.body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,

@@ -42,6 +42,15 @@ services:
         sync: false
       - key: TALMO_CUTOVER_MARKER_PATH
         sync: false
+      # --- 2段階認証・暗号化鍵・定時実行(値は書かない。起動時検査(src/instrumentation.ts)が、未設定・弱い値・PII鍵との同一値を拒否して起動を止める) ---
+      - key: TALMO_PII_ENCRYPTION_KEY_V1
+        sync: false
+      - key: TALMO_TOTP_ENCRYPTION_KEY_V1
+        sync: false
+      - key: TALMO_SCHEDULER_SECRET
+        sync: false
+      # --- DB接続の上限(任意。未設定なら安全な既定値。docs/TALMO_DB_ACCESS_HARDENING_RUNBOOK.md) ---
+      # DB_POOL_MAX / DB_STATEMENT_TIMEOUT_MS / DB_LOCK_TIMEOUT_MS / DB_IDLE_IN_TRANSACTION_TIMEOUT_MS / DB_APPLICATION_NAME は必要になったときだけ追加する
       # --- Stripe・公開基盤(値は書かない。Renderのダッシュボードで運用者が設定する) ---
       - key: STRIPE_RESTRICTED_KEY
         sync: false

@@ -44,10 +44,13 @@ Render の管理ロールは BYPASSRLS を付与できません。そのため *
    | 用途 | 接続先 | sslmode |
    |---|---|---|
    | **bootstrap(§3)・手元からの検証(§5)**。管理ロール等 | Render の **External(外部)URL**(`*.render.com`) | **`require` 以上が必須**(`verify-ca` / `verify-full` も可)。**`disable` は拒否** |
-   | **本番 Render Web Service(§7)**。`APP_DATABASE_URL` / `TALMO_BATCH_DATABASE_URL` | 同一リージョンの **Internal(内部)ホスト**(`dpg-…`。ドットなし) | 内部ホストに限り **`sslmode=disable` を許可** |
+   | **本番 Render Web Service(§7)**。`APP_DATABASE_URL` / `TALMO_BATCH_DATABASE_URL` | 同一リージョンの **Internal(内部)ホスト**(`dpg-…`。ドットなし) | 内部ホストも **`sslmode=require` 以上が必須**(優先項目6で、内部ホストの `disable` 例外を撤去) |
 
-   `disable` の許可条件(ツールが機械的に強制): ホスト名が厳格な形式 `^dpg-[a-z0-9]+(?:-[a-z0-9]+)*$`(ドット・IP・大文字・不正文字・類似名は不可)で、かつ `--expect-host` / `TALMO_EXPECT_DB_HOST` と**完全一致**。それ以外のホスト(外部ホスト・一般ホスト・IP)で `disable`・未指定・`prefer` などを指定すると拒否される。
-   理由: 内部ホストは Render のプライベートネットワーク内の通信で、Node の `pg` は `sslmode=require` を証明書検証つき(verify-full 相当)として扱い、Render 内部の自己署名証明書で `self-signed certificate` となり接続できないため(psql の `require` は暗号化のみで検証しないため成功する)。外部経路でこの例外は使わない。ユーザー・DB名・ホストの照合、秘密値の伏せ字、fail-closed は変わらない。
+   (旧記述「`disable` の許可条件」は撤去。下の更新を参照)
+   (旧記述の理由欄は撤去。内部ホストも `sslmode=require` でTLS暗号化する。)
+
+   > **更新(優先項目6)**: 本記述のうち「内部ホストでは `sslmode=disable` を許可」は**撤去**しました。本番アプリの起動時検査(`src/instrumentation.ts`・`scripts/talmo-start.ts`)と手元のツール(`parseTarget`)は、内部・外部とも `sslmode=require` 以上を必須とし、`disable` は拒否します(平文の例外・オプトイン用の環境変数はありません)。詳細は docs/TALMO_DB_ACCESS_HARDENING_RUNBOOK.md §3.1。
+
 
 ## 3. 空DBゲート → bootstrap
 
@@ -151,8 +154,8 @@ npm run db:legacy:verify -- --source "$SRC" --expect-sha256 "$SHA" --url-env TAL
 2. **環境変数を設定**(Render ダッシュボード。`sync:false` の項目。値をチケット・ログに書かない):
    | 変数 | 値 |
    |---|---|
-   | `APP_DATABASE_URL` | `talmo_app` の接続URL。**同一リージョンの内部ホスト `dpg-…` + `sslmode=disable`**(§2-4。外部ホストなら `sslmode=require` 以上) |
-   | `TALMO_BATCH_DATABASE_URL` | `talmo_batch` の接続URL(`APP_DATABASE_URL` と同じ内部ホスト・`sslmode=disable`。初回の移行・毎回の起動前確認にだけ使う。Nextには渡らない) |
+   | `APP_DATABASE_URL` | `talmo_app` の接続URL。**同一リージョンの内部ホスト `dpg-…` + `sslmode=require`**(§2-4。外部ホストも `require` 以上) |
+   | `TALMO_BATCH_DATABASE_URL` | `talmo_batch` の接続URL(`APP_DATABASE_URL` と同じ内部ホスト・`sslmode=require`。初回の移行・毎回の起動前確認にだけ使う。Nextには渡らない) |
    | `TALMO_EXPECT_DB_HOST` / `TALMO_EXPECT_DB_NAME` | 接続先のホスト名 / DB名(上記2つのURLと一致しなければ停止) |
    | `TALMO_SOURCE_SQLITE_PATH` | `/data/prod-before-postgres-20261216.db`(**`prod.db` ではなく不変バックアップ**) |
    | `TALMO_SOURCE_SHA256` | 運用者が記録・二重確認したSHA-256(64桁) |

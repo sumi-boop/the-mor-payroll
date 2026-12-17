@@ -72,6 +72,13 @@ async function tenantTables(): Promise<string[]> {
   });
 }
 
+/** 2FA・break-glass の表: RLSは有効だが、ポリシーも表権限もどのロールにも無い(DB関数だけが読み書きする。専用の試験: tests/talmo/two-factor-db.test.ts) */
+const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events"];
+/** アプリ通常ロールが表として読み書きするテナント表 */
+async function appTables(): Promise<string[]> {
+  return (await tenantTables()).filter((t) => !FUNCTION_ONLY.includes(t));
+}
+
 async function seedBusyWorld() {
   // 2法人それぞれに、勤怠・給与・出力・監査まで行を作る
   await workShift(w.emp1, w.d.store1.id, "2026-12-08", "09:00", "18:00", { breakStart: "12:00", breakEnd: "13:00" });
@@ -151,7 +158,7 @@ describe("DBロールの分離(アプリ通常ロール / バッチ・移行ロ�
 describe("RLSの網羅(全テナント表・旧表)", () => {
   it("すべてのテーブルでRLSが有効で、ポリシーを持つ。テナント表は companyId が NOT NULL・空文字不可・変更不可で、先頭に companyId を持つ索引がある", async () => {
     const tables = await tenantTables();
-    expect(tables.length).toBe(35); // 通知・アカウント6(notifications, notification_deliveries, notification_preferences, user_contacts, account_invitations, password_reset_tokens)を含む。業務25 + 契約・課金2 + 個人情報1(employee_private_profiles) + 確定版の振込先スナップショット1(payroll_line_bank_snapshots)(billing_accounts / billing_checkout_sessions)
+    expect(tables.length).toBe(38); // 2FA・break-glass(関数専用)3表を含む。 通知・アカウント6(notifications, notification_deliveries, notification_preferences, user_contacts, account_invitations, password_reset_tokens)を含む。業務25 + 契約・課金2 + 個人情報1(employee_private_profiles) + 確定版の振込先スナップショット1(payroll_line_bank_snapshots)(billing_accounts / billing_checkout_sessions)
     await withClient("admin", async (c) => {
       const all = await c.query(
         `SELECT n.nspname AS schema, c.relname AS name, c.relrowsecurity AS rls,
@@ -159,10 +166,12 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relname <> '_prisma_migrations'`
       );
-      expect(all.rows.length).toBe(35 + 1 + 7); // テナント表29 + companies + legacy 7
+      expect(all.rows.length).toBe(38 + 1 + 7); // テナント表38 + companies + legacy 7
       for (const r of all.rows) {
         expect(r.rls, `${r.schema}.${r.name} のRLS`).toBe(true);
-        expect(r.policies, `${r.schema}.${r.name} のポリシー`).toBeGreaterThanOrEqual(1);
+        // 関数専用の表は、ポリシーを持たない(=アプリ・バッチのどのロールも表として読み書きできない)ことが正しい姿
+        if (FUNCTION_ONLY.includes(r.name)) expect(r.policies, `${r.name} はポリシーなし`).toBe(0);
+        else expect(r.policies, `${r.schema}.${r.name} のポリシー`).toBeGreaterThanOrEqual(1);
       }
       for (const t of tables) {
         const col = await c.query(`SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name='companyId'`, [t]);
@@ -198,7 +207,7 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
            AND (SELECT count(*) FROM unnest(conkey) k JOIN pg_attribute a ON a.attrelid = conrelid AND a.attnum = k WHERE a.attname = 'companyId') = 1
            AND array_length(conkey, 1) = 2`
       );
-      expect(fk.rows.length).toBe(42); // 通知・アカウント系の複合FK10 + 28 + store_staffing_requirements(storeId, companyId) + billing_checkout_sessions(userId, companyId) + employee_private_profiles(employeeId, companyId) + payroll_line_bank_snapshots(employeeId, companyId)。(runLineId, companyId, runId, employeeId) の4列FKはここでは数えない
+      expect(fk.rows.length).toBe(44); // 2FA(user_two_factor / two_factor_recovery_codes の (userId, companyId))2 + 通知・アカウント系の複合FK10 + 28 + store_staffing_requirements(storeId, companyId) + billing_checkout_sessions(userId, companyId) + employee_private_profiles(employeeId, companyId) + payroll_line_bank_snapshots(employeeId, companyId)。(runLineId, companyId, runId, employeeId) の4列FKはここでは数えない
       const trg = await c.query(`SELECT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'trg_same_company_refs'`);
       expect(trg.rows.map((r) => r.t).sort()).toEqual(
         ["account_invitations", "password_reset_tokens", "attendance_closes", "attendance_corrections", "audit_logs", "deduction_decisions", "holiday_dates", "monthly_overtime_inputs", "pay_rules", "payroll_outputs", "payroll_run_lines", "payroll_runs", "shift_change_logs", "shift_publications"].sort()
@@ -210,7 +219,7 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
 describe("fail-closed: 法人コンテキストが無い・偽造された接続", () => {
   it("コンテキスト無しの生SQLは、全テナント表で0行を返し、書き込みは拒否される", async () => {
     await seedBusyWorld();
-    const tables = await tenantTables();
+    const tables = await appTables();
     await withClient("app", async (c) => {
       for (const t of [...tables, "companies"]) {
         const r = await c.query(`SELECT count(*)::int AS n FROM "${t}"`);
@@ -299,7 +308,7 @@ describe("検証済み法人コンテキスト(app_auth.enter_tenant)", () => {
 describe("生SQLでの法人分離(全テナント表)", () => {
   it("法人Aのコンテキストでは、全テナント表で法人Aの行だけが見え、件数は管理ロールで数えた法人Aの件数と一致する(法人Bも同様)", async () => {
     await seedBusyWorld();
-    const tables = await tenantTables();
+    const tables = await appTables();
     for (const [mine, other, user] of [
       [w.d.companyA.id, w.d.companyB.id, w.d.users.payA.id],
       [w.d.companyB.id, w.d.companyA.id, w.d.users.payB.id],
@@ -327,7 +336,9 @@ describe("生SQLでの法人分離(全テナント表)", () => {
     await asTenant(w.d.companyA.id, w.d.users.payA.id, async (c) => {
       const upd = await c.query(`UPDATE employees SET name = 'ハッキング' WHERE id = $1`, [w.d.empB.id]);
       expect(upd.rowCount).toBe(0);
-      const del = await c.query(`DELETE FROM payroll_runs WHERE "companyId" = $1`, [w.d.companyB.id]);
+      // 確定済みの給与期間はアプリ通常ロールでは削除自体できない(DELETE権限なし。最小権限)。削除できる表(シフト割当)では他法人の行は0件
+      await denied(c, `DELETE FROM payroll_runs WHERE "companyId" = $1`, [w.d.companyB.id], /permission denied/);
+      const del = await c.query(`DELETE FROM shift_assignments WHERE "companyId" = $1`, [w.d.companyB.id]);
       expect(del.rowCount).toBe(0);
       const upd2 = await c.query(`UPDATE payroll_runs SET status = 'finalized' WHERE "companyId" = $1`, [w.d.companyB.id]);
       expect(upd2.rowCount).toBe(0);

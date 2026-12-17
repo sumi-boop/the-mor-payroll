@@ -28,6 +28,8 @@ type Route = {
   /** 個人情報API: 利用者ごとの1分あたりの上限と、入力の不備を項目名つきで返すか */
   limit?: number;
   detailedErrors?: boolean;
+  /** 高感度操作: 直近の第二要素の確認(step-up。セッションの stepUpAt が有効時間内)を要求する。HTTPの入口(route.ts)で強制する */
+  stepUp?: boolean;
   handler: (ctx: Ctx, input: never) => Promise<ApiResult | unknown> };
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -54,6 +56,14 @@ function sensitive<S extends z.ZodType>(
   handler: (ctx: Ctx, input: z.infer<S>) => Promise<unknown>
 ): Route {
   return { ...route(roles, schema, handler), limit, detailedErrors: true };
+}
+
+/** 高感度操作の印(給与確定・口座を含むCSV・他人のパスワード再設定リンクの発行)。 */
+const stepUp = (r: Route): Route => ({ ...r, stepUp: true });
+
+/** この操作に step-up が必要か(HTTPの入口が、セッションの step-up を確認するために使う) */
+export function requiresStepUp(method: string, path: string): boolean {
+  return ROUTES[`${method} ${path}`]?.stepUp === true;
 }
 
 const q = (ctx: Ctx, key: string) => ctx.query.get(key) ?? "";
@@ -135,12 +145,12 @@ export const ROUTES: Record<string, Route> = {
     ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: false })),
   })),
   // 完全な口座番号を含める専用操作。確認の合言葉(confirm)が無ければ実行しない。監査ログは別の操作名
-  "POST payroll/private-profiles/export-with-bank": sensitive(
+  "POST payroll/private-profiles/export-with-bank": stepUp(sensitive(
     ["payroll"],
     z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT), confirm: z.literal("INCLUDE_FULL_BANK_ACCOUNT") }),
     5,
     async ({ db, actor }, input) => ({ kind: "binary" as const, ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: true })) })
-  ),
+  )),
 
   // ---- 曜日・時間帯別の必要人数(店長=担当店舗 / 給与担当=自法人の全店舗)。法人はActorで決め、入力の法人IDは読まない ----
   "GET staffing/stores": route(["manager", "payroll"], null, ({ db, actor }) => staffing.listStaffingStores(db, actor)),
@@ -181,7 +191,7 @@ export const ROUTES: Record<string, Route> = {
   "POST accounts/invitations/reissue": sensitive(["payroll", "manager"], z.strictObject({ id }), 30, ({ db, actor }, input) => accounts.reissueInvitation(db, actor, input)),
   "POST accounts/invitations/revoke": sensitive(["payroll", "manager"], z.strictObject({ id }), 30, ({ db, actor }, input) => accounts.revokeInvitation(db, actor, input)),
   "GET accounts/users": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listAccounts(db, actor)),
-  "POST accounts/password-resets": sensitive(["payroll", "manager"], z.strictObject({ userId: id }), 30, ({ db, actor }, input) => accounts.issuePasswordReset(db, actor, input)),
+  "POST accounts/password-resets": stepUp(sensitive(["payroll", "manager"], z.strictObject({ userId: id }), 30, ({ db, actor }, input) => accounts.issuePasswordReset(db, actor, input))),
   "POST accounts/password-resets/revoke": sensitive(["payroll", "manager"], z.strictObject({ userId: id }), 30, ({ db, actor }, input) => accounts.revokePasswordReset(db, actor, input)),
 
   // ---- 通知の配信履歴・再試行・状態(給与担当のみ) ----
@@ -218,10 +228,10 @@ export const ROUTES: Record<string, Route> = {
   "GET payroll/runs": route(["payroll"], null, ({ db, actor, query }) => pay.listRuns(db, actor, query.get("month") ?? "")),
   "GET payroll/run": route(["payroll"], null, ({ db, actor, query }) => pay.getRun(db, actor, query.get("id") ?? "")),
   "POST payroll/compute": route(["payroll"], z.object({ targetMonth: month, payDate: date }), ({ db, actor }, input) => pay.computeDraft(db, actor, input)),
-  "POST payroll/finalize": route(["payroll"], z.object({ runId: id }), ({ db, actor }, input) => pay.finalizeRun(db, actor, input)),
+  "POST payroll/finalize": stepUp(route(["payroll"], z.object({ runId: id }), ({ db, actor }, input) => pay.finalizeRun(db, actor, input))),
   // 振込一覧: 確定時の暗号化スナップショットを復号する経路(画面は口座番号をマスク / CSVは完全な口座番号)。給与担当のみ・レート制限つき
   "GET payroll/transfer-list": sensitive(["payroll"], null, 60, ({ db, actor, query }) => out.transferList(db, actor, query.get("id") ?? "")),
-  "GET payroll/transfer-csv": sensitive(["payroll"], null, 10, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) })),
+  "GET payroll/transfer-csv": stepUp(sensitive(["payroll"], null, 10, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) }))),
   "GET payroll/payslip-zip": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipZip(db, actor, query.get("id") ?? "")) })),
   "GET payroll/payslip-pdf": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipPdfByLine(db, actor, query.get("id") ?? "")) })),
 };

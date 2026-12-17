@@ -16,6 +16,9 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import JSZip from "jszip";
+import { Client } from "pg";
+import { base32Decode, base32Encode, totp } from "../src/lib/auth/totp";
+import { encryptTotpSecret } from "../src/lib/auth/totpCrypto";
 import { assertLocalDisposableUrl, bootstrapRoles, DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, dropDatabase, recreateDatabase, urlWith } from "./lib/local-db";
 
 const [W, H, OUT] = [Number(process.argv[2] ?? 390), Number(process.argv[3] ?? 844), process.argv[4] ?? "evidence/browser"];
@@ -154,12 +157,34 @@ async function shot(name: string) {
   const r = await cdp.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   fs.writeFileSync(path.join(OUT, `${String(++shotNo).padStart(2, "0")}-${name}.png`), Buffer.from(r.data, "base64"));
 }
+// 店長・給与担当は2段階認証が必須(本番と同じ挙動)。この試験では、使い捨てDBに架空の認証アプリの秘密を登録しておき、TOTPを計算して入力する
+const TOTP_KEYS: Record<string, string> = {}; // loginId -> base32の秘密(架空・この実行だけ)
+let adminDb: Client | undefined;
+async function enrollTotp(adminUrl: string, loginIds: string[]) {
+  adminDb = new Client({ connectionString: adminUrl });
+  await adminDb.connect();
+  for (const id of loginIds) {
+    const u = (await adminDb.query<{ id: string; companyId: string }>(`SELECT id, "companyId" FROM users WHERE "loginId" = $1`, [id])).rows[0];
+    const secret = base32Encode(crypto.randomBytes(20));
+    const { encrypted, keyVersion } = encryptTotpSecret(secret, { companyId: u.companyId, userId: u.id }, process.env);
+    await adminDb.query(`INSERT INTO user_two_factor ("userId","companyId","encryptedSecret","secretKeyVersion","enabledAt","recoveryGeneration") VALUES ($1,$2,$3,$4,now(),1)`, [u.id, u.companyId, encrypted, keyVersion]);
+    TOTP_KEYS[id] = secret;
+  }
+}
 async function login(loginId: string, landing: string) {
   await cdp.send("Network.clearBrowserCookies");
   await nav("/login");
   await setById("loginId", loginId);
   await setById("password", PASSWORD);
   await clickText("ログイン");
+  if (TOTP_KEYS[loginId]) {
+    await waitFor(`location.pathname === "/login/two-factor"`, "2段階認証の確認画面");
+    // 同じ時間枠のコードは再利用できない(リプレイ防止)ので、この試験では使用済みの枠を戻してから入力する
+    await adminDb!.query(`UPDATE user_two_factor SET "lastUsedStep" = NULL, "failedAttempts" = 0, "lockedUntil" = NULL WHERE "userId" = (SELECT id FROM users WHERE "loginId" = $1)`, [loginId]);
+    await sleep(300);
+    await setById("tf-code", totp(base32Decode(TOTP_KEYS[loginId]), Date.now()));
+    await clickText("確認してログイン");
+  }
   try {
     await waitFor(`location.pathname === ${q(landing)}`, `${landing} へ遷移`);
   } catch (e) {
@@ -186,11 +211,19 @@ async function setup() {
   await bootstrapRoles(base, { app: DEFAULT_LOCAL_APP_PASSWORD, batch: DEFAULT_LOCAL_BATCH_PASSWORD });
   const adminUrl = urlWith(base, { database: E2E_DB });
   const appUrl = urlWith(adminUrl, { user: "talmo_app", password: DEFAULT_LOCAL_APP_PASSWORD });
+  // アプリ(next start = production)は起動時検査があるため、本番と同じ形(強い秘密・PII鍵・TOTP鍵・定時実行の署名・管理URLなし)で起動する。値はこの実行だけの乱数
+  const keys = { TALMO_PII_ENCRYPTION_KEY_V1: crypto.randomBytes(32).toString("base64"), TALMO_TOTP_ENCRYPTION_KEY_V1: crypto.randomBytes(32).toString("base64") };
+  Object.assign(process.env, keys); // enrollTotp(このプロセス)でも同じ鍵を使う
   const env = { ...process.env, DATABASE_URL: adminUrl, APP_DATABASE_URL: appUrl, SESSION_SECRET: crypto.randomBytes(24).toString("hex"), PRISMA_HIDE_UPDATE_MESSAGE: "1", CHECKPOINT_DISABLE: "1" };
   execFileSync("npx", ["prisma", "migrate", "deploy"], { env, stdio: "ignore" });
   execFileSync("npx", ["tsx", "prisma/seed-talmo.ts"], { env, stdio: "ignore" });
+  await enrollTotp(adminUrl, ["mgr-a1", "mgr-a2", "pay-a"]);
+  const { DATABASE_URL: _admin, ...serverBase } = env as Record<string, string | undefined>; // アプリ本体には管理・バッチのURLを渡さない
+  void _admin;
+  delete serverBase.TALMO_BATCH_DATABASE_URL;
+  const serverEnv = <NodeJS.ProcessEnv><unknown>{ ...serverBase, TALMO_SCHEDULER_SECRET: crypto.randomBytes(32).toString("hex"), TALMO_EMAIL_PROVIDER: "" };
   try { await fetch(`${BASE}/login`); throw new Error(`ポート${PORT}が使用中です`); } catch (e) { if (e instanceof Error && e.message.startsWith("ポート")) throw e; }
-  server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...env, NEXT_TELEMETRY_DISABLED: "1" }, stdio: "ignore", detached: true });
+  server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...serverEnv, NEXT_TELEMETRY_DISABLED: "1" }, stdio: process.env.E2E_SERVER_LOG ? ["ignore", fs.openSync(process.env.E2E_SERVER_LOG, "a"), fs.openSync(process.env.E2E_SERVER_LOG, "a")] : "ignore", detached: true });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(`${BASE}/login`)).ok) break; } catch {} await sleep(500); }
   chrome = spawn(CHROME, ["--headless=new", `--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "about:blank"], { stdio: "ignore" });
   cdp = await Cdp.connect();
@@ -203,6 +236,7 @@ async function teardown() {
   // npx経由で起動した子プロセスごと止める(プロセスグループへ送信)
   if (server?.pid) { try { process.kill(-server.pid, "SIGKILL"); } catch {} }
   await sleep(500);
+  try { await adminDb?.end(); } catch {}
   try { await dropDatabase(assertLocalDisposableUrl(process.env.DATABASE_URL).toString(), E2E_DB); } catch {}
   fs.rmSync(profile, { recursive: true, force: true });
 }
@@ -508,8 +542,12 @@ async function main() {
     const files = Object.keys(zip.files);
     const yenNum = (s: string) => Number(s.replace(/[^\d-]/g, ""));
     if (files.length !== Number(screen.count)) throw new Error(`ZIPの件数${files.length}≠画面${screen.count}`);
-    const csvRows = csvRes.buf.toString("utf8").replace(/^﻿/, "").trim().split("\r\n").slice(1);
-    const csvTotal = csvRows.reduce((s, r) => s + Number(r.split('","')[4]), 0);
+    const csvLines = csvRes.buf.toString("utf8").replace(/^﻿/, "").trim().split("\r\n");
+    const csvRows = csvLines.slice(1);
+    // 列の位置は出力形式(口座スナップショットの有無)で変わるため、見出しの「振込額」から探す
+    const amountCol = csvLines[0].replace(/^"|"$/g, "").split('","').indexOf("振込額");
+    if (amountCol < 0) throw new Error("CSVに振込額の列がありません");
+    const csvTotal = csvRows.reduce((s, r) => s + Number(r.replace(/^"|"$/g, "").split('","')[amountCol]), 0);
     const tlText = await ev<string>(`document.querySelector('[data-testid=transfer-total]').innerText`);
     const tlTotal = yenNum(tlText.split("合計")[1]);
     const screenTransfer = yenNum(screen.transfer.split("/")[1]);
@@ -549,6 +587,37 @@ async function main() {
     await waitFor(`location.pathname === '/talmo/employee'`, "旧画面から従業員画面へ戻る");
     return "403 x3 / /dashboard→/talmo/employee";
   });
+
+  // 2段階認証(従業員は任意): 画面から設定 → QR(画面内で生成)→ TOTP確認 → 回復コード(一度だけ表示)→ 次のログインでは確認が必要
+  await login("emp-a1", "/talmo/employee");
+  await check("従業員: 2段階認証を画面から有効化(パスワード再確認→QR→TOTP確認→回復コード)し、次回ログインで確認を求められる", async () => {
+    await nav("/account/two-factor");
+    await waitFor(bodyHas("2段階認証を設定する"), "設定ページ");
+    await shot("two-factor-intro");
+    await clickText("2段階認証を設定する");
+    await setById("tf-password", PASSWORD);
+    await clickText("次へ(QRコードを表示)");
+    await waitFor(`document.querySelector('svg[role=img], [data-testid=totp-qr] svg')`, "QRコード(画面内で生成)");
+    await shot("two-factor-qr");
+    await ev(`document.querySelectorAll("details").forEach((d) => { d.open = true; })`); // 手入力用の秘密は折りたたみの中
+    await sleep(300);
+    const secret = await ev<string>(`(document.body.innerText.replace(/\\s+/g,'').match(/[A-Z2-7]{32}/)||[''])[0]`);
+    if (!secret) throw new Error("手入力用の秘密が画面にない");
+    const external = await ev<number>(`[...document.querySelectorAll('img,script,link,iframe')].filter(e=>{const u=e.src||e.href||'';return u && !u.startsWith(location.origin) && !u.startsWith('data:') && !u.startsWith('blob:')}).length`);
+    if (external) throw new Error("外部リソースを読み込んでいる");
+    await setById("tf-confirm", totp(base32Decode(secret), Date.now()));
+    await clickText("確認して有効にする");
+    await waitFor(bodyHas("回復コードを保管してください"), "回復コードの表示");
+    const codes = await ev<string[]>(`document.body.innerText.match(/[2-9A-HJKMNP-Z]{5}-[2-9A-HJKMNP-Z]{5}/g) || []`);
+    if (new Set(codes).size !== 10) throw new Error(`回復コードが10個でない: ${codes.length}`);
+    await shot("two-factor-recovery");
+    const m = await ev<{ s: number; i: number }>("({s: document.documentElement.scrollWidth, i: window.innerWidth})");
+    if (m.s > m.i) throw new Error(`横スクロール ${m.s}>${m.i}`);
+    TOTP_KEYS["emp-a1"] = secret;
+    return "QRは画面内で生成・外部リソースなし / 回復コード10個 / 横スクロールなし";
+  });
+  await login("emp-a1", "/talmo/employee"); // 有効化後は、パスワードの後に確認画面を経由してログインできる
+  await check("従業員: 2FA有効後のログインは確認画面を経由する", async () => "TOTP確認後に従業員画面へ");
 
   // 画面幅の最終確認(主要ページを開いて横スクロール判定)
   for (const [who, id, landing] of [["employee", "emp-a1", "/talmo/employee"], ["manager", "mgr-a1", "/talmo/manager"], ["payroll", "pay-a", "/talmo/payroll"]] as const) {

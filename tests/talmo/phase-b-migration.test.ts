@@ -54,12 +54,27 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    const appliedWith2fa = await state();
+    expect(appliedWith2fa).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 68, tables: 46 }); // 2FA・break-glassの関数専用3表(RLS有効・ポリシーなし)+ トリガー6(users版数1・回復コード1・追記専用1・法人不変3)
+
+    // ロールバック(10/10): アプリ2FA・セッション失効用バージョン・break-glass。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000700_two_factor_auth.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000700_two_factor_auth.down.sql"));
     const applied = await state();
-    expect(applied.tables).toBe(43); // companies + テナント表35(契約・課金2・個人情報1・振込先スナップショット1・通知4・招待/再設定2を含む) + legacy 7。処理済みWebhookの台帳(app_billing)・定時実行の記録(app_notify)は別スキーマで数えない
-    expect(applied.rls).toBe(43);
-    expect(applied.policies).toBe(83); // 75 + 通知系(notifications 2 / notification_deliveries 2 / notification_preferences 1 / user_contacts 1)+ 招待・再設定(account_invitations 1 / password_reset_tokens 1)+ 店長用の配信状態の閲覧1
-    expect(applied.helperSchemas).toBe(5); // app_auth / app_guard / app_private / app_billing / app_notify
-    expect(applied.triggers).toBe(62); // 50 + 通知系(法人不変4 + 配信の状態ガード1)+ 招待・再設定(法人不変2 + 同法人参照2 + 消費済み不変2)+ 退職でログイン不可1
+    expect(applied).toEqual({ rls: 43, policies: 83, helperSchemas: 5, triggers: 62, tables: 43 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_auth' AND (p.proname LIKE 'two_factor_%' OR p.proname IN ('break_glass_execute','_tf_company','_tf_audit','_tf_replace_recovery'))`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_private' AND p.proname LIKE 'break_glass%' OR to_regclass('app_private.break_glass_approver') IS NOT NULL AND false`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('public.user_two_factor') AS a, to_regclass('public.two_factor_recovery_codes') AS b, to_regclass('public.break_glass_events') AS c`))[0]).toEqual({ a: null, b: null, c: null });
+    expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name IN ('sessionVersion', 'twoFactorVersion')`)).length).toBe(0);
+    // 認証用関数は元の列構成(8列)へ戻り、最小権限化(DELETE権限の剥奪)も元に戻る
+    expect((await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM information_schema.parameters WHERE specific_schema = 'app_auth' AND parameter_mode = 'OUT' AND specific_name LIKE 'find_user_by_id%'`))[0].n).toBe(8);
+    expect((await query<{ p: boolean }>(adminUrl, `SELECT has_table_privilege('talmo_app', 'public.payroll_runs', 'DELETE') AS p`))[0].p).toBe(true);
+    // 再適用で元に戻る → 再び外す
+    await exec(adminUrl, sql("prisma/migrations/20261217000700_two_factor_auth/migration.sql"));
+    expect(await state()).toEqual(appliedWith2fa);
+    expect((await query<{ p: boolean }>(adminUrl, `SELECT has_table_privilege('talmo_app', 'public.payroll_runs', 'DELETE') AS p`))[0].p).toBe(false);
+    await exec(adminUrl, sql("prisma/rollback/20261217000700_two_factor_auth.down.sql"));
+    expect(await state()).toEqual(applied);
 
     // ロールバック(9/9): 招待・パスワード再設定。最も新しいmigrationなので最初に外す。2回流しても失敗しない
     await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
@@ -148,7 +163,10 @@ describe("migration の適用とロールバック(空のDB)", () => {
     await exec(adminUrl, sql("prisma/migrations/20261217000500_notification_outbox/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261217000600_account_invitations_password_reset/migration.sql"));
     expect(await state()).toEqual(applied);
+    await exec(adminUrl, sql("prisma/migrations/20261217000700_two_factor_auth/migration.sql"));
+    expect(await state()).toEqual(appliedWith2fa);
 
+    await exec(adminUrl, sql("prisma/rollback/20261217000700_two_factor_auth.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000500_notification_outbox.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));

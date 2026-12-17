@@ -67,9 +67,15 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
             </Link>
           ))}
           <Link
+            href="/account/two-factor"
+            className="ml-auto border-b-2 border-transparent px-3 py-2 text-sm hover:text-primary"
+          >
+            セキュリティ設定
+          </Link>
+          <Link
             href="/talmo/notifications"
             aria-current={pathname === "/talmo/notifications" ? "page" : undefined}
-            className={cn("ml-auto flex items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
+            className={cn("flex items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
           >
             お知らせ
             {unread > 0 && <span className="rounded-sm bg-accent px-1.5 text-xs font-bold text-accent-foreground" aria-label={`未読${unread}件`}>{unread > 99 ? "99+" : unread}</span>}

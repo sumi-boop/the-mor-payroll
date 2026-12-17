@@ -3,7 +3,11 @@ import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 
 const SESSION_COOKIE = "mor_session";
-const SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8時間
+const SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8時間(2FA完了済み)
+/** 2FA未完了のセッションの有効期間。設定・検証以外には使えず、短く切る */
+export const PENDING_SESSION_DURATION_MS = 30 * 60 * 1000;
+/** step-up(追加の本人確認)の有効時間。給与確定・口座CSV・2FA変更などの高感度操作はこの間に確認済みであること */
+export const STEP_UP_WINDOW_SEC = 10 * 60;
 
 function getSecretKey() {
   const secret = process.env.SESSION_SECRET;
@@ -21,7 +25,25 @@ export type SessionPayload = {
   name: string;
   role: string;
   credentialVersion: string;
+  /** DBの users.sessionVersion と一致しなければ失効(パスワード変更・無効化・役割変更・break-glass) */
+  sessionVersion: number;
+  /** DBの users.twoFactorVersion と一致しなければ失効(2FAの有効化・再設定・無効化・break-glass) */
+  twoFactorVersion: number;
+  /** この版の2FAを完了したか(2FA不要の利用者は最初から true)。false の間は設定・検証以外の業務へ進めない */
+  tf: boolean;
+  /** 最後に第二要素(TOTP/回復コード)を確認した時刻(UNIX秒)。ログイン時の2FA完了・step-upで更新。未確認は null */
+  stepUpAt: number | null;
+  /** この認証(パスワード、2FAが必要なら第二要素の完了)を行った時刻(UNIX秒)。有効期間の起点。step-upや設定変更の再発行では動かさない(セッションが延びない) */
+  authAt: number;
 };
+
+/** step-up が有効時間内か(未来の時刻は無効) */
+export function isStepUpFresh(session: { stepUpAt?: number | null }, nowMs = Date.now(), windowSec = STEP_UP_WINDOW_SEC): boolean {
+  const at = session.stepUpAt;
+  if (typeof at !== "number" || !Number.isFinite(at)) return false;
+  const now = Math.floor(nowMs / 1000);
+  return at <= now + 5 && now - at <= windowSec;
+}
 
 export async function credentialFingerprint(passwordHash: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(passwordHash));
@@ -51,7 +73,13 @@ export async function decryptSession(
       typeof payload.loginId === "string" &&
       typeof payload.name === "string" &&
       typeof payload.role === "string" &&
-      typeof payload.credentialVersion === "string"
+      typeof payload.credentialVersion === "string" &&
+      Number.isInteger(payload.sessionVersion) &&
+      Number.isInteger(payload.twoFactorVersion) &&
+      typeof payload.tf === "boolean" &&
+      (payload.stepUpAt === null || typeof payload.stepUpAt === "number") &&
+      typeof payload.authAt === "number" &&
+      Number.isFinite(payload.authAt)
     ) {
       return {
         userId: payload.userId,
@@ -59,6 +87,11 @@ export async function decryptSession(
         name: payload.name,
         role: payload.role,
         credentialVersion: payload.credentialVersion,
+        sessionVersion: payload.sessionVersion as number,
+        twoFactorVersion: payload.twoFactorVersion as number,
+        tf: payload.tf,
+        stepUpAt: payload.stepUpAt as number | null,
+        authAt: payload.authAt,
       };
     }
     return null;
@@ -68,7 +101,9 @@ export async function decryptSession(
 }
 
 export async function createSession(payload: SessionPayload) {
-  const expiresAt = new Date(Date.now() + SESSION_DURATION_MS);
+  // 期限は認証した時刻(authAt)から数える。再発行(step-up・2FAの変更)で延びない。すでに過ぎていれば発行しない
+  const expiresAt = new Date(payload.authAt * 1000 + (payload.tf ? SESSION_DURATION_MS : PENDING_SESSION_DURATION_MS));
+  if (expiresAt.getTime() <= Date.now()) throw new Error("session expired");
   const token = await encryptSession(payload, expiresAt);
   const store = await cookies();
   store.set(SESSION_COOKIE, token, {

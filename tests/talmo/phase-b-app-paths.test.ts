@@ -33,15 +33,21 @@ import { POST as logoutPOST } from "@/app/api/auth/logout/route";
 import { POST as changePasswordPOST } from "@/app/api/auth/change-password/route";
 import { GET as talmoGET, POST as talmoPOST } from "@/app/api/talmo/[...path]/route";
 import { GET as employeesGET } from "@/app/api/employees/route";
+import { resetRateLimits } from "@/lib/talmo/rateLimit";
 import { hashPassword } from "@/lib/auth/password";
+import { POST as verifyPOST } from "@/app/api/auth/two-factor/verify/route";
+import { enrollPrivileged, type Enrolled } from "./twoFactorFixture";
 
 h.als = new AsyncLocalStorage<Map<string, string>>();
 
 let d: Demo;
+let tf: Map<string, Enrolled>;
 beforeEach(async () => {
+  resetRateLimits(); // 公開ログインのIP・ID単位の上限が、試験をまたいで累積しないように
   await resetDb();
   h.fallback.clear();
   d = await seedDemo(admin, { realHash: true });
+  tf = await enrollPrivileged(); // 店長・給与担当は2FA必須(本番と同じ挙動で通す)
   await admin.legacyUser.create({ data: { loginId: "legacy-admin", name: "旧管理者(試験)", passwordHash: await hashPassword(DEMO_PASSWORD), role: "admin" } });
   await admin.legacyEmployee.create({ data: { name: "旧従業員", nameNormalized: "旧従業員", employeeNumber: "L-001" } });
 });
@@ -58,6 +64,15 @@ const ctx = (path: string) => ({ params: Promise.resolve({ path: path.split("/")
 async function login(loginId: string, password = DEMO_PASSWORD) {
   const jar = new Map<string, string>();
   const res = await h.als!.run(jar, () => loginPOST(post("/api/auth/login", { loginId, password })));
+  // 2FAが必要な利用者は、第二要素の確認(TOTP)まで済ませて初めて業務へ進める
+  if (res.status === 200 && ((await res.clone().json()) as { next?: string }).next === "/login/two-factor") {
+    const row = await admin.user.findUnique({ where: { loginId }, select: { id: true } });
+    const enrolled = row ? tf.get(row.id) : undefined;
+    // 同じ時間枠のコードは再利用できない(リプレイ防止)ので、試験では繰り返しのログインのために使用済み枠を戻す
+    if (row) await admin.$executeRaw`UPDATE user_two_factor SET "lastUsedStep" = NULL WHERE "userId" = ${row.id}`;
+    const v = await h.als!.run(jar, () => verifyPOST(post("/api/auth/two-factor/verify", { code: enrolled!.code() })));
+    if (v.status !== 200) throw new Error(`2FAの確認に失敗: ${v.status}`);
+  }
   return { jar, res };
 }
 const as = <T>(jar: Map<string, string>, fn: () => Promise<T>) => h.als!.run(jar, fn);
@@ -71,7 +86,8 @@ describe("ログイン: 同じ画面でTALMO利用者と旧管理者が別の経
     expect(b.res.status).toBe(200);
     const legacy = await login("legacy-admin");
     expect(legacy.res.status).toBe(200);
-    const logsA = await admin.auditLog.findMany({ where: { action: "login" } });
+    // 2FA必須の給与担当は、パスワード確認の段階を login_password_verified として残す(完了は two_factor_verified)。どちらも利用者の法人の監査ログに入る
+    const logsA = await admin.auditLog.findMany({ where: { action: { in: ["login", "login_password_verified"] } } });
     expect(logsA.map((l) => [l.companyId, l.userId]).sort()).toEqual(
       [[d.companyA.id, d.users.payA.id], [d.companyB.id, d.users.payB.id]].sort()
     );
@@ -160,7 +176,7 @@ describe("パスワード変更・ログアウト(TALMO利用者)", () => {
     const oldToken = a.jar.get("mor_session");
     expect(oldToken).toBeTruthy();
     expect((await as(new Map([["mor_session", oldToken!]]), () => talmoGET(get("/api/talmo/me"), ctx("me")))).status).toBe(200); // 変更前は有効
-    const newPassword = "New-Password-12345!";
+    const newPassword = "Quiet-Harbor-Lantern-82";
     const res = await as(a.jar, () => changePasswordPOST(post("/api/auth/change-password", { currentPassword: DEMO_PASSWORD, newPassword, confirmPassword: newPassword })));
     expect(res.status).toBe(200);
     const log = await admin.auditLog.findFirstOrThrow({ where: { action: "password_change" } });

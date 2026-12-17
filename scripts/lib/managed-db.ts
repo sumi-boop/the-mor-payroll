@@ -30,6 +30,12 @@ export const NOTIFY_ACCOUNT_POLICIES: Array<[string, string]> = [
   ["account_invitations", "manage_read"], ["password_reset_tokens", "manage_read"],
 ];
 
+/**
+ * 2FA(TOTP秘密の暗号文・回復コードhash)と break-glass の記録。RLSは有効だが、ポリシーも表権限もどのロールにも無い。
+ * 読み書きは SECURITY DEFINER の DB関数(app_auth.two_factor_* は本人の検証済みコンテキスト内の talmo_app だけ / app_auth.break_glass_execute は talmo_batch だけ)。
+ */
+export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events"] as const;
+
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
   "store_staffing_requirements",
@@ -45,13 +51,15 @@ export const TENANT_TABLES = [
   "payroll_line_bank_snapshots",
   // 通知・連絡先・招待・パスワード再発行(app_notify / app_auth の関数経由で書く)。ポリシー名は表ごとに異なり、バッチには権限もポリシーもない
   ...NOTIFY_ACCOUNT_TABLES,
+  // アプリ2FA・break-glass(DB関数だけが読み書きする。ポリシー・表権限なし)
+  ...FUNCTION_ONLY_TABLES,
 ] as const;
 /** 個人情報の表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=self_insert / UPDATE=self_update。batch用なし。DELETEなし) */
 export const PRIVATE_PROFILE_TABLE = "employee_private_profiles";
 /** 確定版の振込先スナップショットの表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=payroll_insert。batch用なし。UPDATE/DELETEなし) */
 export const BANK_SNAPSHOT_TABLE = "payroll_line_bank_snapshots";
 /** 個人情報系で、バッチに権限もポリシーもない表 */
-export const BATCH_BLIND_TABLES = [PRIVATE_PROFILE_TABLE, BANK_SNAPSHOT_TABLE, ...NOTIFY_ACCOUNT_TABLES] as const;
+export const BATCH_BLIND_TABLES = [PRIVATE_PROFILE_TABLE, BANK_SNAPSHOT_TABLE, ...NOTIFY_ACCOUNT_TABLES, ...FUNCTION_ONLY_TABLES] as const;
 /** 契約・課金の法人所有表。アプリ通常ロールには SELECT だけを与える(INSERT/UPDATE/DELETE 権限なし。ポリシーも SELECT のみ) */
 export const BILLING_TABLES = ["billing_accounts", "billing_checkout_sessions"] as const;
 /** 法人を持たない処理済みWebhookイベントの台帳(app_billing)。アプリ・バッチのどちらにも表の権限を与えない */
@@ -107,11 +115,9 @@ export function parseTarget(raw: string | undefined, label: string, expect: { ho
   if (database !== expect.database) throw new Error(`${label} のDB名が --expect-database と一致しません`);
   if (!LOOPBACK_HOSTS.has(host)) {
     const mode = url.searchParams.get("sslmode");
-    // 例外: Render の内部ホスト(ドットなしの dpg-...。同一リージョンのプライベートネットワーク内)で、--expect-host と完全一致する場合に限り
-    // sslmode=disable を許可する(Node pg が自己署名証明書を検証して失敗するため)。外部・一般ホスト・IPでは禁止。
-    const internalPlain = mode === "disable" && isRenderInternalHost(host) && host === expect.host;
-    if (!internalPlain && (!mode || !["require", "verify-ca", "verify-full"].includes(mode))) {
-      throw new Error(`${label} はローカル以外のため sslmode=require 以上が必要です(sslmode=disable は Render 内部ホスト dpg-... を期待ホストと完全一致で指定した場合のみ)`);
+    // 内部ホスト(Render の dpg-…)・外部ホストとも sslmode=require 以上が必須。平文(disable)の例外はない
+    if (!mode || !["require", "verify-ca", "verify-full"].includes(mode)) {
+      throw new Error(`${label} はローカル以外のため sslmode=require 以上が必要です(Render の内部ホストも同じ)`);
     }
   }
   return { url, host, database };
@@ -252,6 +258,7 @@ export const RELATIONS_ADDED_BY: Record<string, string[]> = {
   "20261217000400_payroll_bank_snapshot": ["public.payroll_line_bank_snapshots"],
   "20261217000500_notification_outbox": ["public.notifications", "public.notification_deliveries", "public.notification_preferences", "public.user_contacts", "app_notify.scheduler_state"],
   "20261217000600_account_invitations_password_reset": ["public.account_invitations", "public.password_reset_tokens"],
+  "20261217000700_two_factor_auth": ["public.user_two_factor", "public.two_factor_recovery_codes", "public.break_glass_events", "app_private.break_glass_approver"],
   "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
 };
 
@@ -261,6 +268,7 @@ export function expectedRelations(): string[] {
     "public._prisma_migrations",
     ...LEGACY_TABLES.map((t) => `legacy.${t}`),
     "app_private.tenant_secret",
+    "app_private.break_glass_approver",
     BILLING_LEDGER,
     "app_notify.scheduler_state",
   ].sort();
@@ -476,7 +484,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     );
     const expected: Array<[string, string, string]> = [];
     for (const t of TENANT_TABLES) {
-      if ((BATCH_BLIND_TABLES as readonly string[]).includes(t)) continue;
+      if ((BATCH_BLIND_TABLES as readonly string[]).includes(t)) continue; // 個人情報・通知・2FA系は別枠(ポリシー名が違う、または無い)
       expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
     }
     for (const [t, n] of NOTIFY_ACCOUNT_POLICIES) expected.push([`public.${t}`, n, APP_ROLE]);
@@ -544,6 +552,24 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
       [`app: ${BANK_SNAPSHOT_TABLE} は SELECT/INSERT のみ`, `has_table_privilege('${APP_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'SELECT,INSERT') AND NOT has_table_privilege('${APP_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'UPDATE,DELETE')`, true],
       [`batch: ${BANK_SNAPSHOT_TABLE} に触れない`, `has_any_column_privilege('${BATCH_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'SELECT,INSERT,UPDATE') OR has_table_privilege('${BATCH_ROLE}', 'public.${BANK_SNAPSHOT_TABLE}', 'DELETE')`, false],
     );
+    // 2FA・break-glass: 表にはどのロールも触れない。関数は本人の2FA操作=talmo_appだけ、緊急解除=talmo_batchだけ
+    for (const t of FUNCTION_ONLY_TABLES) {
+      for (const r of [APP_ROLE, BATCH_ROLE]) {
+        assertions.push([`${r}: ${t} に直接触れない`, `has_any_column_privilege('${r}', 'public.${t}', 'SELECT,INSERT,UPDATE') OR has_table_privilege('${r}', 'public.${t}', 'DELETE')`, false]);
+      }
+    }
+    assertions.push(
+      ["app: two_factor_succeed を実行可", `has_function_privilege('${APP_ROLE}', 'app_auth.two_factor_succeed(text,bigint,text,timestamptz)', 'EXECUTE')`, true],
+      ["batch: two_factor_succeed を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.two_factor_succeed(text,bigint,text,timestamptz)', 'EXECUTE')`, false],
+      ["app: break_glass_execute を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.break_glass_execute(text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')`, false],
+      ["batch: break_glass_execute を実行可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.break_glass_execute(text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')`, true],
+      ["batch: 変更関数 break_glass_mutate を直接実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_private.break_glass_mutate(text,text,text,text,text,text,text,text,text,timestamptz)', 'EXECUTE') OR has_function_privilege('${APP_ROLE}', 'app_private.break_glass_mutate(text,text,text,text,text,text,text,text,text,timestamptz)', 'EXECUTE')`, false],
+      ["app/batch: 承認者の秘密表に触れない", `has_schema_privilege('${BATCH_ROLE}', 'app_private', 'USAGE') OR has_schema_privilege('${APP_ROLE}', 'app_private', 'USAGE') OR has_any_column_privilege('${BATCH_ROLE}', 'app_private.break_glass_approver', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_any_column_privilege('${APP_ROLE}', 'app_private.break_glass_approver', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege('${BATCH_ROLE}', 'app_private.break_glass_approver', 'DELETE')`, false],
+      // 最小権限: アプリは勤怠・確定済み給与期間・打刻・変更履歴を削除できない / バッチも監査ログを更新できない
+      ["app: 確定済みの給与期間を削除不可", `has_table_privilege('${APP_ROLE}', 'public.payroll_runs', 'DELETE')`, false],
+      ["app: 打刻・勤怠を削除不可", `has_table_privilege('${APP_ROLE}', 'public.time_events', 'DELETE') OR has_table_privilege('${APP_ROLE}', 'public.attendance_records', 'DELETE')`, false],
+      ["batch: 監査ログを更新不可", `has_table_privilege('${BATCH_ROLE}', 'public.audit_logs', 'UPDATE')`, false],
+    );
     for (const f of BILLING_FUNCTIONS) {
       assertions.push(
         [`app: ${f} を実行可`, `has_function_privilege('${APP_ROLE}', '${f}', 'EXECUTE')`, true],
@@ -610,7 +636,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
       // 法人コンテキストが無ければ、テナント表は0行(バイパスしていないこと)
       let visible = 0;
       // バッチには個人情報の表の権限を与えていない(読めない)ので、その表は数えない。権限が無いこと自体は 5. で検査する
-      for (const t of PUBLIC_TABLES) if (!(name === BATCH_ROLE && (BATCH_BLIND_TABLES as readonly string[]).includes(t))) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
+      for (const t of PUBLIC_TABLES) if (!(FUNCTION_ONLY_TABLES as readonly string[]).includes(t) && !(name === BATCH_ROLE && (BATCH_BLIND_TABLES as readonly string[]).includes(t))) visible += Number((await c.query(`SELECT count(*)::int AS n FROM public."${t}"`)).rows[0].n);
       checks.push(cmp(`rls-fail-closed:${name}`, visible === 0, "法人コンテキスト無しではテナント表が0行", `法人コンテキスト無しで${visible}行が見えます`));
 
       if (name === BATCH_ROLE) {

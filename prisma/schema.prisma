@@ -42,6 +42,7 @@ model Company {
   payRule     PayRule?
   holidays    HolidayDate[]
   auditLogs   AuditLog[]
+  breakGlassEvents BreakGlassEvent[]
 
   billingAccount          BillingAccount?
   billingCheckoutSessions BillingCheckoutSession[]
@@ -63,9 +64,14 @@ model User {
   company      Company  @relation(fields: [companyId], references: [id])
   employeeId   String?  @unique // 本人の従業員レコード(同じ法人のものだけ。複合外部キー)
   employee     Employee? @relation("UserEmployee", fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  // セッション失効用。パスワード・有効/無効・役割の変更でDBトリガーが sessionVersion を増やす。2FAの登録・再設定・無効化で twoFactorVersion が増える。減らせない
+  sessionVersion   Int      @default(0)
+  twoFactorVersion Int      @default(0)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
+  twoFactor        UserTwoFactor[] // 実際は利用者あたり最大1行(userId が主キー)
+  recoveryCodes    TwoFactorRecoveryCode[]
   managedStores    StoreManager[]
   auditLogs        AuditLog[]
   billingCheckouts BillingCheckoutSession[]
@@ -1093,4 +1099,67 @@ model LegacyAuditLog {
   @@index([createdAt])
   @@map("audit_logs")
   @@schema("legacy")
+}
+
+// =====================================================================
+// アプリ2FA(TOTP + 回復コード)。talmo_app に表権限は無く、読み書きは app_auth.two_factor_* 関数だけ(docs/TALMO_TWO_FACTOR_AUTH.md)
+// =====================================================================
+model UserTwoFactor {
+  userId             String    @id
+  companyId          String
+  user               User      @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  encryptedSecret    String? // v1.<nonce>.<tag>.<ciphertext>(TALMO_TOTP_ENCRYPTION_KEY_V<n>。平文は保存できない)
+  secretKeyVersion   Int?
+  enabledAt          DateTime?
+  lastUsedStep       BigInt? // 使用済みの最新 time step(リプレイ防止)
+  pendingSecret      String? // 設定中(TOTP確認前)の暗号化秘密
+  pendingKeyVersion  Int?
+  pendingAt          DateTime?
+  failedAttempts     Int       @default(0)
+  lastAttemptAt      DateTime?
+  lockedUntil        DateTime?
+  recoveryGeneration Int       @default(0)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now())
+
+  @@index([companyId])
+  @@map("user_two_factor")
+  @@schema("public")
+}
+
+model TwoFactorRecoveryCode {
+  id         String    @id @default(cuid())
+  userId     String
+  companyId  String
+  user       User      @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  generation Int
+  salt       String // 32桁hex
+  codeHash   String // scrypt(64桁hex)。コード自体は保存しない
+  createdAt  DateTime  @default(now())
+  usedAt     DateTime?
+  revokedAt  DateTime?
+
+  @@index([companyId, userId])
+  @@map("two_factor_recovery_codes")
+  @@schema("public")
+}
+
+// 追記専用。break-glass(二者承認の緊急解除)の証跡。アプリのロールには権限なし(app_auth.break_glass_execute(DBが二者承認を検証)だけが書く)
+model BreakGlassEvent {
+  id                   String   @id @default(cuid())
+  companyId            String
+  company              Company  @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  targetUserId         String
+  action               String // reset_two_factor | revoke_sessions
+  reason               String
+  ticket               String
+  approverAFingerprint String
+  approverBFingerprint String
+  operator             String
+  requestNonce         String   @unique // 承認済みの依頼ごとの一意な値(同じ承認の再実行を拒否)
+  createdAt            DateTime @default(now())
+
+  @@index([companyId, createdAt(sort: Desc)])
+  @@map("break_glass_events")
+  @@schema("public")
 }

@@ -7,6 +7,7 @@
  * - 開発用DB(DATABASE_URLのDB)自体には触れない。
  */
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   assertLocalDisposableUrl,
   bootstrapRoles,
@@ -34,6 +35,9 @@ export default async function setup() {
     timeout: 120000,
   });
 
+  // 試験専用の使い捨て鍵(実行ごとに生成。PII鍵とは別。値はどこにも保存しない)
+  process.env.TALMO_TOTP_ENCRYPTION_KEY_V1 ||= randomBytes(32).toString("base64");
+  process.env.TALMO_PII_ENCRYPTION_KEY_V1 ||= randomBytes(32).toString("base64");
   process.env.TALMO_TEST_ADMIN_URL = adminUrl;
   process.env.TALMO_TEST_APP_URL = urlWith(adminUrl, { user: "talmo_app", password: appPassword });
   process.env.TALMO_TEST_BATCH_URL = urlWith(adminUrl, { user: "talmo_batch", password: batchPassword });

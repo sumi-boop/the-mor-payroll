@@ -24,7 +24,7 @@ export type Actor = {
   managedStoreIds: string[];
 };
 
-type AuthUserRow = {
+export type AuthUserRow = {
   id: string;
   loginId: string;
   name: string;
@@ -33,6 +33,11 @@ type AuthUserRow = {
   isActive: boolean;
   companyId: string;
   employeeId: string | null;
+  /** セッション失効用(パスワード・有効/無効・役割の変更で増える) */
+  sessionVersion: number;
+  /** 2FAの登録・再設定・無効化で増える */
+  twoFactorVersion: number;
+  twoFactorEnabled: boolean;
 };
 
 /**

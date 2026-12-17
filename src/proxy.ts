@@ -12,6 +12,13 @@ const PUBLIC_PATHS = [
   "/invite", "/forgot-password", "/reset-password", "/api/auth/invitation", "/api/auth/password-reset", "/api/internal/scheduler",
 ];
 
+// 2FA未完了(tf=false)のセッションが使えるパス: 2FAの検証・設定の画面とAPI、ログアウトだけ。業務のページ・APIは proxy で止める(最終判定は dal.ts がDBの現在値で行う)
+const TWO_FACTOR_PATHS = ["/login/two-factor", "/account/two-factor", "/api/auth/two-factor", "/api/auth/logout"];
+
+function isTwoFactorPath(pathname: string) {
+  return TWO_FACTOR_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/"));
+}
+
 function isPublicPath(pathname: string) {
   return (
     PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/")) ||
@@ -22,12 +29,19 @@ function isPublicPath(pathname: string) {
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
+  // /login/two-factor は「公開」ではなくセッションが要る(下で処理)。ここで /login の前方一致から外す
+  if (pathname === "/login/two-factor" || pathname.startsWith("/login/two-factor/")) return gate(request, pathname);
+
   if (isPublicPath(pathname)) {
     // パスワード変更後など、署名は有効でも認証情報が失効したCookieを持つ場合がある。
     // /login は常に表示可能にし、新しいログインでCookieを更新できるようにする。
     return NextResponse.next();
   }
 
+  return gate(request, pathname);
+}
+
+async function gate(request: NextRequest, pathname: string) {
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const session = await decryptSession(token);
 
@@ -39,6 +53,14 @@ export async function proxy(request: NextRequest) {
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("next", pathname + request.nextUrl.search);
     return NextResponse.redirect(loginUrl);
+  }
+
+  // 2FA未完了のセッションは、検証・設定の画面とAPI以外に進めない(署名済みCookieの tf=false で判定。DBの状態確認は dal.ts)
+  if (!session.tf && !isTwoFactorPath(pathname)) {
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: "2段階認証が必要です。認証アプリのコードで確認してください", code: "two_factor_required" }, { status: 403 });
+    }
+    return NextResponse.redirect(new URL("/login/two-factor", request.url));
   }
 
   return NextResponse.next();

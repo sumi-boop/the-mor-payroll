@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Field, Section, StateBadge, StatusLine, TabShell, api, minutesLabel, selectCls, useAction, yen } from "../kit";
+import { Field, Section, StateBadge, StatusLine, TabShell, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
 import { FLAG_LABELS } from "./flags";
 import { StaffingEditor } from "../staffing-editor";
 import { PrivateProfilesPanel } from "./private-profiles-panel";
@@ -398,6 +398,7 @@ function OutputPanel({ month }: { month: string }) {
   const [runId, setRunId] = useState("");
   const [run, setRun] = useState<Run | null>(null);
   const [tl, setTl] = useState<Transfer | null>(null);
+  const [csvError, setCsvError] = useState<string | null>(null);
   useEffect(() => {
     void api<RunItem[]>(`payroll/runs?month=${month}`).then((r) => {
       if (!r.ok) return;
@@ -424,8 +425,10 @@ function OutputPanel({ month }: { month: string }) {
         </Field>
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
           <Button asChild className="h-12"><a href={`/api/talmo/payroll/payslip-zip?id=${runId}`}>月次ZIP(明細PDF一括)をダウンロード</a></Button>
-          <Button asChild variant="outline" className="h-12"><a href={`/api/talmo/payroll/transfer-csv?id=${runId}`}>振込一覧CSVをダウンロード</a></Button>
+          <Button type="button" variant="outline" className="h-12" onClick={async () => { setCsvError(null); const r = await downloadWithStepUp(`payroll/transfer-csv?id=${encodeURIComponent(runId)}`, "transfer.csv"); if (!r.ok) setCsvError(r.error); }}>振込一覧CSVをダウンロード</Button>
         </div>
+        {csvError && <p role="alert" className="mt-2 text-sm text-error-text">失敗: {csvError}</p>}
+        <p className="mt-1 text-xs text-muted-foreground">振込一覧CSVは口座番号を含むため、ダウンロード前に認証アプリのコードの確認があります。</p>
         {run && <div className="mt-3"><SummaryBox s={run.summary} /></div>}
       </Section>
       {tl && (
