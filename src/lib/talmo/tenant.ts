@@ -33,6 +33,24 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
     employees: {
       /** 自法人の従業員1件。別法人・存在しない場合はどちらも null */
       get: (id: string) => run((tx) => tx.employee.findFirst({ where: { id, companyId } })),
+      /** 招待の候補(自法人の在籍・アカウント未登録の従業員)。managedStoreIds を渡すと、その店舗に所属する従業員だけ(店長) */
+      invitable: (managedStoreIds?: string[]) =>
+        run((tx) =>
+          tx.employee.findMany({
+            where: {
+              companyId,
+              status: "active",
+              user: null,
+              ...(managedStoreIds ? { stores: { some: { storeId: { in: managedStoreIds } } } } : {}),
+            },
+            select: { id: true, name: true, employeeNumber: true },
+            orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
+            take: 500,
+          })
+        ),
+      /** 一覧表示用(氏名・従業員番号)。自法人の従業員だけ */
+      briefs: (ids: string[]) =>
+        run((tx) => tx.employee.findMany({ where: { companyId, id: { in: ids } }, select: { id: true, name: true, employeeNumber: true } })),
       /** 氏名の引き当て用(自法人の従業員だけ) */
       names: (ids: string[]) =>
         run((tx) => tx.employee.findMany({ where: { companyId, id: { in: ids } }, select: { id: true, name: true } })),

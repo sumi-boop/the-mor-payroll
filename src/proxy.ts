@@ -5,7 +5,12 @@ import { decryptSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
 // 認証不要のパス
 // 料金・成功/キャンセル・規約・プライバシー・ヘルスチェックは未ログインでも見える。
 // Webhookは Cookie ではなく Stripe 署名で認証する(route 側で raw body の署名を検証)。
-const PUBLIC_PATHS = ["/login", "/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/api/health", "/api/stripe/webhook"];
+// 招待登録・パスワード再設定の画面とAPIは未ログインで使う(トークンの所持だけが資格。URLのフラグメントで運び、APIへは本文で渡す)。
+// 定時実行(/api/internal/scheduler)は Cookie ではなく専用シークレットのHMAC署名で認証する(route 側で検証)。
+const PUBLIC_PATHS = [
+  "/login", "/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/api/health", "/api/stripe/webhook",
+  "/invite", "/forgot-password", "/reset-password", "/api/auth/invitation", "/api/auth/password-reset", "/api/internal/scheduler",
+];
 
 function isPublicPath(pathname: string) {
   return (

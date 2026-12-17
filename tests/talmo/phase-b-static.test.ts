@@ -40,11 +40,14 @@ describe("PostgreSQL専用候補(SQLiteを残さない)", () => {
 });
 
 describe("生SQLと RLS を越える読取の入口", () => {
-  it("生SQL($queryRaw / $executeRaw)を使うのは、法人コンテキストの設定・認証用関数・SAVEPOINT・課金のDB関数(3ファイル)だけ", () => {
+  it("生SQL($queryRaw / $executeRaw)を使うのは、法人コンテキストの設定・認証用関数・SAVEPOINT・課金のDB関数・招待/再設定のDB関数・通知のDB関数だけ", () => {
     const re = /\$(queryRaw|executeRaw|queryRawUnsafe|executeRawUnsafe)\b/;
     const users = srcFiles.filter((f) => re.test(read(f)) && !f.includes(".test."));
     expect(users.sort()).toEqual(
-      ["src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts", "src/lib/billing/db.ts", "src/lib/billing/webhookDb.ts", "src/lib/billing/health.ts"].sort()
+      [
+        "src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts", "src/lib/billing/db.ts", "src/lib/billing/webhookDb.ts", "src/lib/billing/health.ts",
+        "src/lib/auth/accountDb.ts", "src/lib/notify/notifyDb.ts",
+      ].sort()
     );
   });
 
@@ -105,7 +108,7 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
   it("public の全モデル(Company以外)は companyId を必須で持ち、(companyId, ...)先頭の索引か一意制約がある", () => {
     // 契約・課金(Billing*)は書込の経路が違う(アプリは SELECT のみ・書込は app_billing の関数だけ)ので、別のdescribe(下の「契約・課金」)で固定する
     const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
-    expect(tenant.length).toBe(27); // 25 + EmployeePrivateProfile + PayrollLineBankSnapshot
+    expect(tenant.length).toBe(33); // 27 + 通知4(Notification / NotificationDelivery / NotificationPreference / UserContact) + AccountInvitation + PasswordResetToken
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);

@@ -19,6 +19,17 @@ import { DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, LOOPBACK_HOST
 export const APP_ROLE = "talmo_app";
 export const BATCH_ROLE = "talmo_batch";
 
+/** 通知・アカウント系の表と、そのポリシー(表|ポリシー名)。書込は SECURITY DEFINER の関数と列限定のUPDATEだけ */
+export const NOTIFY_ACCOUNT_TABLES = [
+  "notifications", "notification_deliveries", "notification_preferences", "user_contacts", "account_invitations", "password_reset_tokens",
+] as const;
+export const NOTIFY_ACCOUNT_POLICIES: Array<[string, string]> = [
+  ["notifications", "own_read"], ["notifications", "own_mark_read"],
+  ["notification_deliveries", "payroll_read"], ["notification_deliveries", "manager_token_mail_read"],
+  ["notification_preferences", "own_all"], ["user_contacts", "own_read"],
+  ["account_invitations", "manage_read"], ["password_reset_tokens", "manage_read"],
+];
+
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
   "store_staffing_requirements",
@@ -32,13 +43,15 @@ export const TENANT_TABLES = [
   "employee_private_profiles",
   // 確定版の振込先(暗号化スナップショット)。アプリは同法人の給与担当の行だけ読め・追記できる(UPDATE/DELETEなし)。バッチには権限もポリシーもない
   "payroll_line_bank_snapshots",
+  // 通知・連絡先・招待・パスワード再発行(app_notify / app_auth の関数経由で書く)。ポリシー名は表ごとに異なり、バッチには権限もポリシーもない
+  ...NOTIFY_ACCOUNT_TABLES,
 ] as const;
 /** 個人情報の表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=self_insert / UPDATE=self_update。batch用なし。DELETEなし) */
 export const PRIVATE_PROFILE_TABLE = "employee_private_profiles";
 /** 確定版の振込先スナップショットの表。ポリシー名と権限が他のテナント表と違う(SELECT=tenant_isolation / INSERT=payroll_insert。batch用なし。UPDATE/DELETEなし) */
 export const BANK_SNAPSHOT_TABLE = "payroll_line_bank_snapshots";
 /** 個人情報系で、バッチに権限もポリシーもない表 */
-export const BATCH_BLIND_TABLES = [PRIVATE_PROFILE_TABLE, BANK_SNAPSHOT_TABLE] as const;
+export const BATCH_BLIND_TABLES = [PRIVATE_PROFILE_TABLE, BANK_SNAPSHOT_TABLE, ...NOTIFY_ACCOUNT_TABLES] as const;
 /** 契約・課金の法人所有表。アプリ通常ロールには SELECT だけを与える(INSERT/UPDATE/DELETE 権限なし。ポリシーも SELECT のみ) */
 export const BILLING_TABLES = ["billing_accounts", "billing_checkout_sessions"] as const;
 /** 法人を持たない処理済みWebhookイベントの台帳(app_billing)。アプリ・バッチのどちらにも表の権限を与えない */
@@ -226,7 +239,7 @@ export interface Inspection {
 }
 
 const ROLE_COLS = "rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls";
-const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_billing"];
+const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_billing", "app_notify"];
 
 /**
  * baseline(20261216000100)と 20261216000200 の tenant_secret 以外で、migration が新しく作る表。
@@ -237,6 +250,8 @@ export const RELATIONS_ADDED_BY: Record<string, string[]> = {
   "20261217000100_weekday_time_staffing_requirements": ["public.store_staffing_requirements"],
   "20261217000300_employee_private_profile": ["public.employee_private_profiles"],
   "20261217000400_payroll_bank_snapshot": ["public.payroll_line_bank_snapshots"],
+  "20261217000500_notification_outbox": ["public.notifications", "public.notification_deliveries", "public.notification_preferences", "public.user_contacts", "app_notify.scheduler_state"],
+  "20261217000600_account_invitations_password_reset": ["public.account_invitations", "public.password_reset_tokens"],
   "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
 };
 
@@ -247,6 +262,7 @@ export function expectedRelations(): string[] {
     ...LEGACY_TABLES.map((t) => `legacy.${t}`),
     "app_private.tenant_secret",
     BILLING_LEDGER,
+    "app_notify.scheduler_state",
   ].sort();
 }
 
@@ -410,14 +426,14 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
   {
     const rels = await q(
       `SELECT n.nspname || '.' || c.relname AS rel, pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy','app_private','app_auth','app_guard','app_billing') ORDER BY 1`,
+       WHERE c.relkind IN ('r','p') AND n.nspname IN ('public','legacy','app_private','app_auth','app_guard','app_billing','app_notify') ORDER BY 1`,
     );
     const names = rels.map((r) => r.rel as string).sort();
     checks.push(cmp("tables", JSON.stringify(names) === JSON.stringify(expectedRelations()), `${names.length}表が期待どおり`, "表の構成が期待と一致しません"));
     const wrongOwner = rels.filter((r) => r.owner !== me).length;
     checks.push(cmp("table-ownership", wrongOwner === 0, `全${rels.length}表の所有者は管理ロール(${me})`, `${wrongOwner}表の所有者が管理ロールではありません`));
     const procs = await q(
-      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private','app_billing') AND pg_get_userbyid(p.proowner) <> current_user`,
+      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify') AND pg_get_userbyid(p.proowner) <> current_user`,
     );
     checks.push(cmp("function-ownership", procs[0].n === 0, "補助スキーマの関数の所有者は管理ロール", `${procs[0].n}個の関数の所有者が管理ロールではありません`));
     const owned = await q(
@@ -463,6 +479,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
       if ((BATCH_BLIND_TABLES as readonly string[]).includes(t)) continue;
       expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
     }
+    for (const [t, n] of NOTIFY_ACCOUNT_POLICIES) expected.push([`public.${t}`, n, APP_ROLE]);
     expected.push(
       [`public.${PRIVATE_PROFILE_TABLE}`, "tenant_isolation", APP_ROLE],
       [`public.${PRIVATE_PROFILE_TABLE}`, "self_insert", APP_ROLE],

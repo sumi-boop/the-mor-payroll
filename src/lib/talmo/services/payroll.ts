@@ -38,6 +38,8 @@ import { MONTH_RE, isValidDate, monthRange, sumByDate, workBreakdown } from "../
 import { parseBreaks } from "./attendance";
 import { maskDigitRuns } from "../privateProfile";
 import { type BankStatus, loadBankSources, readBank, resolveBanks, sealBank } from "./bank";
+import { notify, userIdsOfEmployees } from "../notify";
+import { payslipPublished } from "@/lib/notify/messages";
 
 /** 画面・確定版に出す要確認コード。blocking=true は解消するまで確定できない */
 export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
@@ -643,7 +645,11 @@ async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
     });
   });
   // 監査ログには件数だけ(口座・氏名は入れない)
-  if (won.count === 1) await auditLog(db, actor, "payroll_finalize", "PayrollRun", run.id, `month=${run.targetMonth} version=${run.version} bankSnapshots=${sealed.length}`);
+  if (won.count === 1) {
+    await auditLog(db, actor, "payroll_finalize", "PayrollRun", run.id, `month=${run.targetMonth} version=${run.version} bankSnapshots=${sealed.length}`);
+    // 給与明細の公開通知。従業員ごとに本人にだけ送る(金額・他人の情報は書かない)。確定と同じトランザクション・一意キー = 給与期間
+    await notify(db, payslipPublished({ targetMonth: run.targetMonth, version: run.version }), `payslip_published:${run.id}`, await userIdsOfEmployees(db, actor.companyId, lines.map((l) => l.employeeId)));
+  }
   return { ...(await getRun(db, actor, run.id)), alreadyFinalized: won.count !== 1 };
 }
 

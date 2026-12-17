@@ -1,10 +1,11 @@
+import Link from "next/link";
 import { LoginForm } from "./login-form";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ passwordChanged?: string }>;
+  searchParams: Promise<{ passwordChanged?: string; registered?: string }>;
 }) {
   const sp = await searchParams;
   return (
@@ -19,7 +20,15 @@ export default async function LoginPage({
             <AlertDescription>パスワードを変更しました。新しいパスワードでログインしてください。</AlertDescription>
           </Alert>
         )}
+        {sp.registered === "1" && (
+          <Alert variant="success" className="mb-4">
+            <AlertDescription>登録が完了しました。設定したログインIDとパスワードでログインしてください。</AlertDescription>
+          </Alert>
+        )}
         <LoginForm />
+        <p className="mt-4 text-center text-sm">
+          <Link href="/forgot-password" className="text-primary underline">パスワードをお忘れの方</Link>
+        </p>
       </div>
     </div>
   );

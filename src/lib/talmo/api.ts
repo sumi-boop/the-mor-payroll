@@ -12,6 +12,8 @@ import * as att from "./services/attendance";
 import * as pay from "./services/payroll";
 import * as out from "./services/outputs";
 import * as profile from "./services/privateProfile";
+import * as accounts from "./services/accounts";
+import * as notif from "./services/notifications";
 import { saveProfileInput } from "./privateProfile";
 import { checkRateLimit } from "./rateLimit";
 
@@ -32,6 +34,8 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const id = z.string().min(1).max(64);
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+/** JSTの日時 "YYYY-MM-DDTHH:mm" */
+const datetime = z.string().regex(/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/);
 const text = z.string().max(200);
 
 function route<S extends z.ZodType>(
@@ -95,7 +99,12 @@ export const ROUTES: Record<string, Route> = {
 
   // ---- 店長 ----
   "GET manager/stores": route(["manager"], null, ({ db, actor }) => shift.listManagerStores(db, actor)),
-  "POST manager/periods": route(["manager"], z.object({ storeId: id, startDate: date, endDate: date }), ({ db, actor }, input) => shift.createPeriod(db, actor, input)),
+  "POST manager/periods": route(
+    ["manager"],
+    z.object({ storeId: id, startDate: date, endDate: date, submitDeadline: datetime.nullish() }),
+    ({ db, actor }, input) => shift.createPeriod(db, actor, input)
+  ),
+  "POST manager/period-deadline": route(["manager"], z.object({ periodId: id, submitDeadline: datetime.nullable() }), ({ db, actor }, input) => shift.setSubmitDeadline(db, actor, input)),
   "GET manager/board": route(["manager"], null, ({ db, actor, query }) => shift.getStoreBoard(db, actor, query.get("periodId") ?? "")),
   "POST manager/assignments": route(
     ["manager"],
@@ -142,6 +151,45 @@ export const ROUTES: Record<string, Route> = {
     z.object({ storeId: id, slots: z.array(z.unknown()).max(100) }),
     ({ db, actor }, input) => staffing.saveStaffing(db, actor, input)
   ),
+
+  // ---- お知らせ(アプリ内通知・通知設定。全ロールとも本人の分だけ) ----
+  "GET notifications": route(["employee", "manager", "payroll"], null, ({ db, actor, query }) =>
+    notif.listMyNotifications(db, actor, { cursor: query.get("cursor") ?? undefined, limit: Number(query.get("limit") ?? 20), unreadOnly: query.get("unread") === "1" })
+  ),
+  "GET notifications/unread-count": route(["employee", "manager", "payroll"], null, ({ db, actor }) => notif.unreadCount(db, actor)),
+  "POST notifications/read": route(
+    ["employee", "manager", "payroll"],
+    z.object({ ids: z.array(id).max(100).optional(), all: z.boolean().optional() }),
+    ({ db, actor }, input) => notif.markRead(db, actor, input)
+  ),
+  "GET notifications/preferences": route(["employee", "manager", "payroll"], null, ({ db, actor }) => notif.getPreferences(db, actor)),
+  "POST notifications/preferences": route(
+    ["employee", "manager", "payroll"],
+    z.object({ items: z.array(z.object({ type: z.string().max(40), emailEnabled: z.boolean() })).min(1).max(20) }),
+    ({ db, actor }, input) => notif.savePreferences(db, actor, input)
+  ),
+
+  // ---- アカウント招待・パスワード再発行(給与担当=自法人 / 店長=担当店舗の従業員)。リンクは作成した応答に1度だけ含める ----
+  "GET accounts/candidates": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listCandidates(db, actor)),
+  "GET accounts/invitations": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listInvitations(db, actor)),
+  "POST accounts/invitations": sensitive(
+    ["payroll", "manager"],
+    z.strictObject({ employeeId: id, role: z.enum(["employee", "manager"]), email: z.string().max(254).nullish() }),
+    30,
+    ({ db, actor }, input) => accounts.createInvitation(db, actor, input)
+  ),
+  "POST accounts/invitations/reissue": sensitive(["payroll", "manager"], z.strictObject({ id }), 30, ({ db, actor }, input) => accounts.reissueInvitation(db, actor, input)),
+  "POST accounts/invitations/revoke": sensitive(["payroll", "manager"], z.strictObject({ id }), 30, ({ db, actor }, input) => accounts.revokeInvitation(db, actor, input)),
+  "GET accounts/users": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listAccounts(db, actor)),
+  "POST accounts/password-resets": sensitive(["payroll", "manager"], z.strictObject({ userId: id }), 30, ({ db, actor }, input) => accounts.issuePasswordReset(db, actor, input)),
+  "POST accounts/password-resets/revoke": sensitive(["payroll", "manager"], z.strictObject({ userId: id }), 30, ({ db, actor }, input) => accounts.revokePasswordReset(db, actor, input)),
+
+  // ---- 通知の配信履歴・再試行・状態(給与担当のみ) ----
+  "GET notification-admin/overview": route(["payroll"], null, ({ db, actor }) => notif.notifyOverview(db, actor)),
+  "GET notification-admin/deliveries": route(["payroll"], null, ({ db, actor, query }) =>
+    notif.listDeliveries(db, actor, { cursor: query.get("cursor") ?? undefined, limit: Number(query.get("limit") ?? 20), status: query.get("status") ?? undefined, channel: query.get("channel") ?? undefined })
+  ),
+  "POST notification-admin/deliveries/retry": route(["payroll"], z.object({ id }), ({ db, actor }, input) => notif.retryDelivery(db, actor, input)),
 
   // ---- 給与担当 ----
   "GET payroll/setup": route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? "")),

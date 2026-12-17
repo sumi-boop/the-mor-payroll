@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { LogoutButton } from "@/app/(app)/logout-button";
 
@@ -14,8 +15,30 @@ const LINKS: Record<string, { href: string; label: string }[]> = {
   payroll: [{ href: "/talmo/payroll", label: "給与メニュー" }],
 };
 
+/** お知らせの未読件数(30秒ごと・画面移動時・既読化の通知で更新)。0件のときは数を出さない */
+function useUnreadCount(pathname: string) {
+  const [n, setN] = useState(0);
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch("/api/talmo/notifications/unread-count");
+      if (res.ok) setN(((await res.json()) as { unreadCount: number }).unreadCount);
+    } catch {
+      /* 通信失敗時は前の値のまま */
+    }
+  }, []);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh();
+    const t = setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30_000);
+    window.addEventListener("talmo:notifications-changed", refresh);
+    return () => { clearInterval(t); window.removeEventListener("talmo:notifications-changed", refresh); };
+  }, [refresh, pathname]);
+  return n;
+}
+
 export function TalmoHeader({ userName, role, roleLabel }: { userName: string; role: string; roleLabel: string }) {
   const pathname = usePathname();
+  const unread = useUnreadCount(pathname);
   return (
     <header className="border-b border-border bg-card text-foreground">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2 focus:text-primary">
@@ -43,6 +66,14 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
               {l.label}
             </Link>
           ))}
+          <Link
+            href="/talmo/notifications"
+            aria-current={pathname === "/talmo/notifications" ? "page" : undefined}
+            className={cn("ml-auto flex items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
+          >
+            お知らせ
+            {unread > 0 && <span className="rounded-sm bg-accent px-1.5 text-xs font-bold text-accent-foreground" aria-label={`未読${unread}件`}>{unread > 99 ? "99+" : unread}</span>}
+          </Link>
         </div>
       </nav>
     </header>

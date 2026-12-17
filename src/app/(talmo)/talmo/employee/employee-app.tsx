@@ -15,7 +15,7 @@ type PunchStateRes = {
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
 type Period = {
-  id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number;
+  id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null;
   preferences: { date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
 type MyShift = { id: string; date: string; startAt: string; endAt: string; storeName: string; version: number };
@@ -26,9 +26,13 @@ const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "
 const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中" } as const;
 const newKey = () => crypto.randomUUID().replace(/-/g, "");
 
-export function EmployeeApp() {
+const TAB_KEYS = ["punch", "prefs", "shifts", "fix", "slips", "private"];
+
+/** defaultTab: お知らせのリンク(?tab=...)から開く画面。未知の値は無視する */
+export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
   return (
     <TabShell
+      defaultValue={defaultTab && TAB_KEYS.includes(defaultTab) ? defaultTab : undefined}
       tabs={[
         { value: "punch", label: "打刻", content: <PunchPanel /> },
         { value: "prefs", label: "希望提出", content: <PreferencePanel /> },
@@ -188,6 +192,7 @@ function PreferencePanel() {
           ))}
         </select>
       </Field>
+      {period?.submitDeadline && !locked && <p className="mt-2 text-sm">提出締切: <span className="font-semibold">{new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}</span></p>}
       {locked && <Alert variant="warn" className="mt-2"><AlertDescription>公開済みのため、希望の変更はできません。変更は店長へ連絡してください。</AlertDescription></Alert>}
       {period && (
         <ul className="mt-3 flex flex-col gap-2">

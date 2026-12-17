@@ -69,6 +69,12 @@ model User {
   managedStores    StoreManager[]
   auditLogs        AuditLog[]
   billingCheckouts BillingCheckoutSession[]
+  notifications    Notification[]
+  notificationDeliveries NotificationDelivery[]
+  notificationPreferences NotificationPreference[]
+  contact          UserContact?
+  passwordResetTokens PasswordResetToken[]
+  acceptedInvitations AccountInvitation[]
 
   @@unique([id, companyId])
   @@unique([employeeId, companyId])
@@ -122,6 +128,9 @@ model Employee {
   records            AttendanceRecord[]
   privateProfile     EmployeePrivateProfile?
   bankSnapshots      PayrollLineBankSnapshot[]
+  invitations        AccountInvitation[]
+  contacts           UserContact[]
+  notificationDeliveries NotificationDelivery[]
 
   @@unique([id, companyId])
   @@unique([companyId, employeeNumber])
@@ -255,6 +264,8 @@ model ShiftPeriod {
   endDate          String
   status           String   @default("draft") // draft | published
   publishedVersion Int      @default(0)
+  // 希望の提出締切(UTCで保持。画面はJSTで入力・表示)。null=締切なし。締切前・締切後の通知は定時実行(app_notify.scan_shift_deadlines)が作る
+  submitDeadline   DateTime?
   createdAt        DateTime @default(now())
 
   preferences  ShiftPreference[]
@@ -716,6 +727,162 @@ model BillingCheckoutSession {
 
   @@index([companyId, createdAt])
   @@map("billing_checkout_sessions")
+  @@schema("public")
+}
+
+// =====================================================================
+// 通知・招待・パスワード再設定(docs/TALMO_ACCOUNT_NOTIFICATIONS.md)
+// 作成・状態遷移はすべてDB関数(schema app_notify / app_auth)経由。アプリ通常ロールは本人/管理者の範囲のSELECTと、一部の列の更新だけ。
+// トークンは hash だけを保存し(平文は保存しない)、メールの秘密リンクは暗号化した一時保管(送信後に消去)だけ。
+// =====================================================================
+
+// アプリ内通知(受信箱)。本人だけが読める・既読にできる(readAt だけ更新可)。linkPath は固定の自アプリ画面だけ(DBのCHECK)
+model Notification {
+  id              String   @id @default(cuid())
+  companyId       String
+  recipientUserId String
+  recipient       User     @relation(fields: [recipientUserId, companyId], references: [id, companyId], onUpdate: Restrict)
+  type            String // shift_recruit_open | shift_deadline_reminder | shift_deadline_closed | shift_published | shift_changed | correction_decided | payslip_published | security_password_changed
+  title           String
+  body            String
+  linkPath        String?
+  dedupeKey       String // 同じ受信者・同じキーの通知は1件だけ(再実行・多重実行の二重通知を防ぐ)
+  createdAt       DateTime @default(now())
+  readAt          DateTime?
+  expiresAt       DateTime // 保持期間(作成から180日)を過ぎると定時実行が削除する
+
+  deliveries NotificationDelivery[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, recipientUserId, dedupeKey])
+  @@index([companyId, recipientUserId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([expiresAt])
+  @@map("notifications")
+  @@schema("public")
+}
+
+// 配信のoutbox(channel = in_app | email)。secretPayload(暗号文)・secretKeyVersion はアプリ通常ロールに読ませない(列権限)
+model NotificationDelivery {
+  id                  String    @id @default(cuid())
+  companyId           String
+  notificationId      String?
+  notification        Notification? @relation(fields: [notificationId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  recipientUserId     String?
+  recipient           User?     @relation(fields: [recipientUserId, companyId], references: [id, companyId], onUpdate: Restrict)
+  recipientEmployeeId String?
+  recipientEmployee   Employee? @relation(fields: [recipientEmployeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  channel             String // in_app | email
+  kind                String
+  dedupeKey           String
+  status              String // queued | sending | sent | failed | blocked | expired | canceled
+  blockedReason       String? // provider_unconfigured | no_email
+  attempts            Int       @default(0)
+  nextAttemptAt       DateTime  @default(now())
+  lockedAt            DateTime?
+  lastErrorCode       String?
+  subject             String
+  bodyText            String
+  secretPayload       String?
+  secretKeyVersion    Int?
+  refKind             String? // account_invitation | password_reset
+  refId               String?
+  provider            String?
+  providerMessageId   String?
+  sentAt              DateTime?
+  expiresAt           DateTime
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @default(now())
+
+  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, status])
+  @@index([refKind, refId])
+  @@map("notification_deliveries")
+  @@schema("public")
+}
+
+// 本人の通知設定(メールを受け取るか)。既定OFF(opt-in)。セキュリティ通知は設定対象外(常に送る)
+model NotificationPreference {
+  id           String   @id @default(cuid())
+  companyId    String
+  userId       String
+  user         User     @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  type         String
+  emailEnabled Boolean  @default(false)
+  updatedAt    DateTime @default(now()) @updatedAt
+
+  @@unique([userId, type])
+  @@index([companyId, userId])
+  @@map("notification_preferences")
+  @@schema("public")
+}
+
+// 本人の連絡先メール(暗号化。AAD = 法人 + 従業員)。確認済み(emailVerifiedAt)の宛先にだけ通知メールを送る。暗号文の列はアプリ通常ロールに読ませない
+model UserContact {
+  id              String   @id @default(cuid())
+  companyId       String
+  userId          String   @unique
+  user            User     @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId      String
+  employee        Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  encryptedEmail  String
+  keyVersion      Int
+  emailVerifiedAt DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+
+  @@unique([userId, companyId])
+  @@index([companyId])
+  @@map("user_contacts")
+  @@schema("public")
+}
+
+// 従業員の招待。tokenHash(SHA-256)だけを保存し平文は持たない。有効な招待は従業員ごとに1つ(部分一意索引)。作成・取消・受諾はDB関数だけ
+model AccountInvitation {
+  id             String    @id @default(cuid())
+  companyId      String
+  employeeId     String
+  employee       Employee  @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  role           String // employee | manager
+  tokenHash      String    @unique
+  encryptedEmail String?
+  emailKeyVersion Int?
+  emailRegistered Boolean  @default(false)
+  createdById    String // app_guard トリガーが同じ法人か検査する
+  createdAt      DateTime  @default(now())
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  revokedById    String? // app_guard トリガーが同じ法人か検査する
+  revokeReason   String? // revoked | reissued | accepted_elsewhere | locked | resigned
+  acceptedAt     DateTime?
+  acceptedUserId String?
+  acceptedUser   User?     @relation(fields: [acceptedUserId, companyId], references: [id, companyId], onUpdate: Restrict)
+  failedAttempts Int       @default(0)
+
+  @@unique([id, companyId])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([employeeId, companyId])
+  @@map("account_invitations")
+  @@schema("public")
+}
+
+// パスワード再設定トークン。tokenHash だけを保存。有効なトークンは利用者ごとに1つ(部分一意索引)。作成・取消・消費はDB関数だけ
+model PasswordResetToken {
+  id           String    @id @default(cuid())
+  companyId    String
+  userId       String
+  user         User      @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  tokenHash    String    @unique
+  origin       String // self(本人の申請) | admin(管理者の発行)
+  createdById  String? // app_guard トリガーが同じ法人か検査する
+  createdAt    DateTime  @default(now())
+  expiresAt    DateTime
+  usedAt       DateTime?
+  revokedAt    DateTime?
+  revokeReason String? // revoked | reissued | used_elsewhere | deactivated
+
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([userId, companyId, createdAt(sort: Desc)])
+  @@map("password_reset_tokens")
   @@schema("public")
 }
 

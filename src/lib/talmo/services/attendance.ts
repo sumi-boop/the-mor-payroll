@@ -12,6 +12,8 @@ import {
 } from "../authz";
 import { type BreakInterval, daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
 import { tenantDb } from "../tenant";
+import { notify, userIdsOfEmployees } from "../notify";
+import { correctionDecided } from "@/lib/notify/messages";
 
 export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction";
 /** 締めを止める(確認待ち)問題 */
@@ -315,6 +317,8 @@ async function decideCorrectionImpl(
 
   if (status === "approved") await applyApprovedToClosedDay(db, actor, corr.id);
   await auditLog(db, actor, `attendance_correction_${input.decision}`, "AttendanceCorrection", corr.id);
+  // 本人へ通知(却下の理由は通知に書かない。画面で確認する)。一意キー = 申請。決定は1回だけ(競合の負け側は上で409)
+  await notify(db, correctionDecided({ workDate: corr.workDate, approved: status === "approved" }), `correction_decided:${corr.id}`, await userIdsOfEmployees(db, actor.companyId, [corr.employeeId]));
   return { id: corr.id, status };
 }
 

@@ -32,7 +32,12 @@ export async function POST(request: NextRequest) {
 
   // TALMOの利用者(法人あり。DBの認証用関数で1件だけ引く)→ 旧給与アプリの管理者(legacy schema)の順に探す。
   // loginId は両者を通して一意(DBのトリガーが重複を拒否する)
-  const user = (await findTenantUserByLogin(prisma, loginId)) ?? (await prisma.legacyUser.findUnique({ where: { loginId } }));
+  // 招待登録のIDは小文字に正規化して保存するため、完全一致で見つからないときだけ、正規化した形(NFKC・前後の空白除去・小文字)でも探す
+  const folded = loginId.normalize("NFKC").trim().toLowerCase();
+  const user =
+    (await findTenantUserByLogin(prisma, loginId)) ??
+    (await prisma.legacyUser.findUnique({ where: { loginId } })) ??
+    (folded !== loginId ? await findTenantUserByLogin(prisma, folded) : null);
 
   // ユーザーが存在しない場合もタイミング攻撃対策のため同様の処理時間になるよう検証を行う
   const dummyHash = "$2a$12$CwTycUXWue0Thq9StjUM0uJ8xO5cLqf5f7L1M9G1o8QwvXK1nS3vG";

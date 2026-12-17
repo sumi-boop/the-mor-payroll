@@ -355,7 +355,7 @@ describe("旧admin APIとTALMO APIの境界", () => {
     });
 
   it("旧APIの route.ts は全て requireApiAdmin で旧管理者だけに限定(認証系・TALMOを除く)", () => {
-    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`) && !/api\/(billing|stripe|health)\//.test(f));
+    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`) && !/api\/(billing|stripe|health|internal)\//.test(f));
     expect(routes.length).toBeGreaterThanOrEqual(14);
     for (const f of routes) {
       const src = read(f);

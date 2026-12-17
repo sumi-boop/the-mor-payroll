@@ -98,3 +98,41 @@ export function decryptPii<T = unknown>(encryptedPayload: string, keyVersion: nu
     throw new PiiCryptoError("decrypt", "個人情報を復号できません");
   }
 }
+
+// ---------------------------------------------------------------------
+// 汎用の小さな秘密(連絡先メール・メールに載せる秘密リンクなど)の暗号化。
+// 個人情報プロファイルと同じ鍵・同じ形式(v1.<nonce>.<tag>.<ciphertext>)を使い、AADには「用途 + 呼び出し側が渡す結び付け先 + 鍵版」を含める。
+// 用途と結び付け先が違う暗号文(別の従業員・別のトークン・別の法人)へコピーしても復号できない。
+// ---------------------------------------------------------------------
+function blobAad(purpose: string, parts: string[], keyVersion: number): Buffer {
+  if (!purpose || parts.length === 0 || parts.some((p) => !p)) throw new PiiCryptoError("config", "暗号化の対象が不正です");
+  return Buffer.from(JSON.stringify(["talmo-blob", FORMAT, purpose, ...parts, keyVersion]), "utf8");
+}
+
+export function encryptBlob(plain: string, purpose: string, parts: string[], env: NodeJS.ProcessEnv = process.env): { encrypted: string; keyVersion: number } {
+  const keyVersion = currentKeyVersion(env);
+  const key = loadKey(keyVersion, env);
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv(ALGORITHM, key, nonce, { authTagLength: TAG_BYTES });
+  cipher.setAAD(blobAad(purpose, parts, keyVersion));
+  const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+  return { encrypted: [FORMAT, b64u(nonce), b64u(cipher.getAuthTag()), b64u(ct)].join("."), keyVersion };
+}
+
+export function decryptBlob(encrypted: string, keyVersion: number, purpose: string, parts: string[], env: NodeJS.ProcessEnv = process.env): string {
+  const key = loadKey(keyVersion, env);
+  try {
+    const p = encrypted.split(".");
+    if (p.length !== 4 || p[0] !== FORMAT) throw new Error("format");
+    const nonce = Buffer.from(p[1], "base64url");
+    const tag = Buffer.from(p[2], "base64url");
+    if (nonce.length !== NONCE_BYTES || tag.length !== TAG_BYTES) throw new Error("format");
+    const decipher = createDecipheriv(ALGORITHM, key, nonce, { authTagLength: TAG_BYTES });
+    decipher.setAAD(blobAad(purpose, parts, keyVersion));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(Buffer.from(p[3], "base64url")), decipher.final()]).toString("utf8");
+  } catch (e) {
+    if (e instanceof PiiCryptoError) throw e;
+    throw new PiiCryptoError("decrypt", "復号できません");
+  }
+}

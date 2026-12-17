@@ -24,6 +24,8 @@ import {
 } from "../time";
 import { type StaffingSlot, evaluateDay } from "../staffing";
 import { tenantDb } from "../tenant";
+import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
+import * as msg from "@/lib/notify/messages";
 
 const MAX_PERIOD_DAYS = 31;
 
@@ -43,12 +45,22 @@ async function managerPeriod(db: Db, actor: Actor, periodId: string) {
   return period;
 }
 
+/** 画面・APIの締切は JST の "YYYY-MM-DDTHH:mm"。DBにはUTCの時刻で保持する */
+function parseDeadline(local: string | null | undefined): Date | null {
+  if (local === null || local === undefined || local === "") return null;
+  const m = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d)$/.exec(local);
+  if (!m || !isValidDate(m[1])) throw new HttpError(400, "提出締切の日時が正しくありません");
+  return parseJst(m[1], `${m[2]}:${m[3]}`);
+}
+
 async function createPeriodImpl(
   db: Db,
   actor: Actor,
-  input: { storeId: string; startDate: string; endDate: string }
+  input: { storeId: string; startDate: string; endDate: string; submitDeadline?: string | null }
 ) {
   assertStoreManager(actor, input.storeId);
+  const deadline = parseDeadline(input.submitDeadline);
+  const base = { storeId: input.storeId, startDate: input.startDate, endDate: input.endDate };
   if (!isValidDate(input.startDate) || !isValidDate(input.endDate) || input.startDate > input.endDate) {
     throw new HttpError(400, "対象期間が正しくありません");
   }
@@ -63,8 +75,16 @@ async function createPeriodImpl(
     return existing;
   }
   try {
-    const created = await db.shiftPeriod.create({ data: { ...input, companyId: actor.companyId } });
+    const created = await atomic(db, (t) => t.shiftPeriod.create({ data: { ...base, submitDeadline: deadline, companyId: actor.companyId } }));
     await auditLog(db, actor, "shift_period_create", "ShiftPeriod", created.id);
+    // 募集開始の通知(店舗の所属・応援の従業員へ。作成と同じトランザクション。一意キー = 期間)
+    const store = await tenantDb(db, actor).stores.get(input.storeId);
+    await notify(
+      db,
+      msg.recruitOpen({ storeName: store?.name ?? "店舗", startDate: input.startDate, endDate: input.endDate, deadlineLocal: input.submitDeadline || null }),
+      `shift_recruit_open:${created.id}`,
+      await userIdsOfStoreMembers(db, actor.companyId, input.storeId)
+    );
     return created;
   } catch (e) {
     if (isUniqueViolation(e)) throw new HttpError(409, "同じ開始日の期間が既にあります");
@@ -94,6 +114,7 @@ async function listMyPeriodsImpl(db: Db, actor: Actor) {
     endDate: p.endDate,
     status: p.status,
     publishedVersion: p.publishedVersion,
+    submitDeadline: p.submitDeadline?.toISOString() ?? null,
     preferences: prefs
       .filter((x) => x.periodId === p.id)
       .map((x) => ({ date: x.date, kind: x.kind, startTime: x.startTime, endTime: x.endTime, note: x.note })),
@@ -317,6 +338,10 @@ async function saveAssignmentImpl(
         reason: reason ?? null,
       },
     });
+    // 公開後の変更は、対象の従業員へ通知(一意キー = 期間 + 公開版 + 従業員)
+    if (published) {
+      await notify(db, msg.shiftChanged({ storeName: period.store.name, date: input.date }), `shift_changed:${period.id}:v${version}:${input.employeeId}`, await userIdsOfEmployees(db, actor.companyId, [input.employeeId]));
+    }
     return { id: saved.id, version };
   });
 }
@@ -347,6 +372,9 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
         reason: reason ?? null,
       },
     });
+    if (published) {
+      await notify(db, msg.shiftChanged({ storeName: period.store.name, date: input.date }), `shift_changed:${period.id}:v${version}:${input.employeeId}`, await userIdsOfEmployees(db, actor.companyId, [input.employeeId]));
+    }
     return { version };
   });
 }
@@ -386,7 +414,24 @@ async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string
     return v;
   });
   await auditLog(db, actor, "shift_publish", "ShiftPeriod", period.id, `version=${version}`);
+  // 公開の通知(店舗の所属・応援の従業員へ。一意キー = 期間 + 公開版。同じ版の再通知はしない)
+  await notify(
+    db,
+    msg.shiftPublished({ storeName: period.store.name, startDate: period.startDate, endDate: period.endDate, version }),
+    `shift_published:${period.id}:v${version}`,
+    await userIdsOfStoreMembers(db, actor.companyId, period.storeId)
+  );
   return { version };
+}
+
+/** 提出締切の設定・変更・解除(店長・担当店舗)。締切の時刻が変わると、締切前/締切後の通知は新しい時刻で改めて対象になる(一意キーに時刻を含む) */
+async function setSubmitDeadlineImpl(db: Db, actor: Actor, input: { periodId: string; submitDeadline: string | null }) {
+  const period = await managerPeriod(db, actor, input.periodId);
+  const deadline = parseDeadline(input.submitDeadline);
+  if (period.status === "published") throw new HttpError(409, "公開済みのシフトの提出締切は変更できません");
+  await db.shiftPeriod.update({ where: { id: period.id }, data: { submitDeadline: deadline } });
+  await auditLog(db, actor, "shift_deadline_set", "ShiftPeriod", period.id, deadline ? "set" : "cleared");
+  return { periodId: period.id, submitDeadline: input.submitDeadline || null };
 }
 
 async function listChangeLogsImpl(db: Db, actor: Actor, periodId: string) {
@@ -422,7 +467,7 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
     staffingSlotCount: slotCounts.get(s.id) ?? 0,
     periods: periods
       .filter((p) => p.storeId === s.id)
-      .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion })),
+      .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion, submitDeadline: p.submitDeadline?.toISOString() ?? null })),
   }));
 }
 
@@ -436,5 +481,6 @@ export const saveAssignment = scoped(saveAssignmentImpl);
 export const deleteAssignment = scoped(deleteAssignmentImpl);
 export const applyFixedShifts = scoped(applyFixedShiftsImpl);
 export const publishPeriod = scoped(publishPeriodImpl);
+export const setSubmitDeadline = scoped(setSubmitDeadlineImpl);
 export const listChangeLogs = scoped(listChangeLogsImpl);
 export const listManagerStores = scoped(listManagerStoresImpl);

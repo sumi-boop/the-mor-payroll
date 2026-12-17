@@ -15,7 +15,14 @@ export function checkRateLimit(userId: string, name: string, max: number, window
   if (!b || now - b.start >= windowMs) {
     if (buckets.size >= MAX_KEYS) {
       for (const [k, v] of buckets) if (now - v.start >= windowMs) buckets.delete(k);
-      if (buckets.size >= MAX_KEYS) buckets.clear();
+      // それでも満杯なら、古い順(Mapは挿入順)に1割を捨てる。全消去すると、キーを大量に作るだけで他人の制限が解除されてしまう
+      if (buckets.size >= MAX_KEYS) {
+        let drop = Math.ceil(MAX_KEYS / 10);
+        for (const k of buckets.keys()) {
+          if (drop-- <= 0) break;
+          buckets.delete(k);
+        }
+      }
     }
     buckets.set(key, { start: now, count: 1 });
     return;

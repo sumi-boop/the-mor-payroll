@@ -11,7 +11,8 @@ import { enforceMode } from "./config";
 import { isEntitled } from "./db";
 
 /** 制限の対象外にする業務APIの経路(本人確認の表示用。業務データに触れない) */
-const EXEMPT = new Set(["GET me"]);
+// お知らせ(本人の受信箱・既読・通知設定)も対象外: 契約の案内やセキュリティ通知を、契約が止まっていても本人が確認できるようにする
+const EXEMPT = new Set(["GET me", "GET notifications", "GET notifications/unread-count", "POST notifications/read", "GET notifications/preferences", "POST notifications/preferences"]);
 
 export const SUBSCRIPTION_REQUIRED_MESSAGE = "契約が有効ではないため、この操作はできません。給与担当の方は料金ページからお手続きください";
 

@@ -37,7 +37,7 @@ export async function resetDb() {
   if (!tables) {
     const rows = await testPrisma.$queryRaw<{ t: string }[]>`
       SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables
-      WHERE schemaname IN ('public', 'legacy', 'app_billing') AND tablename <> '_prisma_migrations'
+      WHERE schemaname IN ('public', 'legacy', 'app_billing', 'app_notify') AND tablename <> '_prisma_migrations'
       ORDER BY 1`;
     tables = rows.map((r) => r.t).join(", ");
   }

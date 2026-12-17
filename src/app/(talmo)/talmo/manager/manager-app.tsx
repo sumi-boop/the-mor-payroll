@@ -6,8 +6,9 @@ import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftViews, type BoardDay } from "./shift-views";
+import { AccountsPanel } from "../accounts-panel";
 
-type StoreInfo = { id: string; name: string; requiredHeadcount: number; staffingSlotCount: number; periods: { id: string; startDate: string; endDate: string; status: string; publishedVersion: number }[] };
+type StoreInfo = { id: string; name: string; requiredHeadcount: number; staffingSlotCount: number; periods: { id: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null }[] };
 type Board = {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
   members: { employeeId: string; name: string; kind: string }[];
@@ -66,7 +67,7 @@ export function ManagerApp() {
           </Field>
           <Field label="シフト期間" htmlFor="mgr-period">
             <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => setPeriodId(e.target.value)} disabled={!store?.periods.length}>
-              {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate}〜{p.endDate}({p.status === "published" ? `公開済み第${p.publishedVersion}版` : "作成中"})</option>) : <option value="">期間がありません</option>}
+              {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate}〜{p.endDate}({p.status === "published" ? `公開済み第${p.publishedVersion}版` : "作成中"}{p.submitDeadline ? ` / 提出締切 ${new Date(p.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}` : ""})</option>) : <option value="">期間がありません</option>}
             </select>
           </Field>
         </div>
@@ -84,6 +85,7 @@ export function ManagerApp() {
               ]
             : []),
           { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
+          { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
         ]}
       />
     </div>
@@ -91,19 +93,20 @@ export function ManagerApp() {
 }
 
 function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: () => Promise<void> }) {
-  const [f, setF] = useState({ startDate: "", endDate: "" });
+  const [f, setF] = useState({ startDate: "", endDate: "", submitDeadline: "" });
   const act = useAction();
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    const r = await act.run(() => api("manager/periods", { method: "POST", body: { storeId, ...f } }), "期間を作成しました");
+    const r = await act.run(() => api("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitDeadline: f.submitDeadline || null } }), "期間を作成しました(従業員へ募集開始を通知しました)");
     if (r.ok) await onCreated();
   }
   return (
-    <form onSubmit={create} className="mt-3 grid items-end gap-2 sm:grid-cols-3">
+    <form onSubmit={create} className="mt-3 grid items-end gap-2 sm:grid-cols-4">
       <Field label="新しい期間の開始日" htmlFor="np-start"><Input id="np-start" type="date" value={f.startDate} required onChange={(e) => { setF({ ...f, startDate: e.target.value }); act.markUnsaved(); }} /></Field>
       <Field label="終了日" htmlFor="np-end"><Input id="np-end" type="date" value={f.endDate} required onChange={(e) => { setF({ ...f, endDate: e.target.value }); act.markUnsaved(); }} /></Field>
+      <Field label="希望の提出締切(任意・日本時間)" htmlFor="np-deadline"><Input id="np-deadline" type="datetime-local" value={f.submitDeadline} onChange={(e) => { setF({ ...f, submitDeadline: e.target.value }); act.markUnsaved(); }} /></Field>
       <Button type="submit" variant="outline" className="h-10" disabled={act.phase === "saving"}>期間を作成</Button>
-      <div className="sm:col-span-3"><StatusLine phase={act.phase} message={act.message} /></div>
+      <div className="sm:col-span-4"><StatusLine phase={act.phase} message={act.message} /></div>
     </form>
   );
 }

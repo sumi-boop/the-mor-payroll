@@ -48,20 +48,45 @@ describe("migration の適用とロールバック(空のDB)", () => {
     const state = async () => {
       const [rls] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relrowsecurity`);
       const [pol] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_policy`);
-      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private','app_billing')`);
+      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify')`);
       const [trg] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_trigger WHERE NOT tgisinternal`);
       const [tbl] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname IN ('public','legacy') AND tablename <> '_prisma_migrations'`);
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
     const applied = await state();
-    expect(applied.tables).toBe(37); // companies + テナント表29(契約・課金2・個人情報1・振込先スナップショット1を含む) + legacy 7。処理済みWebhookの台帳(app_billing)は別スキーマで数えない
-    expect(applied.rls).toBe(37);
-    expect(applied.policies).toBe(75); // 振込先スナップショットは2つ(SELECT/INSERT。batch用なし)で追加2。app用35 + 個人情報は3つ(SELECT/INSERT/UPDATE。batch用なし)で追加3 + batch用35(NOBYPASSRLSのbatchは専用ポリシーで system コンテキスト内だけ読み書き)。契約・課金2表のapp用はSELECTのみ
-    expect(applied.helperSchemas).toBe(4); // app_auth / app_guard / app_private / app_billing
-    expect(applied.triggers).toBe(50); // 法人不変27 + 同法人参照12 + loginId重複2 + 必要人数の時間帯重複禁止1 + 契約・課金の不変条件2 + 個人情報の法人不変・不変条件2 + 振込先スナップショットの法人不変・追記のみ2 + 給与期間・明細の振込先ガード2
+    expect(applied.tables).toBe(43); // companies + テナント表35(契約・課金2・個人情報1・振込先スナップショット1・通知4・招待/再設定2を含む) + legacy 7。処理済みWebhookの台帳(app_billing)・定時実行の記録(app_notify)は別スキーマで数えない
+    expect(applied.rls).toBe(43);
+    expect(applied.policies).toBe(83); // 75 + 通知系(notifications 2 / notification_deliveries 2 / notification_preferences 1 / user_contacts 1)+ 招待・再設定(account_invitations 1 / password_reset_tokens 1)+ 店長用の配信状態の閲覧1
+    expect(applied.helperSchemas).toBe(5); // app_auth / app_guard / app_private / app_billing / app_notify
+    expect(applied.triggers).toBe(62); // 50 + 通知系(法人不変4 + 配信の状態ガード1)+ 招待・再設定(法人不変2 + 同法人参照2 + 消費済み不変2)+ 退職でログイン不可1
 
-    // ロールバック(7/7): 確定版の振込先スナップショット(表・列・トリガー)。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    // ロールバック(9/9): 招待・パスワード再設定。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
+    const withoutInvites = await state();
+    expect(withoutInvites).toEqual({ rls: 41, policies: 80, helperSchemas: 5, triggers: 55, tables: 41 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_auth' AND p.proname IN ('create_invitation','accept_invitation','complete_password_reset','request_password_reset','issue_password_reset','_can_manage_employee')`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('public.account_invitations') AS a, to_regclass('public.password_reset_tokens') AS b`))[0]).toEqual({ a: null, b: null });
+    await exec(adminUrl, sql("prisma/migrations/20261217000600_account_invitations_password_reset/migration.sql"));
+    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
+
+    // ロールバック(8/9): 通知(受信箱・配信outbox・通知設定・連絡先)と提出締切の列。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000500_notification_outbox.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000500_notification_outbox.down.sql"));
+    const withoutNotify = await state();
+    expect(withoutNotify).toEqual({ rls: 37, policies: 75, helperSchemas: 4, triggers: 50, tables: 37 });
+    expect((await query(adminUrl, `SELECT 1 FROM pg_namespace WHERE nspname = 'app_notify'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_name = 'shift_periods' AND column_name = 'submitDeadline'`)).length).toBe(0);
+    await exec(adminUrl, sql("prisma/migrations/20261217000500_notification_outbox/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000600_account_invitations_password_reset/migration.sql"));
+    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000500_notification_outbox.down.sql"));
+    expect(await state()).toEqual(withoutNotify);
+
+    // ロールバック(7/9): 確定版の振込先スナップショット(表・列・トリガー)。最も新しいmigrationなので最初に外す。2回流しても失敗しない
     await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
     const withoutSnapshot = await state();
@@ -70,7 +95,7 @@ describe("migration の適用とロールバック(空のDB)", () => {
     expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('bankSnapshotVersion','bankProfileVersion')`)).length).toBe(0);
     expect((await query(adminUrl, `SELECT to_regclass('public.payroll_line_bank_snapshots') AS t`))[0]).toEqual({ t: null });
     await exec(adminUrl, sql("prisma/migrations/20261217000400_payroll_bank_snapshot/migration.sql"));
-    expect(await state()).toEqual(applied); // 再適用で元に戻る
+    expect(await state()).toEqual(withoutNotify); // 再適用で元に戻る(通知・招待は上で外し済み)
     await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
 
     // ロールバック(6/7): 本人の個人情報の表。2回流しても失敗しない
@@ -120,8 +145,12 @@ describe("migration の適用とロールバック(空のDB)", () => {
     await exec(adminUrl, sql("prisma/migrations/20261217000200_billing_stripe/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261217000300_employee_private_profile/migration.sql"));
     await exec(adminUrl, sql("prisma/migrations/20261217000400_payroll_bank_snapshot/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000500_notification_outbox/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261217000600_account_invitations_password_reset/migration.sql"));
     expect(await state()).toEqual(applied);
 
+    await exec(adminUrl, sql("prisma/rollback/20261217000600_account_invitations_password_reset.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000500_notification_outbox.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000400_payroll_bank_snapshot.down.sql"));
     await exec(adminUrl, sql("prisma/rollback/20261217000300_employee_private_profile.down.sql"));
 
