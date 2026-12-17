@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
 import { FLAG_LABELS } from "./flags";
 import { StaffingEditor } from "../staffing-editor";
+import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PrivateProfilesPanel } from "./private-profiles-panel";
 import { NotificationAdminPanel } from "./notification-admin-panel";
 import { AccountsPanel } from "../accounts-panel";
@@ -54,6 +55,7 @@ export function PayrollApp() {
           { value: "calc", label: "給与計算", content: <CalcPanel key={`c${month}`} month={month} /> },
           { value: "out", label: "出力", content: <OutputPanel key={`o${month}`} month={month} /> },
           { value: "staffing", label: "必要人数", content: <StaffingEditor /> },
+          { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
           { value: "private", label: "個人情報(年末調整)", content: <PrivateProfilesPanel /> },
           { value: "accounts", label: "アカウント招待", content: <AccountsPanel isPayroll /> },
           { value: "notify", label: "通知", content: <NotificationAdminPanel /> },

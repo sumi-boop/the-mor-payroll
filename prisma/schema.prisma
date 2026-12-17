@@ -173,6 +173,8 @@ model Store {
   company           Company  @relation(fields: [companyId], references: [id])
   name              String
   requiredHeadcount Int      @default(1) // 旧・店舗単位の必要人数(1日あたり)。曜日・時間帯の設定(staffingRequirements)が1件でもあればそちらを優先する。移行互換用
+  // 従業員向けの公開済みシフトの見せ方: own_only(自分だけ・既定) | counts_only(日ごとの人数だけ) | team_names(氏名と勤務時刻)。DBのCHECK制約と変更権限のトリガーで強制
+  employeeShiftVisibility String @default("own_only")
   createdAt         DateTime @default(now())
 
   staffingRequirements StoreStaffingRequirement[]

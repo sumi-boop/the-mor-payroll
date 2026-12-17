@@ -7,6 +7,7 @@ import { type Actor, type Db, HttpError, requireRole, type TalmoRole } from "./a
 import { withTenant } from "./tenantContext";
 import * as shift from "./services/shift";
 import * as staffing from "./services/staffing";
+import * as visibility from "./services/shiftVisibility";
 import * as punch from "./services/punch";
 import * as att from "./services/attendance";
 import * as pay from "./services/payroll";
@@ -89,6 +90,10 @@ export const ROUTES: Record<string, Route> = {
   "GET employee/shifts": route(["employee", "manager"], null, ({ db, actor, query }) =>
     shift.getMyShifts(db, actor, { from: query.get("from") ?? "0000-01-01", to: query.get("to") ?? "9999-12-31" })
   ),
+  // 月カレンダー用: 所属・応援先店舗の公開済みシフト。見せる範囲は店舗ごとの公開範囲(shift-visibility)で決まる。従来の employee/shifts は変更しない
+  "GET employee/team-shifts": route(["employee", "manager"], null, ({ db, actor, query }) =>
+    visibility.getTeamShifts(db, actor, { from: query.get("from") ?? "", to: query.get("to") ?? "", storeId: query.get("storeId") ?? undefined })
+  ),
   "GET employee/punch": route(["employee", "manager"], null, ({ db, actor }) => punch.getPunchState(db, actor)),
   "POST employee/punch": route(
     ["employee", "manager"],
@@ -152,6 +157,13 @@ export const ROUTES: Record<string, Route> = {
     async ({ db, actor }, input) => ({ kind: "binary" as const, ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: true })) })
   )),
 
+  // ---- 従業員向けシフト公開範囲(店長=担当店舗 / 給与担当=自法人の全店舗)。法人はActorで決め、入力の法人IDは読まない ----
+  "GET shift-visibility/stores": route(["manager", "payroll"], null, ({ db, actor }) => visibility.listShiftVisibility(db, actor)),
+  "POST shift-visibility/stores": route(
+    ["manager", "payroll"],
+    z.object({ storeId: id, visibility: z.enum(["own_only", "counts_only", "team_names"]) }),
+    ({ db, actor }, input) => visibility.setShiftVisibility(db, actor, input)
+  ),
   // ---- 曜日・時間帯別の必要人数(店長=担当店舗 / 給与担当=自法人の全店舗)。法人はActorで決め、入力の法人IDは読まない ----
   "GET staffing/stores": route(["manager", "payroll"], null, ({ db, actor }) => staffing.listStaffingStores(db, actor)),
   "GET staffing/requirements": route(["manager", "payroll"], null, ({ db, actor, query }) => staffing.getStaffing(db, actor, { storeId: query.get("storeId") ?? "" })),

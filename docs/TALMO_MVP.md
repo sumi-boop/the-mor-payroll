@@ -150,6 +150,14 @@ npm run build && npx next start -p 3000
 - 振込管理キー `TALMO-<年月>-v<版>-<従業員ID>` を振込CSVに出力(再取込時の重複判定用)。同じ版の再出力は同一内容
 - 同じ版の再確定・並行確定は1件のまま(条件付き更新)。確定直前に計算をやり直し、画面の内容と違えば確定を拒否する
 
+## 7-2. 従業員向けチームシフト(店舗別の公開範囲)
+
+- 従業員の「シフト」画面は月カレンダー(`GET employee/team-shifts?from=&to=&storeId=`)。**公開済み(published)のシフトだけ**、**本人が所属・応援で結ばれた店舗だけ**、**同一法人だけ**。期間は両端を含め最大62日
+- 店舗ごとの公開範囲 `stores.employeeShiftVisibility`: `own_only`(既定・自分だけ) / `counts_only`(日ごとの人数のみ+自分) / `team_names`(同じ店舗の表示名と勤務時刻+自分)
+- `own_only` の店舗は他人の情報を一切返さない(人数も返さない)。`counts_only` は氏名・従業員ID・時刻を返さない。`team_names` も従業員ID・連絡先は返さない
+- 設定(`GET/POST shift-visibility/stores`): 店長=担当店舗、給与担当=自法人の全店舗。従業員・担当外・他法人は403。変更は監査ログ `store_shift_visibility_change` に `before=...;after=...` を残す。DBのCHECK制約と `talmo_app` 向けトリガーでも強制
+- 打刻機能・既存の `employee/shifts` は変更していない。ロールバック: `prisma/rollback/20261217000800_employee_shift_visibility.down.sql`
+
 ## 8. 未実装・代替手順・既知の制限・確認待ち
 
 **確認待ち(給与担当・法務・経理・00-T)**

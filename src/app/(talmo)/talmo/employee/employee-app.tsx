@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { PrivateProfilePanel } from "./private-profile-panel";
+import { ShiftCalendar } from "./shift-calendar";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, eachDay, hhmm, selectCls, textareaCls, todayJst, useAction, yen } from "../kit";
 
 type PunchStateRes = {
@@ -18,7 +19,6 @@ type Period = {
   id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null;
   preferences: { date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
-type MyShift = { id: string; date: string; startAt: string; endAt: string; storeName: string; version: number };
 type Correction = { id: string; workDate: string; reason: string; status: string; decisionNote: string | null };
 type Payslip = { id: string; targetMonth: string; version: number; payDate: string; totalPayment: number; totalDeduction: number; netPayment: number };
 
@@ -36,7 +36,7 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
       tabs={[
         { value: "punch", label: "打刻", content: <PunchPanel /> },
         { value: "prefs", label: "希望提出", content: <PreferencePanel /> },
-        { value: "shifts", label: "シフト", content: <ShiftPanel /> },
+        { value: "shifts", label: "シフト", content: <ShiftCalendar /> },
         { value: "fix", label: "修正申請", content: <CorrectionPanel /> },
         { value: "slips", label: "給与明細", content: <PayslipPanel /> },
         { value: "private", label: "個人情報・振込口座", content: <PrivateProfilePanel /> },
@@ -224,31 +224,6 @@ function PreferencePanel() {
         <Button className="h-12 w-full" disabled={locked || act.phase === "saving"} onClick={submit}>提出する</Button>
         <StatusLine phase={act.phase} message={act.message} />
       </div>
-    </Section>
-  );
-}
-
-function ShiftPanel() {
-  const [shifts, setShifts] = useState<MyShift[] | null>(null);
-  useEffect(() => {
-    const t = todayJst();
-    void api<MyShift[]>(`employee/shifts?from=${t}&to=9999-12-31`).then((r) => r.ok && setShifts(r.data));
-  }, []);
-  return (
-    <Section title="確定シフト(公開済み)">
-      {!shifts ? <p className="text-sm">読み込み中…</p> : shifts.length === 0 ? (
-        <p className="text-sm text-muted-foreground">公開されたシフトはまだありません</p>
-      ) : (
-        <ul className="divide-y divide-border rounded-md border border-border">
-          {shifts.map((s) => (
-            <li key={s.id} className="flex flex-wrap items-center justify-between gap-1 px-3 py-2 text-sm">
-              <span className="font-semibold">{dayLabel(s.date)}</span>
-              <span className="tabular-nums">{hhmm(s.startAt)} 〜 {hhmm(s.endAt)}</span>
-              <span className="text-muted-foreground">{s.storeName}(第{s.version}版)</span>
-            </li>
-          ))}
-        </ul>
-      )}
     </Section>
   );
 }

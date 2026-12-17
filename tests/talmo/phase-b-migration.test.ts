@@ -54,8 +54,23 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    const appliedWithVisibility = await state();
+    expect(appliedWithVisibility).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 69, tables: 46 }); // 2FA・break-glassの関数専用3表(RLS有効・ポリシーなし)+ トリガー6(users版数1・回復コード1・追記専用1・法人不変3)+ 店舗の公開範囲の変更権限トリガー1
+
+    // ロールバック(11/11): 従業員向けシフト公開範囲(列・CHECK・変更権限トリガー)。最も新しいmigrationなので最初に外す。2回流しても失敗しない
+    await exec(adminUrl, sql("prisma/rollback/20261217000800_employee_shift_visibility.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000800_employee_shift_visibility.down.sql"));
     const appliedWith2fa = await state();
-    expect(appliedWith2fa).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 68, tables: 46 }); // 2FA・break-glassの関数専用3表(RLS有効・ポリシーなし)+ トリガー6(users版数1・回復コード1・追記専用1・法人不変3)
+    expect(appliedWith2fa).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 68, tables: 46 });
+    expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'stores' AND column_name = 'employeeShiftVisibility'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname = 'store_shift_visibility_guard'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_constraint WHERE conname = 'stores_employee_shift_visibility_check'`)).length).toBe(0);
+    await exec(adminUrl, sql("prisma/migrations/20261217000800_employee_shift_visibility/migration.sql"));
+    expect(await state()).toEqual(appliedWithVisibility); // 再適用で元に戻る
+    expect((await query<{ v: string }>(adminUrl, `SELECT "employeeShiftVisibility" AS v FROM stores LIMIT 1`)).length).toBe(0); // 空のDB。既定値は own_only(下の試験で確認)
+    expect((await query<{ d: string }>(adminUrl, `SELECT column_default AS d FROM information_schema.columns WHERE table_name = 'stores' AND column_name = 'employeeShiftVisibility'`))[0].d).toContain("own_only");
+    await exec(adminUrl, sql("prisma/rollback/20261217000800_employee_shift_visibility.down.sql"));
+    expect(await state()).toEqual(appliedWith2fa);
 
     // ロールバック(10/10): アプリ2FA・セッション失効用バージョン・break-glass。最も新しいmigrationなので最初に外す。2回流しても失敗しない
     await exec(adminUrl, sql("prisma/rollback/20261217000700_two_factor_auth.down.sql"));

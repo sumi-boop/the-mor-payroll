@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
+import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { ShiftViews, type BoardDay } from "./shift-views";
 import { AccountsPanel } from "../accounts-panel";
 
@@ -85,6 +86,7 @@ export function ManagerApp() {
               ]
             : []),
           { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
+          { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
           { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
         ]}
       />
