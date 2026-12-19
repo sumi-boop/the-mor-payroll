@@ -10,8 +10,11 @@ import {
   isUniqueViolation,
   requireEmployeeId,
 } from "../authz";
-import { type BreakInterval, daysBetween, isValidDate, jstDateOf, monthRange, parseJstLocal, workBreakdown } from "../time";
+import { type BreakInterval, type WorkSegment, daysBetween, isValidDate, jstDateOf, monthRange, parseJstLocal, workBreakdown, workDuration } from "../time";
 import { termAt } from "../payCalc";
+import { hasOverlappingWork } from "../payPreview";
+import { plannedWork, statutoryBreakMinutes, sumPlannedShifts } from "../shiftWork";
+import { findEmployeePublishedShifts } from "./shift";
 import { tenantDb } from "../tenant";
 import { notify, userIdsOfEmployees } from "../notify";
 import { correctionDecided } from "@/lib/notify/messages";
@@ -26,6 +29,8 @@ export type DayRow = {
   workDate: string;
   shiftStart: string | null;
   shiftEnd: string | null;
+  plannedBreakMinutes: number | null;
+  plannedWorkMinutes: number | null;
   clockIn: string | null;
   clockOut: string | null;
   breakMinutes: number;
@@ -169,17 +174,16 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
       nightMinutes = w.nightMinutes;
       breakPositionAssumed = w.breakPositionAssumed;
     }
-    let diffMinutes: number | null = null;
-    if (shift) {
-      const planned = workBreakdown({ startAt: shift.startAt, endAt: shift.endAt, breakMinutes: 0 }).workMinutes;
-      diffMinutes = clockIn && clockOut ? workMinutes - planned : null;
-    }
+    const plannedWorkMinutes = shift ? plannedWork(shift.startAt, shift.endAt, shift)?.workMinutes ?? null : null;
+    const diffMinutes = plannedWorkMinutes !== null && clockIn && clockOut && clockOut > clockIn && !breakOpen ? workMinutes - plannedWorkMinutes : null;
     rows.push({
       employeeId,
       employeeName: nameOf.get(employeeId) ?? "",
       workDate,
       shiftStart: shift?.startAt.toISOString() ?? null,
       shiftEnd: shift?.endAt.toISOString() ?? null,
+      plannedBreakMinutes: shift?.plannedBreakMinutes ?? null,
+      plannedWorkMinutes,
       clockIn: clockIn?.toISOString() ?? null,
       clockOut: clockOut?.toISOString() ?? null,
       breakMinutes,
@@ -203,6 +207,40 @@ async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: st
   if (!isValidDate(input.from) || !isValidDate(input.to) || input.from > input.to) throw new HttpError(400, "対象期間が正しくありません");
   if (daysBetween(input.from, input.to) > 62) throw new HttpError(400, "対象期間は2か月以内にしてください");
   const rows = await computeStoreDays(db, input.storeId, input.from, input.to);
+  // 同じ法人で応援勤務がある場合も、一日の法定休憩を本人の合計実績で判定する。
+  // 他店舗の明細や時刻は店長へ返さず、担当店舗の行に不足分だけを返す。
+  const employeeIds = [...new Set(rows.filter((r) => r.clockIn && r.clockOut).map((r) => r.employeeId))];
+  const evidence = employeeIds.length > 0
+    ? await readWorkEvidence(db, actor.companyId, employeeIds, input.from, input.to)
+    : null;
+  const shortageByDay = new Map<string, number>();
+  if (evidence) {
+    for (const employeeId of employeeIds) {
+      const { work, excludedDays } = collectWork({
+        records: evidence.records.filter((r) => r.employeeId === employeeId),
+        events: evidence.events.filter((r) => r.employeeId === employeeId),
+        corrections: evidence.corrections.filter((r) => r.employeeId === employeeId),
+        pendingReviews: evidence.pendingReviews.filter((r) => r.employeeId === employeeId),
+      });
+      const days = new Map<string, typeof work>();
+      for (const row of work) {
+        const day = days.get(row.workDate) ?? [];
+        day.push(row);
+        days.set(row.workDate, day);
+      }
+      for (const [date, day] of days) {
+        if (excludedDays.has(date) || hasOverlappingWork(day)) continue;
+        let worked = 0;
+        let rested = 0;
+        for (const shift of day) {
+          const duration = workDuration(shift);
+          worked += duration.workMinutes;
+          rested += duration.breakMinutes;
+        }
+        shortageByDay.set(`${employeeId}|${date}`, Math.max(0, Math.ceil(statutoryBreakMinutes(worked) - rested)));
+      }
+    }
+  }
   const pending = await db.attendanceCorrection.findMany({
     where: { storeId: input.storeId, status: "pending" },
     orderBy: { createdAt: "asc" },
@@ -215,7 +253,7 @@ async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: st
   const names = await tenantDb(db, actor).employees.names([...pending.map((p) => p.employeeId), ...reviews.map((r) => r.employeeId)]);
   const closes = await db.attendanceClose.findMany({ where: { storeId: input.storeId }, orderBy: { periodStart: "desc" }, take: 6 });
   return {
-    rows,
+    rows: rows.map((r) => ({ ...r, restShortageMinutes: r.clockIn && r.clockOut ? shortageByDay.get(`${r.employeeId}|${r.workDate}`) ?? null : null })),
     pendingCorrections: pending.map((c) => ({
       id: c.id,
       employeeName: names.find((n) => n.id === c.employeeId)?.name ?? "",
@@ -460,20 +498,18 @@ export type MonthSummaryInput = {
  *    確認待ちの修正申請・打刻確認だけの日は excludedDays に数える。却下のみの日は何も足さない・数えない。
  *  - 勤務日数は日付(JST)のユニーク数。同じ日に複数店舗・複数回働いても1日。実働が0分の日は数えない。
  */
-export function computeMonthSummary(input: MonthSummaryInput) {
+type AttendanceWork = WorkSegment & { storeId: string; workDate: string; confirmed: boolean };
+
+export function collectWork(input: MonthSummaryInput) {
   const key = (storeId: string, workDate: string) => `${storeId}|${workDate}`;
-  let confirmedMinutes = 0;
-  let provisionalMinutes = 0;
-  const days = new Set<string>();
-  const provisionalDays = new Set<string>();
-  const excluded = new Set<string>();
+  const work: AttendanceWork[] = [];
+  const excludedKeys = new Set<string>();
+  const excludedDays = new Set<string>();
 
   const closed = new Set<string>();
   for (const r of input.records) {
     closed.add(key(r.storeId, r.workDate));
-    const m = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson) }).workMinutes;
-    confirmedMinutes += m;
-    if (m > 0) days.add(r.workDate);
+    work.push({ ...r, breaks: parseBreaks(r.breaksJson), confirmed: true });
   }
 
   const open = new Set<string>();
@@ -496,30 +532,51 @@ export function computeMonthSummary(input: MonthSummaryInput) {
     }
     const pending = dayCorr.some((c) => c.status === "pending") || input.pendingReviews.some((r) => r.storeId === storeId && r.workDate === workDate);
     if (!clockIn || !clockOut || clockOut <= clockIn || breakOpen || pending) {
-      excluded.add(workDate);
+      excludedKeys.add(k);
+      excludedDays.add(workDate);
       continue;
     }
-    const m = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes, breaks }).workMinutes;
-    provisionalMinutes += m;
-    if (m > 0) { days.add(workDate); provisionalDays.add(workDate); }
+    work.push({ storeId, workDate, startAt: clockIn, endAt: clockOut, breakMinutes, breaks, confirmed: false });
   }
-  return { confirmedMinutes, provisionalMinutes, totalMinutes: confirmedMinutes + provisionalMinutes, workDays: days.size, provisionalDays: provisionalDays.size, excludedDays: excluded.size };
+  return { work, excludedKeys, excludedDays };
 }
 
-/** 個人ページのホーム: 本人の当月(JST)の実働時間・勤務日数。本人の分だけ(従業員は actor から決まり、入力は受け取らない)。時給は含めない */
+export function computeMonthSummary(input: MonthSummaryInput) {
+  const { work, excludedDays } = collectWork(input);
+  let confirmedMinutes = 0;
+  let provisionalMinutes = 0;
+  const days = new Set<string>();
+  const provisionalDays = new Set<string>();
+  for (const shift of work) {
+    const { workMinutes } = workBreakdown(shift);
+    if (shift.confirmed) confirmedMinutes += workMinutes;
+    else provisionalMinutes += workMinutes;
+    if (workMinutes > 0) {
+      days.add(shift.workDate);
+      if (!shift.confirmed) provisionalDays.add(shift.workDate);
+    }
+  }
+  return { confirmedMinutes, provisionalMinutes, totalMinutes: confirmedMinutes + provisionalMinutes, workDays: days.size, provisionalDays: provisionalDays.size, excludedDays: excludedDays.size };
+}
+
+export async function readWorkEvidence(db: Db, companyId: string, employeeIds: string[], from: string, to: string) {
+  const where = { companyId, employeeId: { in: employeeIds }, workDate: { gte: from, lte: to } };
+  const records = await db.attendanceRecord.findMany({ where });
+  const events = await db.timeEvent.findMany({ where });
+  const corrections = await db.attendanceCorrection.findMany({ where });
+  const pendingReviews = await db.punchReview.findMany({ where: { ...where, status: "pending" }, select: { employeeId: true, storeId: true, workDate: true } });
+  return { records, events, corrections, pendingReviews };
+}
+
+/** 個人ページのホーム: 本人の当月(JST)の実働時間・勤務日数・公開シフト。 */
 async function getMyMonthSummaryImpl(db: Db, actor: Actor) {
   if (!actor.employeeId) return { applicable: false as const };
   const employeeId = actor.employeeId;
   const month = jstDateOf(new Date()).slice(0, 7);
   const { first, last } = monthRange(month);
-  const range = { gte: first, lte: last };
-  const where = { employeeId, companyId: actor.companyId, workDate: range };
-  // 法人コンテキストのトランザクション(=1接続)内なので、問い合わせは直列に実行する
-  const records = await db.attendanceRecord.findMany({ where });
-  const events = await db.timeEvent.findMany({ where });
-  const corrections = await db.attendanceCorrection.findMany({ where });
-  const pendingReviews = await db.punchReview.findMany({ where: { ...where, status: "pending" }, select: { storeId: true, workDate: true } });
-  return { applicable: true as const, month, ...computeMonthSummary({ records, events, corrections, pendingReviews }) };
+  const inputs = await readWorkEvidence(db, actor.companyId, [employeeId], first, last);
+  const shifts = await findEmployeePublishedShifts(db, actor.companyId, employeeId, { from: first, to: last });
+  return { applicable: true as const, month, ...computeMonthSummary(inputs), planned: sumPlannedShifts(shifts) };
 }
 
 /**

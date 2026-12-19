@@ -147,6 +147,7 @@ export const ROUTES: Record<string, Route> = {
   "GET employee/month-summary": route(["employee", "manager"], null, ({ db, actor }) => att.getMyMonthSummary(db, actor)),
   // 現在の時給(機微)。端末保持から復旧したセッションでは step-up が必要。ホームは自動では取得せず、必要なとき明示操作で取得する
   "GET employee/current-wage": stepUpIfRestored(route(["employee", "manager"], null, ({ db, actor }) => att.getMyCurrentWage(db, actor))),
+  "GET employee/pay-preview": stepUpIfRestored(sensitive(["employee", "manager"], null, 30, ({ db, actor }) => pay.getMyPayPreview(db, actor))),
   "GET employee/corrections": route(["employee", "manager"], null, ({ db, actor }) => att.listMyCorrections(db, actor)),
   "POST employee/corrections": route(
     ["employee", "manager"],
@@ -171,7 +172,11 @@ export const ROUTES: Record<string, Route> = {
   "GET manager/board": route(["manager"], null, ({ db, actor, query }) => shift.getStoreBoard(db, actor, query.get("periodId") ?? "")),
   "POST manager/assignments": route(
     ["manager"],
-    z.object({ periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional() }),
+    z.object({
+      periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional(),
+      plannedBreakMinutes: z.number().int().min(0).max(1439).nullish(),
+      plannedBreakStartTime: time.nullish(),
+    }),
     ({ db, actor }, input) => shift.saveAssignment(db, actor, input)
   ),
   "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
@@ -196,6 +201,9 @@ export const ROUTES: Record<string, Route> = {
   "GET employee/private-profile/status": sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfileStatus(db, actor)),
   "POST employee/private-profile": stepUpIfRestored(sensitive(["employee", "manager", "payroll"], saveProfileInput, 20, ({ db, actor }, input) => profile.saveMyProfile(db, actor, input))),
   "GET payroll/private-profiles": sensitive(["payroll"], null, 60, ({ db, actor }) => profile.listProfiles(db, actor)),
+  "GET payroll/employee-pay-preview": stepUpIfRestored(sensitive(["payroll"], null, 30, (ctx) =>
+    pay.getPayrollPayPreview(ctx.db, ctx.actor, { employeeId: q(ctx, "employeeId"), month: q(ctx, "month") })
+  )),
   // 年末調整用CSV(口座情報なし)。対象の従業員IDは「選択」であり、法人IDではない(法人は常にActorで決まる)
   "POST payroll/private-profiles/export": sensitive(["payroll"], z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT) }), 10, async ({ db, actor }, input) => ({
     kind: "binary" as const,
@@ -287,7 +295,11 @@ export const ROUTES: Record<string, Route> = {
   "GET payroll/setup": route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? "")),
   "POST payroll/pay-term": route(
     ["payroll"],
-    z.object({ employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(), monthlyAmount: z.number().int().nullish(), commuteAllowance: z.number().int().optional(), fixedOvertimeAmount: z.number().int().optional() }),
+    z.object({
+      employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(),
+      monthlyAmount: z.number().int().nullish(), commuteAllowance: z.number().int().optional(), fixedOvertimeAmount: z.number().int().optional(),
+      previewPaymentMethod: z.enum(["transfer", "cash"]).nullish(),
+    }),
     ({ db, actor }, input) => pay.setPayTerm(db, actor, input)
   ),
   "GET payroll/rules": route(["payroll"], null, ({ db, actor, query }) => pay.getPayRules(db, actor, query.get("month") ?? "")),

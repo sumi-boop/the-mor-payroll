@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { ArrowUpRight, CalendarDays, ChevronRight, ClipboardList, QrCode } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { StateBadge, api, hhmm, jstDay, todayJst, wd } from "../kit";
+import { PayPreviewDetails } from "../pay-preview-details";
 
 type PunchStateRes = {
   state: "off" | "working" | "break";
@@ -35,7 +36,7 @@ export const PROFILE_FOCUS: Record<string, string> = {
 
 type Loaded<T> = { status: "loading" } | { status: "error"; error: string } | { status: "ok"; data: T };
 
-function useApi<T>(path: string) {
+export function useApi<T>(path: string) {
   const [s, setS] = useState<Loaded<T>>({ status: "loading" });
   const [n, setN] = useState(0);
   useEffect(() => {
@@ -72,7 +73,7 @@ function Retry({ what, onRetry }: { what: string; onRetry: () => void }) {
 
 type MonthSummary =
   | { applicable: false }
-  | { applicable: true; month: string; confirmedMinutes: number; provisionalMinutes: number; totalMinutes: number; workDays: number; provisionalDays: number; excludedDays: number };
+  | { applicable: true; month: string; confirmedMinutes: number; provisionalMinutes: number; totalMinutes: number; workDays: number; provisionalDays: number; excludedDays: number; planned: { minutes: number; days: number; unspecified: number } };
 type Wage = { applicable: false } | { applicable: true; kind: "hourly"; hourlyWage: number } | { applicable: true; kind: "monthly" | "unset" };
 type OwnReset = { outcome: "queued" | "no_contact" | "rate_limited" | "mail_unavailable" | "admin_link_active"; message: string };
 
@@ -112,14 +113,18 @@ function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }
       {month.s.status === "loading" && <p className="text-sm text-muted-foreground">読み込み中…</p>}
       {month.s.status === "error" && <Retry what="今月の勤務" onRetry={month.reload} />}
       {d && (
-        <dl className={`grid gap-x-2 gap-y-3 text-sm ${hourlyWage === null ? "grid-cols-2" : "grid-cols-3"}`}>
+        <dl className="grid grid-cols-2 gap-x-2 gap-y-3 text-sm">
           <div className="min-w-0">
             <dt className="text-muted-foreground">実働時間</dt>
             <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-month-hours">{hoursLabel(d.totalMinutes)}</dd>
+            <dd className="text-xs text-muted-foreground">勤務日数 <span data-testid="home-month-days">{d.workDays}日</span></dd>
           </div>
           <div className="min-w-0">
-            <dt className="text-muted-foreground">勤務日数</dt>
-            <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-month-days">{d.workDays}日</dd>
+            <dt className="text-muted-foreground">確定シフトの予定実働</dt>
+            <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-month-planned">
+              {d.planned.days === 0 ? "シフトなし" : d.planned.unspecified > 0 ? "一部未集計" : hoursLabel(d.planned.minutes)}
+            </dd>
+            {d.planned.days > 0 && <dd className="text-xs text-muted-foreground">{d.planned.days}日{d.planned.unspecified > 0 && `・予定休憩未設定 ${d.planned.unspecified}件`}</dd>}
           </div>
           {hourlyWage !== null && (
             <div className="min-w-0" data-testid="home-wage">
@@ -159,6 +164,10 @@ function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }
           </p>
         )}
       </div>}
+      <div className="mt-4 border-t border-talmo-divider pt-3">
+        <h3 className="mb-2 text-sm font-semibold">今月の給与</h3>
+        <PayPreviewDetails path="employee/pay-preview" />
+      </div>
     </section>
   );
 }
@@ -221,7 +230,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
     <div className="flex flex-col gap-5 sm:gap-6" data-testid="employee-home">
       <section className="rounded-lg bg-talmo-paper px-4 py-4 sm:px-6 sm:py-5" aria-labelledby="home-punch-title">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <h2 id="home-punch-title" className="text-base font-bold">今日の勤務</h2>
+          <h2 id="home-punch-title" className="text-base font-bold">今日の自分のシフト</h2>
           <p className="text-sm tabular-nums text-muted-foreground" data-testid="home-date">{dateLabel(today)}</p>
         </div>
         <div className="mt-3" data-testid="home-today-shifts">

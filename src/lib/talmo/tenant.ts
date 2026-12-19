@@ -64,6 +64,18 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
             orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
           })
         ),
+      /** 給与見込み用。対象者だけの条件と当月の控除。 */
+      forPayPreview: (id: string, targetMonth: string) =>
+        run((tx) =>
+          tx.employee.findFirst({
+            relationLoadStrategy: "join",
+            where: { id, companyId, status: "active" },
+            include: {
+              payTerms: { where: { companyId }, orderBy: { effectiveFrom: "asc" } },
+              deductionDecisions: { where: { companyId, targetMonth } },
+            },
+          })
+        ),
       /** 給与の入力・計算対象(在籍中)。控除・給与条件・月次入力を月で絞って付ける */
       activeForPay: (targetMonth: string) =>
         run((tx) =>
@@ -165,6 +177,15 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
     },
 
     payrollRunLines: {
+      /** 本人の当月の確定額。別法人や下書きの明細は対象外。 */
+      latestFinalizedForEmployee: (employeeId: string, targetMonth: string) =>
+        run((tx) =>
+          tx.payrollRunLine.findFirst({
+            where: { companyId, employeeId, run: { companyId, targetMonth, status: "finalized" } },
+            orderBy: { run: { version: "desc" } },
+            select: { netPayment: true, payableDelta: true, run: { select: { payDate: true, version: true } } },
+          })
+        ),
       /** 確定済みの明細1行(PDF用)。employeeId を渡すと本人の明細だけ */
       getFinalized: (lineId: string, opts: { employeeId?: string } = {}) =>
         run((tx) =>

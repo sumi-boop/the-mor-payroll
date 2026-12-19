@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SHIFT_VISIBILITY_LABELS, dayHeadcount, type ShiftVisibility } from "@/lib/talmo/shiftVisibility";
-import { Section, StateBadge, api, hhmm, selectCls, todayJst } from "../kit";
+import { Section, StateBadge, api, hhmm, jstDay, selectCls, todayJst } from "../kit";
 
 type StoreInfo = { id: string; name: string; visibility: ShiftVisibility };
 type Mine = { id: string; date: string; startAt: string; endAt: string; storeId: string; storeName: string; version: number };
@@ -76,8 +76,8 @@ export function ShiftCalendar() {
   return (
     <Section title="公開シフト">
       {data && data.stores.length > 1 && (
-        <div className="mb-3 max-w-xs">
-          <label htmlFor="cal-store" className="text-sm font-medium">店舗で絞り込み</label>
+        <div className="mb-2 max-w-xs">
+          <label htmlFor="cal-store" className="sr-only">店舗で絞り込み</label>
           <select id="cal-store" className={selectCls} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
             <option value="">すべての店舗</option>
             {data.stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
@@ -118,11 +118,15 @@ export function ShiftCalendar() {
                   aria-label={label}
                   aria-pressed={isSel}
                   onClick={() => setSelected(date)}
-                  className={`flex min-h-14 min-w-0 flex-col items-center gap-0.5 rounded-md px-0.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${isSel ? "bg-talmo-leaf font-bold ring-1 ring-inset ring-primary" : mineN > 0 ? "bg-talmo-paper" : ""} ${date === today ? "font-bold underline" : ""}`}
+                  className={`flex min-h-11 min-w-0 flex-col items-center justify-center rounded-md px-0.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${isSel ? "bg-talmo-leaf font-bold ring-1 ring-inset ring-primary" : mineN > 0 ? "bg-talmo-paper" : ""} ${date === today ? "font-bold" : ""}`}
                 >
                   <span className="text-sm tabular-nums">{Number(date.slice(8, 10))}</span>
-                  {mineN > 0 && <span className="text-[10px] leading-4 font-semibold text-primary" aria-hidden="true">勤務</span>}
-                  {total > 0 && <span className="text-[10px] leading-4 tabular-nums" aria-hidden="true">{total}人</span>}
+                  {(mineN > 0 || total > 0) && (
+                    <span className="flex items-center gap-0.5 text-[10px] leading-3" aria-hidden="true">
+                      {mineN > 0 && <span className="font-semibold text-primary">自分</span>}
+                      {total > 0 && <span className="tabular-nums">{total}人</span>}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -152,29 +156,26 @@ function DayDetail({ date, view }: { date: string; view: { mine: Mine[]; counts:
     const team = view.team.filter((t) => t.date === date && t.storeId === s.id);
     const count = view.counts.find((c) => c.date === date && c.storeId === s.id)?.count ?? 0;
     return { s, myHere, team, count };
-  });
-  const nothing = mine.length === 0 && sections.every((x) => x.team.length === 0 && x.count === 0);
+  }).filter((x) => x.myHere.length > 0 || x.team.length > 0 || x.count > 0);
   return (
     <section className="mt-4 rounded-lg bg-talmo-paper p-3 sm:p-4" aria-label={`${longDay(date)}の詳細`} data-testid="day-detail">
-      <h3 className="mb-2 font-bold">{longDay(date)}</h3>
-      {nothing && <p className="text-sm text-muted-foreground">この日に表示できる公開済みシフトはありません</p>}
+      <h3 className="mb-2 font-bold">{longDay(date)}の出勤予定</h3>
+      {sections.length === 0 && <p className="text-sm text-muted-foreground">この日に表示できる公開済みシフトはありません</p>}
       <div className="flex flex-col gap-3">
-        {sections.map((x) => ({ key: x.s.id, name: x.s.name, v: x.s.visibility, myHere: x.myHere, team: x.team, count: x.count })).map((x) => {
-          if (x.myHere.length === 0 && x.team.length === 0 && x.count === 0) return null;
+        {sections.map(({ s, myHere, team, count }) => {
           const rows = [
-            ...x.myHere.map((m) => ({ k: m.id, name: "自分", me: true, startAt: m.startAt, endAt: m.endAt, version: m.version })),
-            ...x.team.map((t, i) => ({ k: `${t.name}-${i}`, name: t.name, me: false, startAt: t.startAt, endAt: t.endAt, version: t.version })),
+            ...myHere.map((m) => ({ k: m.id, name: "自分", me: true, startAt: m.startAt, endAt: m.endAt })),
+            ...team.map((t, i) => ({ k: `${t.name}-${i}`, name: t.name, me: false, startAt: t.startAt, endAt: t.endAt })),
           ].sort((a, b) => a.startAt.localeCompare(b.startAt));
           return (
-            <div key={x.key}>
-              <p className="text-sm font-semibold">{x.name}</p>
-              {x.v === "counts_only" && x.count > 0 && <p className="text-sm">出勤 <span className="font-bold tabular-nums">{x.count}</span> 人(名前・勤務時間は表示されません)</p>}
+            <div key={s.id}>
+              <h4 className="text-sm font-semibold">{s.name}</h4>
+              {s.visibility === "counts_only" && count > 0 && <p className="text-sm">出勤 <span className="font-bold tabular-nums">{count}</span> 人(名前・勤務時間は表示されません)</p>}
               <ul className="mt-1 divide-y divide-talmo-divider text-sm">
                 {rows.map((r) => (
                   <li key={r.k} className="flex min-h-9 flex-wrap items-center justify-between gap-2 py-1.5">
                     <span className="min-w-0 break-words">{r.me ? <StateBadge kind="ok">自分</StateBadge> : r.name}</span>
-                    <span className="tabular-nums">{hhmm(r.startAt)} 〜 {hhmm(r.endAt)}</span>
-                    <span className="text-xs text-muted-foreground">第{r.version}版</span>
+                    <span className="tabular-nums">{hhmm(r.startAt)} 〜 {jstDay(r.endAt) > jstDay(r.startAt) && "翌"}{hhmm(r.endAt)}</span>
                   </li>
                 ))}
               </ul>

@@ -260,6 +260,8 @@ model FixedShift {
   weekday    Int // 0=日 ... 6=土
   startTime  String // "HH:MM"
   endTime    String // "HH:MM" (startTime以下なら翌日)
+  plannedBreakMinutes   Int?
+  plannedBreakStartTime String?
 
   @@unique([employeeId, storeId, weekday])
   @@index([companyId, storeId, weekday])
@@ -325,6 +327,8 @@ model ShiftAssignment {
   date       String
   startAt    DateTime
   endAt      DateTime
+  plannedBreakMinutes   Int?
+  plannedBreakStartTime String?
   updatedAt  DateTime    @updatedAt
 
   @@unique([periodId, employeeId, date])
@@ -524,6 +528,7 @@ model PayTerm {
   commuteAllowance Int      @default(0)
   // 月給者の固定残業代(法定時間外のみ対象)。0=設定なし
   fixedOvertimeAmount Int   @default(0)
+  previewPaymentMethod String? // transfer | cash。本人への支給見込み表示にだけ使う
   note             String?
 
   @@unique([employeeId, effectiveFrom])

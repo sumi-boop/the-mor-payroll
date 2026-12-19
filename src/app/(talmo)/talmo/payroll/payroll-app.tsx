@@ -1,5 +1,7 @@
 "use client";
 
+import { PayPreviewDetails } from "../pay-preview-details";
+
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,7 +17,7 @@ import { AccountsPanel } from "../accounts-panel";
 type Setup = {
   employeeId: string; name: string; employeeNumber: string | null; required: string[];
   monthly: boolean; fixedOvertimeAmount: number; overtimeInput: number | null;
-  payTerms: { effectiveFrom: string; payType: string; hourlyWage: number | null; monthlyAmount: number | null; commuteAllowance: number; fixedOvertimeAmount: number }[];
+  payTerms: { effectiveFrom: string; payType: string; hourlyWage: number | null; monthlyAmount: number | null; commuteAllowance: number; fixedOvertimeAmount: number; previewPaymentMethod: string | null }[];
   deductions: { kind: string; label: string; status: string; amount: number }[];
 };
 type Line = {
@@ -198,6 +200,8 @@ function SetupPanel({ month }: { month: string }) {
 
 function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved: () => Promise<void> }) {
   const [term, setTerm] = useState({ effectiveFrom: `${month}-01`, payType: "hourly", hourlyWage: "", monthlyAmount: "", commuteAllowance: "0", fixedOvertimeAmount: "0" });
+  const [method, setMethod] = useState<string | undefined>();
+  const savedMethod = e.payTerms.find((t) => t.effectiveFrom === term.effectiveFrom)?.previewPaymentMethod ?? "";
   const [otInput, setOtInput] = useState(e.overtimeInput == null ? "" : String(e.overtimeInput));
   const oAct = useAction();
   const [ded, setDed] = useState<Record<string, { state: string; amount: string }>>({});
@@ -205,7 +209,12 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
   const dAct = useAction();
   async function saveTerm(ev: React.FormEvent) {
     ev.preventDefault();
-    const body = { employeeId: e.employeeId, effectiveFrom: term.effectiveFrom, payType: term.payType, hourlyWage: term.payType === "hourly" ? Number(term.hourlyWage) : null, monthlyAmount: term.payType === "monthly" ? Number(term.monthlyAmount) : null, commuteAllowance: Number(term.commuteAllowance || 0), fixedOvertimeAmount: term.payType === "monthly" ? Number(term.fixedOvertimeAmount || 0) : 0 };
+    const body = {
+      employeeId: e.employeeId, effectiveFrom: term.effectiveFrom, payType: term.payType,
+      hourlyWage: term.payType === "hourly" ? Number(term.hourlyWage) : null, monthlyAmount: term.payType === "monthly" ? Number(term.monthlyAmount) : null,
+      commuteAllowance: Number(term.commuteAllowance || 0), fixedOvertimeAmount: term.payType === "monthly" ? Number(term.fixedOvertimeAmount || 0) : 0,
+      previewPaymentMethod: method === undefined ? undefined : method || null,
+    };
     const r = await tAct.run(() => api("payroll/pay-term", { method: "POST", body }), "給与条件を保存しました");
     if (r.ok) await onSaved();
   }
@@ -228,7 +237,7 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
         <ul className="mb-2 text-sm">{e.payTerms.map((t) => <li key={t.effectiveFrom}>{t.effectiveFrom}〜 {t.payType === "hourly" ? `時給${yen(t.hourlyWage ?? 0)}` : `月給${yen(t.monthlyAmount ?? 0)}`} / 通勤手当{yen(t.commuteAllowance)}{t.payType === "monthly" && ` / 固定残業代${yen(t.fixedOvertimeAmount)}(法定時間外のみ対象)`}</li>)}</ul>
       )}
       <form onSubmit={saveTerm} className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        <Field label="適用日" htmlFor={`t-from-${e.employeeId}`}><Input id={`t-from-${e.employeeId}`} type="date" value={term.effectiveFrom} onChange={(ev) => { setTerm({ ...term, effectiveFrom: ev.target.value }); tAct.markUnsaved(); }} required /></Field>
+        <Field label="適用日" htmlFor={`t-from-${e.employeeId}`}><Input id={`t-from-${e.employeeId}`} type="date" value={term.effectiveFrom} onChange={(ev) => { setTerm({ ...term, effectiveFrom: ev.target.value }); setMethod(undefined); tAct.markUnsaved(); }} required /></Field>
         <Field label="区分" htmlFor={`t-type-${e.employeeId}`}>
           <select id={`t-type-${e.employeeId}`} className={selectCls} value={term.payType} onChange={(ev) => { setTerm({ ...term, payType: ev.target.value }); tAct.markUnsaved(); }}><option value="hourly">時給</option><option value="monthly">月給</option></select>
         </Field>
@@ -239,9 +248,17 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
           <Field label="固定残業代(円・法定時間外のみ)" htmlFor={`t-f-${e.employeeId}`}><Input id={`t-f-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.fixedOvertimeAmount} onChange={(ev) => { setTerm({ ...term, fixedOvertimeAmount: ev.target.value }); tAct.markUnsaved(); }} /></Field>
         )}
         <Field label="通勤手当(円)" htmlFor={`t-c-${e.employeeId}`}><Input id={`t-c-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.commuteAllowance} onChange={(ev) => { setTerm({ ...term, commuteAllowance: ev.target.value }); tAct.markUnsaved(); }} /></Field>
+        <Field label="支給見込みの表示" htmlFor={`t-method-${e.employeeId}`}>
+          <select id={`t-method-${e.employeeId}`} className={selectCls} value={method ?? savedMethod} onChange={(ev) => { setMethod(ev.target.value); tAct.markUnsaved(); }}>
+            <option value="">手取り見込み</option><option value="transfer">振込見込み</option><option value="cash">手渡し見込み</option>
+          </select>
+        </Field>
         <div className="flex items-end"><Button type="submit" variant="outline" className="w-full" disabled={tAct.phase === "saving"}>条件を保存</Button></div>
       </form>
       <StatusLine phase={tAct.phase} message={tAct.message} />
+      <div className="mt-3">
+        <PayPreviewDetails key={month} path={`payroll/employee-pay-preview?employeeId=${encodeURIComponent(e.employeeId)}&month=${month}`} />
+      </div>
 
       {e.monthly && e.fixedOvertimeAmount > 0 && (
         <div className="mt-3 rounded-md border border-border p-2 text-sm" data-testid="ot-input">

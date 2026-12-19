@@ -131,6 +131,17 @@ function mergeBreaks(breaks: BreakInterval[], startMs: number, endMs: number): [
   return merged;
 }
 
+/** 秒を丸めずに休憩の法定時間を判定するための実績。表示・給与計算の分丸めとは独立。 */
+export function workDuration(seg: WorkSegment) {
+  const start = seg.startAt.getTime();
+  const end = seg.endAt.getTime();
+  const duration = Math.max(0, end - start);
+  const breakMs = seg.breaks
+    ? mergeBreaks(seg.breaks, start, end).reduce((sum, [a, b]) => sum + b - a, 0)
+    : Math.min(duration, Math.max(0, seg.breakMinutes) * MIN);
+  return { workMinutes: (duration - breakMs) / MIN, breakMinutes: breakMs / MIN };
+}
+
 /**
  * 1勤務の労働分・深夜分を求める。
  * - 休憩の時間帯が分かる場合(打刻の休憩開始・終了)は、その区間そのものを差し引く。

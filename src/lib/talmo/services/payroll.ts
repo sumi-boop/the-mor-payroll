@@ -7,6 +7,7 @@ import {
   scoped,
   auditLog,
   isUniqueViolation,
+  requireEmployeeId,
   requireRole,
   serializeOn,
 } from "../authz";
@@ -34,8 +35,10 @@ import {
   calcHourlyPay,
   lookbackStart,
 } from "../payEngine";
-import { MONTH_RE, isValidDate, monthRange, sumByDate, workBreakdown } from "../time";
-import { parseBreaks } from "./attendance";
+import { MONTH_RE, isValidDate, jstDateOf, monthRange, sumByDate, workBreakdown } from "../time";
+import { collectWork, parseBreaks, readWorkEvidence } from "./attendance";
+import { type PayPreview, previewWork } from "../payPreview";
+import { findEmployeePublishedShifts } from "./shift";
 import { maskDigitRuns } from "../privateProfile";
 import { type BankStatus, loadBankSources, readBank, resolveBanks, sealBank } from "./bank";
 import { notify, userIdsOfEmployees } from "../notify";
@@ -123,7 +126,7 @@ async function companyEmployee(db: Db, actor: Actor, employeeId: string) {
 async function setPayTermImpl(
   db: Db,
   actor: Actor,
-  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number }
+  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number; previewPaymentMethod?: "transfer" | "cash" | null }
 ) {
   requireRole(actor, "payroll");
   await companyEmployee(db, actor, input.employeeId);
@@ -145,6 +148,7 @@ async function setPayTermImpl(
     monthlyAmount: input.payType === "monthly" ? input.monthlyAmount! : null,
     commuteAllowance: commute,
     fixedOvertimeAmount: fixedOvertime,
+    ...(input.previewPaymentMethod === undefined ? {} : { previewPaymentMethod: input.previewPaymentMethod }),
   };
   const row = await db.payTerm.upsert({
     where: { employeeId_effectiveFrom: { employeeId: input.employeeId, effectiveFrom: input.effectiveFrom } },
@@ -329,7 +333,10 @@ async function listDeductionSetupImpl(db: Db, actor: Actor, targetMonth: string)
       name: e.name,
       employeeNumber: e.employeeNumber,
       required: requiredDeductionKinds(e),
-      payTerms: e.payTerms.map((t) => ({ effectiveFrom: t.effectiveFrom, payType: t.payType, hourlyWage: t.hourlyWage, monthlyAmount: t.monthlyAmount, commuteAllowance: t.commuteAllowance, fixedOvertimeAmount: t.fixedOvertimeAmount })),
+      payTerms: e.payTerms.map((t) => ({
+        effectiveFrom: t.effectiveFrom, payType: t.payType, hourlyWage: t.hourlyWage, monthlyAmount: t.monthlyAmount,
+        commuteAllowance: t.commuteAllowance, fixedOvertimeAmount: t.fixedOvertimeAmount, previewPaymentMethod: t.previewPaymentMethod,
+      })),
       /** 月末時点で月給者(月次の時間外対象額の入力対象) */
       monthly: atEnd?.payType === "monthly",
       fixedOvertimeAmount: atEnd?.payType === "monthly" ? atEnd.fixedOvertimeAmount : 0,
@@ -674,6 +681,64 @@ async function listMyPayslipsImpl(db: Db, actor: Actor) {
   }));
 }
 
+/** 確定版と同じ時給計算を使う読み取り専用の試算。口座・台帳・給与ランには書き込まない。 */
+async function employeePayPreview(db: Db, companyId: string, employeeId: string, month: string, now: Date): Promise<PayPreview> {
+  const unavailable = (reason: string) => ({ status: "unavailable" as const, month, reason });
+  const repo = tenantDb(db, { companyId });
+  const finalized = await repo.payrollRunLines.latestFinalizedForEmployee(employeeId, month);
+  if (finalized) return { status: "finalized", month, net: finalized.netPayment, payable: finalized.payableDelta, ...finalized.run };
+
+  const employee = await repo.employees.forPayPreview(employeeId, month);
+  if (!employee) return unavailable("対象の給与情報がありません。");
+  const { first, last } = monthRange(month);
+  const lastTerm = termAt(employee.payTerms, last);
+  if (!lastTerm) return unavailable("給与条件を確認中です。");
+  if (lastTerm.payType !== "hourly") return unavailable("月給の支給額は給与の確定後に表示します。");
+  const { rules } = await loadRuleSetIn(db, companyId);
+  if (!rules) return unavailable("週の起算日や法定休日の設定を確認中です。");
+
+  const from = lookbackStart(first, rules.weekStartDay);
+  const evidence = collectWork(await readWorkEvidence(db, companyId, [employeeId], from, last));
+  if (evidence.excludedDays.size > 0) return unavailable("打刻漏れや勤怠の確認待ちがあります。");
+  const shifts = await findEmployeePublishedShifts(db, companyId, employeeId, { from, to: last });
+  const projected = previewWork(evidence.work, shifts, now);
+  if (!projected.ok) return unavailable(projected.reason);
+  const actualMinutes = projected.work.filter((s) => !s.scheduled && s.workDate >= first).reduce((sum, s) => sum + s.workMinutes, 0);
+  const futureMinutes = projected.work.filter((s) => s.scheduled && s.workDate >= first).reduce((sum, s) => sum + s.workMinutes, 0);
+  if (actualMinutes + futureMinutes === 0) return unavailable("当月の実績または確定シフトが集まると表示します。");
+
+  const days: EngineDay[] = [];
+  for (const day of sumByDate(projected.work)) {
+    if (day.workDate < first) {
+      days.push({ ...day, wage: 0, lookback: true });
+      continue;
+    }
+    const term = termAt(employee.payTerms, day.workDate);
+    if (!term || term.payType !== "hourly" || !term.hourlyWage) return unavailable("一部の勤務日の時給を確認中です。");
+    days.push({ ...day, wage: term.hourlyWage });
+  }
+  const calculated = calcHourlyPay(days, rules);
+  const gross = calculated.baseSalary + calculated.overtimeAllowance + calculated.holidayAllowance + calculated.nightAllowance + lastTerm.commuteAllowance;
+  const deductions = resolveDeductions(employee, employee.deductionDecisions);
+  const deduction = Object.values(deductions.values).reduce((sum, amount) => sum + amount, 0);
+  const net = deductions.unset.length === 0 && deduction <= gross ? calcNetPayment(gross, deduction) : null;
+  const method = lastTerm.previewPaymentMethod;
+  return { status: "estimate", month, gross, net, method: method === "transfer" || method === "cash" ? method : null, actualMinutes, futureMinutes };
+}
+
+async function getMyPayPreviewImpl(db: Db, actor: Actor) {
+  const employeeId = requireEmployeeId(actor);
+  const now = new Date();
+  return employeePayPreview(db, actor.companyId, employeeId, jstDateOf(now).slice(0, 7), now);
+}
+
+async function getPayrollPayPreviewImpl(db: Db, actor: Actor, input: { employeeId: string; month: string }) {
+  requireRole(actor, "payroll");
+  if (!MONTH_RE.test(input.month)) throw new HttpError(400, "対象年月が正しくありません");
+  await companyEmployee(db, actor, input.employeeId);
+  return employeePayPreview(db, actor.companyId, input.employeeId, input.month, new Date());
+}
+
 // 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
 export const setPayTerm = scoped(setPayTermImpl);
 export const getPayRules = scoped(getPayRulesImpl);
@@ -687,3 +752,5 @@ export const getRun = scoped(getRunImpl);
 export const listRuns = scoped(listRunsImpl);
 export const finalizeRun = scoped(finalizeRunImpl);
 export const listMyPayslips = scoped(listMyPayslipsImpl);
+export const getMyPayPreview = scoped(getMyPayPreviewImpl);
+export const getPayrollPayPreview = scoped(getPayrollPayPreviewImpl);

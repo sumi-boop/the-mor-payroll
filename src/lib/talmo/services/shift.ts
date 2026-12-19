@@ -23,6 +23,7 @@ import {
   weekdayOf,
 } from "../time";
 import { type StaffingSlot, evaluateDay } from "../staffing";
+import { type PlannedBreak, plannedWork } from "../shiftWork";
 import { tenantDb } from "../tenant";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
 import * as msg from "@/lib/notify/messages";
@@ -186,18 +187,24 @@ async function submitPreferencesImpl(
   return { saved: input.items.length };
 }
 
-/** 従業員: 公開済みの自分のシフトだけ */
-async function getMyShiftsImpl(db: Db, actor: Actor, range: { from: string; to: string }) {
-  const employeeId = requireEmployeeId(actor);
-  const rows = await db.shiftAssignment.findMany({
+/** 本人の所属・応援先の公開シフト。同一法人の勤務だけを照会する。 */
+export async function findEmployeePublishedShifts(db: Db, companyId: string, employeeId: string, range: { from: string; to: string }) {
+  const storeIds = await employeeStoreIds(db, employeeId, companyId);
+  return db.shiftAssignment.findMany({
     where: {
+      companyId,
       employeeId,
+      storeId: { in: storeIds },
       date: { gte: range.from, lte: range.to },
-      period: { status: "published", store: { companyId: actor.companyId } },
+      period: { status: "published", companyId },
     },
     include: { period: { select: { publishedVersion: true, store: { select: { name: true } } } } },
     orderBy: [{ date: "asc" }, { startAt: "asc" }],
   });
+}
+
+async function getMyShiftsImpl(db: Db, actor: Actor, range: { from: string; to: string }) {
+  const rows = await findEmployeePublishedShifts(db, actor.companyId, requireEmployeeId(actor), range);
   return rows.map((r) => ({
     id: r.id,
     date: r.date,
@@ -233,7 +240,7 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
     members: members.map((m) => ({ employeeId: m.employeeId, name: m.employee.name, kind: m.kind })),
     preferences: prefs.map((p) => ({ employeeId: p.employeeId, date: p.date, kind: p.kind, startTime: p.startTime, endTime: p.endTime, note: p.note })),
     fixedShifts: fixed.map((f) => ({ employeeId: f.employeeId, weekday: f.weekday, startTime: f.startTime, endTime: f.endTime })),
-    assignments: assignments.map((a) => ({ id: a.id, employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString() })),
+    assignments: assignments.map((a) => ({ id: a.id, ...snapshotOf(a) })),
     ...staffing,
   };
 }
@@ -274,8 +281,11 @@ function coverageByDay(
   return { staffingBasis: "weekday_time" as const, days };
 }
 
-function snapshotOf(a: { employeeId: string; date: string; startAt: Date; endAt: Date }) {
-  return { employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString() };
+function snapshotOf(a: PlannedBreak & { employeeId: string; date: string; startAt: Date; endAt: Date }) {
+  return {
+    employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString(),
+    plannedBreakMinutes: a.plannedBreakMinutes, plannedBreakStartTime: a.plannedBreakStartTime,
+  };
 }
 
 async function publishSnapshot(db: Db, companyId: string, periodId: string, actorId: string): Promise<number> {
@@ -300,7 +310,7 @@ async function publishSnapshot(db: Db, companyId: string, periodId: string, acto
 async function saveAssignmentImpl(
   db: Db,
   actor: Actor,
-  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string }
+  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string } & Partial<PlannedBreak>
 ) {
   const period = await managerPeriod(db, actor, input.periodId);
   if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
@@ -317,10 +327,17 @@ async function saveAssignmentImpl(
     const before = await t.shiftAssignment.findUnique({
       where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
     });
+    // 項目を送らない従来のクライアントは既存値を保持する。明示的な null は未設定に戻す。
+    const plannedBreakMinutes = input.plannedBreakMinutes === undefined ? before?.plannedBreakMinutes ?? null : input.plannedBreakMinutes;
+    const plannedBreakStartTime = plannedBreakMinutes ? (input.plannedBreakStartTime === undefined ? before?.plannedBreakStartTime ?? null : input.plannedBreakStartTime) : null;
+    const plan = { plannedBreakMinutes, plannedBreakStartTime };
+    if ((input.plannedBreakStartTime && !plannedBreakMinutes) || (plannedBreakMinutes !== null && !plannedWork(startAt, endAt, plan))) {
+      throw new HttpError(400, "休憩は勤務の途中に収まる分数と開始時刻を入力してください");
+    }
     const saved = await t.shiftAssignment.upsert({
       where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
-      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, startAt, endAt },
-      update: { startAt, endAt },
+      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, startAt, endAt, ...plan },
+      update: { startAt, endAt, ...plan },
     });
     let version = period.publishedVersion;
     if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
@@ -395,7 +412,10 @@ async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: str
       if (off.has(key) || have.has(key)) continue;
       const { startAt, endAt } = shiftInstants(date, f.startTime, f.endTime);
       await db.shiftAssignment.create({
-        data: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: f.employeeId, date, startAt, endAt },
+        data: {
+          companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: f.employeeId, date, startAt, endAt,
+          plannedBreakMinutes: f.plannedBreakMinutes, plannedBreakStartTime: f.plannedBreakStartTime,
+        },
       });
       created++;
     }

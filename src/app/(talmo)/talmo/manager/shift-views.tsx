@@ -7,6 +7,7 @@
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
+import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { StateBadge, dayLabel, hhmm, jstDay, wd } from "../kit";
 
 export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
@@ -14,7 +15,7 @@ export type BoardView = {
   period: { startDate: string; endDate: string; status: string };
   staffingBasis: "weekday_time" | "legacy_store" | "none";
   days: BoardDay[];
-  assignments: { id: string; employeeId: string; date: string; startAt: string; endAt: string }[];
+  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; startAt: string; endAt: string })[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
 
@@ -207,12 +208,19 @@ function DayBlock({ date, day, board, nameOf, onRemove, busy, compact }: { date:
           </tbody>
         </table>
       )}
-      {works.map((a) => (
+      {works.map((a) => {
+        const work = plannedWork(new Date(a.startAt), new Date(a.endAt), a);
+        const shortage = work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (a.plannedBreakMinutes ?? 0)) : 0;
+        return (
         <div key={a.id} className="mt-1 flex items-center justify-between gap-2 text-sm">
-          <span>{nameOf.get(a.employeeId)} {hhmm(a.startAt)}〜{hhmm(a.endAt)}{jstDay(a.startAt) !== jstDay(a.endAt) && <span className="ml-1 text-xs text-warn-text">(翌日まで)</span>}</span>
+          <div>
+            <span>{nameOf.get(a.employeeId)} {hhmm(a.startAt)}〜{jstDay(a.startAt) !== jstDay(a.endAt) && "翌"}{hhmm(a.endAt)}</span>
+            <p className="text-xs text-muted-foreground">{a.plannedBreakMinutes === null ? "予定休憩 未設定" : `予定休憩 ${a.plannedBreakMinutes}分`}{shortage > 0 && <strong className="ml-2 text-warn-text">休憩が最低{shortage}分不足</strong>}</p>
+          </div>
           <Button size="sm" variant="ghost" disabled={busy} aria-label={`${nameOf.get(a.employeeId)} ${dayLabel(date)}のシフトを削除`} onClick={() => onRemove(a.employeeId, date)}>削除</Button>
         </div>
-      ))}
+        );
+      })}
       {works.length === 0 && <p className="mt-1 text-xs text-muted-foreground">この日のシフトはありません({wd(date)}曜)</p>}
       {board.preferences.filter((p) => p.date === date).map((p) => (
         <p key={p.employeeId} className="mt-1 text-xs text-muted-foreground">

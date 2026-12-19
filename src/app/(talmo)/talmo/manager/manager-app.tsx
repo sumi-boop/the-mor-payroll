@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
+import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
@@ -16,13 +18,15 @@ type Board = {
   members: { employeeId: string; name: string; kind: string }[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; note: string | null }[];
   fixedShifts: { employeeId: string; weekday: number; startTime: string; endTime: string }[];
-  assignments: { id: string; employeeId: string; date: string; startAt: string; endAt: string }[];
+  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; startAt: string; endAt: string })[];
   staffingBasis: "weekday_time" | "legacy_store" | "none";
   days: BoardDay[];
 };
-type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: { startAt: string; endAt: string } | null; after: { startAt: string; endAt: string } | null; version: number; reason: string | null; createdAt: string };
+type LoggedShift = { startAt: string; endAt: string; plannedBreakMinutes?: number | null };
+type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: LoggedShift | null; after: LoggedShift | null; version: number; reason: string | null; createdAt: string };
 type Row = {
   employeeId: string; employeeName: string; workDate: string; shiftStart: string | null; shiftEnd: string | null;
+  plannedBreakMinutes: number | null; plannedWorkMinutes: number | null; restShortageMinutes: number | null;
   clockIn: string | null; clockOut: string | null; breakMinutes: number; workMinutes: number; nightMinutes: number;
   overnight: boolean; support: boolean; source: string; diffMinutes: number | null; issues: string[]; closed: boolean;
 };
@@ -119,13 +123,25 @@ function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: () => P
 function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: () => Promise<void> }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [logs, setLogs] = useState<ChangeLog[]>([]);
-  const [f, setF] = useState({ employeeId: "", date: "", startTime: "10:00", endTime: "19:00", reason: "" });
+  const [f, setF] = useState({ employeeId: "", date: "", startTime: "10:00", endTime: "19:00", breakMinutes: "", breakStart: "", reason: "" });
   const act = useAction();
   const load = useCallback(async () => {
     const [b, l] = await Promise.all([api<Board>(`manager/board?periodId=${periodId}`), api<ChangeLog[]>(`manager/changes?periodId=${periodId}`)]);
     if (b.ok) {
       setBoard(b.data);
-      setF((cur) => ({ ...cur, employeeId: cur.employeeId || b.data.members[0]?.employeeId || "", date: cur.date || b.data.period.startDate }));
+      setF((cur) => {
+        if (cur.employeeId && cur.date) return cur;
+        const employeeId = cur.employeeId || b.data.members[0]?.employeeId || "";
+        const date = cur.date || b.data.period.startDate;
+        const shift = b.data.assignments.find((a) => a.employeeId === employeeId && a.date === date);
+        return {
+          ...cur, employeeId, date,
+          startTime: shift ? hhmm(shift.startAt) : cur.startTime,
+          endTime: shift ? hhmm(shift.endAt) : cur.endTime,
+          breakMinutes: shift?.plannedBreakMinutes?.toString() ?? "",
+          breakStart: shift?.plannedBreakStartTime ?? "",
+        };
+      });
     }
     if (l.ok) setLogs(l.data);
   }, [periodId]);
@@ -137,9 +153,27 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   if (!board) return <p className="text-sm">読み込み中…</p>;
   const published = board.period.status === "published";
 
+  const plan = { plannedBreakMinutes: f.breakMinutes === "" ? null : Number(f.breakMinutes), plannedBreakStartTime: f.breakStart || null };
+  const interval = isValidDate(f.date) && isValidTime(f.startTime) && isValidTime(f.endTime) ? shiftInstants(f.date, f.startTime, f.endTime) : null;
+  const work = interval ? plannedWork(interval.startAt, interval.endAt, plan) : null;
+  const shortage = work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (plan.plannedBreakMinutes ?? 0)) : 0;
+  const assignments = board.assignments;
+  function selectShift(employeeId: string, date: string) {
+    const shift = assignments.find((a) => a.employeeId === employeeId && a.date === date);
+    setF((cur) => ({
+      ...cur, employeeId, date,
+      startTime: shift ? hhmm(shift.startAt) : cur.startTime,
+      endTime: shift ? hhmm(shift.endAt) : cur.endTime,
+      breakMinutes: shift?.plannedBreakMinutes?.toString() ?? "",
+      breakStart: shift?.plannedBreakStartTime ?? "",
+    }));
+    act.markUnsaved();
+  }
+
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    const r = await act.run(() => api("manager/assignments", { method: "POST", body: { periodId, ...f, reason: f.reason || undefined } }), published ? "変更しました(新しい版を公開・履歴に保存)" : "シフトを保存しました(未公開)");
+    const { employeeId, date, startTime, endTime, reason } = f;
+    const r = await act.run(() => api("manager/assignments", { method: "POST", body: { periodId, employeeId, date, startTime, endTime, ...plan, reason: reason || undefined } }), published ? "変更しました(新しい版を公開・履歴に保存)" : "シフトを保存しました(未公開)");
     if (r.ok) { setF((c) => ({ ...c, reason: "" })); await load(); await onChanged(); }
   }
   async function remove(employeeId: string, date: string) {
@@ -161,13 +195,19 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         </p>
         <form onSubmit={save} className="grid gap-2 sm:grid-cols-5">
           <Field label="従業員" htmlFor="sh-emp" className="sm:col-span-2">
-            <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => { setF({ ...f, employeeId: e.target.value }); act.markUnsaved(); }}>
+            <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => selectShift(e.target.value, f.date)}>
               {board.members.map((m) => <option key={m.employeeId} value={m.employeeId}>{m.name}{m.kind === "support" ? "(応援)" : ""}</option>)}
             </select>
           </Field>
-          <Field label="日付" htmlFor="sh-date"><Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} onChange={(e) => { setF({ ...f, date: e.target.value }); act.markUnsaved(); }} required /></Field>
+          <Field label="日付" htmlFor="sh-date"><Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} onChange={(e) => selectShift(f.employeeId, e.target.value)} required /></Field>
           <Field label="開始" htmlFor="sh-start"><Input id="sh-start" type="time" value={f.startTime} onChange={(e) => { setF({ ...f, startTime: e.target.value }); act.markUnsaved(); }} required /></Field>
           <Field label="終了(開始以前は翌日)" htmlFor="sh-end"><Input id="sh-end" type="time" value={f.endTime} onChange={(e) => { setF({ ...f, endTime: e.target.value }); act.markUnsaved(); }} required /></Field>
+          <Field label="予定休憩（分・任意）" htmlFor="sh-break"><Input id="sh-break" type="number" inputMode="numeric" min={0} max={1439} placeholder="未設定" value={f.breakMinutes} onChange={(e) => { const breakMinutes = e.target.value; setF({ ...f, breakMinutes, breakStart: Number(breakMinutes) > 0 ? f.breakStart : "" }); act.markUnsaved(); }} /></Field>
+          <Field label="休憩開始（任意）" htmlFor="sh-break-start"><Input id="sh-break-start" type="time" value={f.breakStart} disabled={Number(f.breakMinutes) <= 0} onChange={(e) => { setF({ ...f, breakStart: e.target.value }); act.markUnsaved(); }} /></Field>
+          <p className="self-center text-sm text-muted-foreground sm:col-span-3" aria-live="polite">
+            {work ? <>予定実働 {minutesLabel(work.workMinutes)}{shortage > 0 && <strong className="ml-2 text-warn-text">休憩が最低{shortage}分不足</strong>}</>
+              : f.breakMinutes === "" ? "空欄は未設定、休憩がない勤務は0分を入力" : "休憩が勤務の途中に収まるか確認してください"}
+          </p>
           {published && (
             <Field label="変更理由(公開後は必須)" htmlFor="sh-reason" className="sm:col-span-5"><Input id="sh-reason" value={f.reason} maxLength={200} onChange={(e) => { setF({ ...f, reason: e.target.value }); act.markUnsaved(); }} /></Field>
           )}
@@ -193,8 +233,8 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
                   <span className="font-semibold">{{ create: "追加", update: "変更", delete: "削除", publish: "公開" }[l.action] ?? l.action}{l.employeeName && `: ${l.employeeName}`}{l.date && ` ${dayLabel(l.date)}`}</span>
                   <span className="text-muted-foreground">第{l.version}版</span>
                 </div>
-                {l.before && <p className="text-xs">変更前 {hhmm(l.before.startAt)}〜{hhmm(l.before.endAt)}</p>}
-                {l.after && <p className="text-xs">変更後 {hhmm(l.after.startAt)}〜{hhmm(l.after.endAt)}</p>}
+                {l.before && <p className="text-xs">変更前 {hhmm(l.before.startAt)}〜{hhmm(l.before.endAt)} ／ 休憩 {l.before.plannedBreakMinutes == null ? "未設定" : `${l.before.plannedBreakMinutes}分`}</p>}
+                {l.after && <p className="text-xs">変更後 {hhmm(l.after.startAt)}〜{hhmm(l.after.endAt)} ／ 休憩 {l.after.plannedBreakMinutes == null ? "未設定" : `${l.after.plannedBreakMinutes}分`}</p>}
                 {l.reason && <p className="break-words text-xs">理由: {l.reason}</p>}
               </li>
             ))}
@@ -238,11 +278,15 @@ function Attendance({ storeId, period }: { storeId: string; period: { startDate:
                   {r.support && <StateBadge kind="info">応援</StateBadge>}
                   {r.source === "correction" && <StateBadge kind="info">修正反映</StateBadge>}
                   {r.closed && <StateBadge kind="done">締め済み</StateBadge>}
+                  {(r.restShortageMinutes ?? 0) > 0 && <StateBadge kind="warn">打刻上の休憩が最低{r.restShortageMinutes}分不足</StateBadge>}
                   {r.issues.map((i) => <StateBadge key={i} kind={i === "no_punch" ? "warn" : "error"}>{ISSUE_LABEL[i]}</StateBadge>)}
                 </span>
               </div>
               <dl className="mt-1 grid grid-cols-2 gap-x-2 text-xs sm:grid-cols-4">
-                <div><dt className="text-muted-foreground">シフト</dt><dd className="tabular-nums">{r.shiftStart ? `${hhmm(r.shiftStart)}〜${hhmm(r.shiftEnd)}` : "なし"}</dd></div>
+                <div>
+                  <dt className="text-muted-foreground">シフト</dt><dd className="tabular-nums">{r.shiftStart ? `${hhmm(r.shiftStart)}〜${hhmm(r.shiftEnd)}` : "なし"}</dd>
+                  {r.shiftStart && <dd className="text-muted-foreground">{r.plannedWorkMinutes === null ? "予定休憩 未設定" : `休憩${r.plannedBreakMinutes}分 ／ 実働予定 ${minutesLabel(r.plannedWorkMinutes)}`}</dd>}
+                </div>
                 <div><dt className="text-muted-foreground">実績</dt><dd className="tabular-nums">{hhmm(r.clockIn)}〜{hhmm(r.clockOut)}</dd></div>
                 <div><dt className="text-muted-foreground">休憩/労働</dt><dd className="tabular-nums">{r.breakMinutes}分 / {minutesLabel(r.workMinutes)}</dd></div>
                 <div><dt className="text-muted-foreground">差(実績−シフト)</dt><dd className="tabular-nums">{r.diffMinutes == null ? "-" : `${r.diffMinutes > 0 ? "+" : ""}${r.diffMinutes}分`}</dd></div>

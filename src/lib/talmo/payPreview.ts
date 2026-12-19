@@ -1,0 +1,34 @@
+import { plannedWork, type PlannedBreak } from "./shiftWork";
+import { type WorkSegment, workBreakdown } from "./time";
+
+export type PayPreview =
+  | { status: "unavailable"; month: string; reason: string }
+  | { status: "finalized"; month: string; net: number; payable: number; payDate: string; version: number }
+  | { status: "estimate"; month: string; gross: number; net: number | null; method: "transfer" | "cash" | null; actualMinutes: number; futureMinutes: number };
+
+type ShiftTime = { storeId: string; startAt: Date; endAt: Date };
+type ActualShift = WorkSegment & ShiftTime & { workDate: string };
+type PublishedShift = PlannedBreak & ShiftTime & { date: string };
+
+export function hasOverlappingWork(segments: { startAt: Date; endAt: Date }[]) {
+  const ordered = [...segments].sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+  return ordered.some((s, i) => i > 0 && s.startAt < ordered[i - 1].endAt);
+}
+
+export function previewWork(actual: ActualShift[], shifts: PublishedShift[], now: Date) {
+  const dayKey = (s: ShiftTime, date: string) => `${s.storeId}|${date}`;
+  const actualDates = new Set(actual.map((s) => dayKey(s, s.workDate)));
+  const planned = shifts.filter((s) => !actualDates.has(dayKey(s, s.date)));
+  if (planned.some((s) => s.endAt <= now)) return { ok: false as const, reason: "確定シフトに打刻を確認できていない勤務があります。" };
+  if (hasOverlappingWork([...actual, ...planned])) return { ok: false as const, reason: "勤務時間に重複があります。" };
+
+  const work = actual.map((s) => ({ workDate: s.workDate, ...workBreakdown(s), scheduled: false }));
+  if (work.some((s) => s.breakPositionAssumed)) return { ok: false as const, reason: "深夜にかかる実績の休憩時間帯を確認中です。" };
+  for (const shift of planned) {
+    const duration = plannedWork(shift.startAt, shift.endAt, shift);
+    if (!duration) return { ok: false as const, reason: "確定シフトに予定休憩が未設定の勤務があります。" };
+    if (duration.breakPositionAssumed) return { ok: false as const, reason: "深夜にかかる確定シフトの休憩開始時刻を確認中です。" };
+    work.push({ workDate: shift.date, ...duration, scheduled: true });
+  }
+  return { ok: true as const, work };
+}

@@ -453,8 +453,17 @@ async function main() {
     await waitFor(`document.querySelector('[data-date=${q(prefWork)}]')`, "月間表示の日付");
     await ev(`document.querySelector('[data-date=${q(prefWork)}]').click()`);
     await waitFor(bodyHas("希望: 試験 一郎"), "従業員の希望");
+    await selectOptionText("sh-emp", "試験 二郎");
+    await setById("sh-date", jstToday); await setById("sh-start", "11:00"); await setById("sh-end", "15:00");
+    await setById("sh-break", "0");
+    await clickText("シフトを保存");
+    await waitFor(bodyHas("シフトを保存しました"), "チーム表示の試験用シフト");
     await selectOptionText("sh-emp", "試験 一郎");
     await setById("sh-date", jstToday); await setById("sh-start", "09:00"); await setById("sh-end", "18:00");
+    await setById("sh-break", "45");
+    await waitFor(bodyHas("休憩が最低15分不足"), "法定休憩不足の表示");
+    await setById("sh-break", "60");
+    await setById("sh-break-start", "13:00");
     await clickText("シフトを保存");
     await waitFor(bodyHas("シフトを保存しました"), "保存");
     await clickText("固定勤務を反映");
@@ -508,12 +517,30 @@ async function main() {
   await login("emp-a1", "/talmo/employee");
   await check("従業員: 公開された自分のシフトを確認", async () => {
     await empTab("シフト");
-    await waitFor(`(() => { const detail = document.querySelector('[data-testid=day-detail]'); return detail?.innerText.includes('第2版') && detail.innerText.includes('09:30 〜 18:00'); })()`, "公開シフトの当日詳細");
+    await waitFor(`(() => { const detail = document.querySelector('[data-testid=day-detail]'); return detail?.innerText.includes('自分') && detail.innerText.includes('09:30 〜 18:00'); })()`, "公開シフトの当日詳細");
+    const shifts = await fetchJson(`/api/talmo/employee/team-shifts?from=${jstToday}&to=${jstToday}`);
+    const mine = shifts.body.mine as { version: number }[];
+    if (mine[0]?.version !== 2) throw new Error("公開後の変更が最新版でない");
     if (await ev<boolean>(bodyHas("試験 二郎"))) throw new Error("他人のシフトが見える");
     await shot("employee-shifts");
     await empTab("ホーム");
     await waitFor(`(() => { const detail = document.querySelector('[data-testid=home-today-shifts]')?.textContent; return detail?.includes('09:30') && detail.includes('18:00'); })()`, "ホームの今日の公開シフト");
+    await waitFor(`document.querySelector('[data-testid=home-month-planned]')?.textContent.includes('7時間30分')`, "予定休憩を引いた当月の実働予定");
     await shot("employee-today-shift");
+  });
+  await check("シフト画面: 公開範囲を許可した店舗の出勤者と時間のみ表示。ホームは本人のみ", async () => {
+    await login("mgr-a1", "/talmo/manager");
+    const storeId = await ev<string>(`document.querySelector('#mgr-store')?.value`);
+    const configured = await fetchJson("/api/talmo/shift-visibility/stores", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ storeId, visibility: "team_names" }) });
+    if (configured.status !== 200) throw new Error("試験店舗の公開範囲を設定できない");
+    await login("emp-a1", "/talmo/employee");
+    await empTab("シフト");
+    await waitFor(`(() => { const detail = document.querySelector('[data-testid=day-detail]')?.innerText; return detail?.includes('試験 二郎') && detail?.includes('11:00 〜 15:00'); })()`, "チームの氏名と出勤時間");
+    await ev(`document.querySelector('[data-testid=day-detail]').scrollIntoView({ block: 'nearest', behavior: 'instant' })`);
+    await shot("employee-team-shifts");
+    await empTab("ホーム");
+    await waitFor(`document.querySelector('[data-testid=home-today-shifts]')?.textContent.includes('09:30')`, "本人の出勤時間");
+    if (await ev<boolean>(`document.querySelector('[data-testid=home-today-shifts]')?.innerText.includes('11:00')`)) throw new Error("ホームに他の従業員のシフトが見える");
   });
   await check("従業員: 直接打刻は停止(画面は案内のみ・APIは403)", async () => {
     await empTab("打刻");
@@ -692,6 +719,11 @@ async function main() {
     if (n !== "0") throw new Error(`未設定が残る: ${n}`);
     await shot("payroll-setup-done");
     return "未設定0件";
+  });
+  await check("給与担当: 実績に基づく手取り見込みを画面で確認", async () => {
+    await clickText("支給見込みを表示", `__h.section(${q("試験 一郎")})`);
+    await waitFor(`__h.section(${q("試験 一郎")}).querySelector('[data-testid=pay-preview]')?.innerText.includes(${q(ICHIRO_TOTAL)})`, "給与見込み");
+    await shot("payroll-estimate");
   });
   let screen = { count: "", total: "", net: "", transfer: "" };
   await check("給与担当: 承認済み勤怠で計算→要確認なし→確定", async () => {

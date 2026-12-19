@@ -483,15 +483,16 @@ describe("既存DBへの追補(upgradeable): 履歴が厳密な先頭一致で�
     const all = repoMigrations().map((m) => m.name);
     const rollbackOf = (name: string) => fs.readFileSync(path.join(process.cwd(), "prisma", "rollback", `${name}.down.sql`), "utf8");
     await q(`SELECT 1`); // 接続確認
-    // 新しい順に2件を戻す(最新の表追加 → 履歴確認プローブ)
-    for (const name of [all[all.length - 1], all[all.length - 2]]) {
+    // 表を追加した端末保持までを新しい順に戻す。
+    const nextMigrations = all.slice(all.indexOf("20261217001000_trusted_devices"));
+    for (const name of [...nextMigrations].reverse()) {
       await q(rollbackOf(name));
       await q(`DELETE FROM _prisma_migrations WHERE migration_name = '${name}'`);
     }
     const o = options(UPG_DB);
     const plan = await runManagedBootstrap(o);
     expect(plan, o.lines.join("\n")).toMatchObject({ mode: "plan", exitCode: 0, state: "upgradeable", blockers: [] });
-    expect(o.lines.join("\n")).toContain("未適用のmigration(2件)");
+    expect(o.lines.join("\n")).toContain(`未適用のmigration(${nextMigrations.length}件)`);
     const applied = await runManagedBootstrap(applyOptions(UPG_DB));
     expect(applied.exitCode).toBe(0);
     expect((await history()).map((x) => x.migration_name)).toEqual(all);

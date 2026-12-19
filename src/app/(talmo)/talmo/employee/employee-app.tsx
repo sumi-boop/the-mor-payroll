@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { LogoutButton } from "@/app/(app)/logout-button";
 import { PrivateProfilePanel } from "./private-profile-panel";
 import { ShiftCalendar } from "./shift-calendar";
-import { EmployeeHome } from "./employee-home";
+import { EmployeeHome, useApi } from "./employee-home";
 import { PreferencePanel } from "./preference-panel";
 import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, selectCls, tabTriggerClass, textareaCls, todayJst, useAction, yen } from "../kit";
 
@@ -71,6 +71,7 @@ function useOnline() {
 
 /** タブはURLと揃える。お知らせやTALMOロゴからの画面移動も同じ状態を使う。 */
 export function EmployeeApp() {
+  const identity = useApi<{ companyName: string }>("me");
   const requestedTab = useSearchParams().get("tab");
   const tab = requestedTab && TAB_KEYS.includes(requestedTab) ? requestedTab : "home";
   const pendingFocus = useRef<string | null>(null);
@@ -122,6 +123,7 @@ export function EmployeeApp() {
 
   return (
     <Tabs.Root value={current} onValueChange={(v) => go(v)} className={cn("flex flex-col gap-4", mobile && "pb-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom)+1rem)]")}>
+      {identity.s.status === "ok" && <p className="break-words text-sm font-medium text-muted-foreground" data-testid="employee-company">{identity.s.data.companyName}</p>}
       {!online && (
         <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
           オフラインです。打刻や保存はできません。電波の良い場所で開き直してください。

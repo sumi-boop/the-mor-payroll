@@ -54,6 +54,19 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    // 予定休憩と支給方法は既存の表への列追加だけ。ロールバックを繰り返しても安全。
+    const plannedColumns = () => query(adminUrl, `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public'
+      AND table_name IN ('shift_assignments', 'fixed_shifts', 'pay_terms')
+      AND column_name IN ('plannedBreakMinutes', 'plannedBreakStartTime', 'previewPaymentMethod')`);
+    expect(await plannedColumns()).toHaveLength(5);
+    const plannedRollback = sql("prisma/rollback/20261219000100_planned_shift_breaks.down.sql");
+    await exec(adminUrl, plannedRollback);
+    await exec(adminUrl, plannedRollback);
+    expect(await plannedColumns()).toHaveLength(0);
+    await exec(adminUrl, sql("prisma/migrations/20261219000100_planned_shift_breaks/migration.sql"));
+    expect(await plannedColumns()).toHaveLength(5);
+    await exec(adminUrl, plannedRollback);
+
     // 本人宛て再設定では、DB関数の追加・権限とロールバックを確認する。
     const ownReset = "app_auth.request_own_password_reset(text,text,timestamptz,text,text,text,integer)";
     const ownResetExists = () => query<{ present: boolean }>(adminUrl, `SELECT to_regprocedure('${ownReset}') IS NOT NULL AS present`);
