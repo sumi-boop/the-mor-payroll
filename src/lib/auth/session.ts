@@ -35,7 +35,18 @@ export type SessionPayload = {
   stepUpAt: number | null;
   /** この認証(パスワード、2FAが必要なら第二要素の完了)を行った時刻(UNIX秒)。有効期間の起点。step-upや設定変更の再発行では動かさない(セッションが延びない) */
   authAt: number;
+  /**
+   * 「この端末でログインを保持」から復旧したセッションだけが持つ、端末の識別子(任意。無い既存のセッションはそのまま有効)。
+   * 毎リクエスト、DB(関数専用)で「その端末が失効・期限切れでなく、本人・法人が一致する」ことを確認する。再発行(step-up等)でも引き継ぐ。
+   * 値は端末トークンではない(トークンはCookie専用)。
+   */
+  trustedDeviceId?: string;
 };
+
+/** この復旧セッションで、本人情報・振込口座・給与明細に step-up を必須にするか */
+export function isRestoredSession(session: { trustedDeviceId?: string }): boolean {
+  return typeof session.trustedDeviceId === "string" && session.trustedDeviceId.length > 0;
+}
 
 /** step-up が有効時間内か(未来の時刻は無効) */
 export function isStepUpFresh(session: { stepUpAt?: number | null }, nowMs = Date.now(), windowSec = STEP_UP_WINDOW_SEC): boolean {
@@ -79,7 +90,9 @@ export async function decryptSession(
       typeof payload.tf === "boolean" &&
       (payload.stepUpAt === null || typeof payload.stepUpAt === "number") &&
       typeof payload.authAt === "number" &&
-      Number.isFinite(payload.authAt)
+      Number.isFinite(payload.authAt) &&
+      // 任意項目: 無ければ従来どおり。あるなら文字列(8〜64文字)でなければ無効
+      (payload.trustedDeviceId === undefined || (typeof payload.trustedDeviceId === "string" && payload.trustedDeviceId.length >= 8 && payload.trustedDeviceId.length <= 64))
     ) {
       return {
         userId: payload.userId,
@@ -92,6 +105,7 @@ export async function decryptSession(
         tf: payload.tf,
         stepUpAt: payload.stepUpAt as number | null,
         authAt: payload.authAt,
+        ...(typeof payload.trustedDeviceId === "string" ? { trustedDeviceId: payload.trustedDeviceId } : {}),
       };
     }
     return null;

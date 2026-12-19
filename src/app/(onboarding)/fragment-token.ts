@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * URLのフラグメント(#t=<トークン>)からトークンを取り出し、すぐにアドレスバーから消す。
@@ -10,11 +10,15 @@ import { useEffect, useState } from "react";
  */
 export function useFragmentToken(): string | null | undefined {
   const [token, setToken] = useState<string | null | undefined>(undefined);
+  // 開発時のStrictModeはeffectを2回実行する。2回目はURLが空なので、1回目に取り出した値をrefに保持して使う
+  const taken = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    const m = /(?:^#|&)t=([A-Za-z0-9_-]{20,100})/.exec(window.location.hash);
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setToken(m ? m[1] : null);
-    if (window.location.hash) window.history.replaceState(null, "", window.location.pathname);
+    if (taken.current === undefined) {
+      const m = /(?:^#|&)t=([A-Za-z0-9_-]{20,100})/.exec(window.location.hash);
+      taken.current = m ? m[1] : null;
+      if (window.location.hash) window.history.replaceState(null, "", window.location.pathname);
+    }
+    setToken(taken.current);
   }, []);
   return token;
 }

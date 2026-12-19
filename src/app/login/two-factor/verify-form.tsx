@@ -7,8 +7,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-export function TwoFactorVerifyForm() {
+export function TwoFactorVerifyForm({ canRememberDevice = false }: { canRememberDevice?: boolean }) {
   const router = useRouter();
+  // 初回は必ずオフ(共有端末で意図せず保持しない)。従業員だけに表示する
+  const [remember, setRemember] = useState(false);
   const [useRecovery, setUseRecovery] = useState(false);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +25,7 @@ export function TwoFactorVerifyForm() {
       const res = await fetch("/api/auth/two-factor/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(useRecovery ? { recoveryCode: value } : { code: value }),
+        body: JSON.stringify({ ...(useRecovery ? { recoveryCode: value } : { code: value }), ...(canRememberDevice && remember && !useRecovery ? { rememberDevice: true } : {}) }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string; method?: string; recoveryRemaining?: number };
       if (res.status === 401) {
@@ -50,7 +52,17 @@ export function TwoFactorVerifyForm() {
   }
 
   async function logout() {
-    await fetch("/api/auth/logout", { method: "POST" });
+    try {
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(data.error ?? "ログインをやり直せませんでした。もう一度お試しください");
+        return;
+      }
+    } catch {
+      setError("通信エラーが発生しました。もう一度お試しください");
+      return;
+    }
     router.push("/login");
     router.refresh();
   }
@@ -78,6 +90,28 @@ export function TwoFactorVerifyForm() {
         />
         {!useRecovery && <p className="text-xs text-muted-foreground">コードは30秒ごとに変わります。同じコードは続けて使えないため、失敗したときは次のコードに変わるまでお待ちください。</p>}
       </div>
+      {canRememberDevice && useRecovery && remember && (
+        <p className="text-xs text-muted-foreground">回復コードではログインを保持できません。保持するには、認証アプリのコードで確認してください。</p>
+      )}
+      {canRememberDevice && !useRecovery && (
+        <div className="rounded-md border border-border p-3">
+          <label className="flex items-start gap-3 text-sm">
+            <input
+              type="checkbox"
+              name="remember-device"
+              className="mt-0.5 h-5 w-5 shrink-0"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+            />
+            <span>
+              <span className="font-medium">この端末でログインを保持する</span>
+              <span className="mt-1 block text-xs text-muted-foreground">
+                自分専用のスマホ・PCだけで選んでください。家族・店舗などの共有端末では選ばないでください。最後に使ってから30日(最長90日)で終了し、ログアウトすると解除されます。パスワードや2段階認証を変更したときも解除されます。
+              </span>
+            </span>
+          </label>
+        </div>
+      )}
       <Button type="submit" disabled={busy || value.trim() === "" || notice !== null} className="h-12">{busy ? "確認中..." : "確認してログイン"}</Button>
       <div className="flex flex-col items-center gap-2 text-sm">
         <button type="button" className="text-primary underline" onClick={() => { setUseRecovery(!useRecovery); setValue(""); setError(null); }}>

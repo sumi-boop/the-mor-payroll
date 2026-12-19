@@ -27,12 +27,22 @@ const securityHeaders = [
   ...(isProd ? [{ key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" }] : []),
 ];
 
+// 開発サーバー(next dev)を実機のスマートフォンから開く試験用: 明示した端末のホスト名/IPだけを開発用リソースの取得元として許す。
+// 本番(NODE_ENV=production)では無視される(許可なし)。未設定なら従来どおり。HTTPS要件・Cookieのsecure属性・CSPは変更しない。
+// 例: TALMO_DEV_ALLOWED_ORIGINS=192.168.0.10  (実機確認の手順は docs/TALMO_QR_PUNCH.md)
+const devOrigins = isProd
+  ? []
+  : (process.env.TALMO_DEV_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter((s) => /^[A-Za-z0-9.\-*]+$/.test(s));
+
 const nextConfig: NextConfig = {
+  // 開発時の画面左下の「N」(Next.jsの開発インジケーター)を出さない(下部ナビと重なるため)
+  devIndicators: false,
+  ...(devOrigins.length > 0 ? { allowedDevOrigins: devOrigins } : {}),
   async headers() {
     return [
       { source: "/:path*", headers: securityHeaders },
       // 招待・パスワード再設定の公開ページとAPI: 保存させない・検索に載せない(秘密のリンクを開くページ)。Referrer-Policy は全体の no-referrer
-      ...["/invite", "/forgot-password", "/reset-password", "/api/auth/:path*", "/api/internal/:path*"].map((source) => ({
+      ...["/invite", "/forgot-password", "/reset-password", "/punch-display", "/api/auth/:path*", "/api/internal/:path*"].map((source) => ({
         source,
         headers: [
           { key: "Cache-Control", value: "no-store, private" },

@@ -82,7 +82,7 @@ describe("本人の保存・取得", () => {
     expect(json(await call(w.emp1, "GET", "employee/private-profile"))).toMatchObject({ exists: false, version: 0, profile: null, complete: false });
     const r = json(await save(w.emp1, { phone: "", email: "", accountNumber: "" }));
     expect(r.complete).toBe(false);
-    expect(r.missing).toEqual(["電話・メール", "振込口座"]);
+    expect(r.missing).toEqual(["振込口座"]); // 電話・メールは必須ではない(電話は入力欄を廃止、個人メールは任意)
     expect(r.bankAccountConfigured).toBe(false);
     // 口座番号を入れて保存 → 空で更新しても保たれる
     await save(w.emp1, { expectedVersion: 1 });
@@ -494,5 +494,49 @@ describe("キャッシュ防止・セキュリティヘッダー", () => {
       const code = fs.readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""); // コメントを除いたコード
       expect(code).not.toMatch(/localStorage|sessionStorage|console\.(log|error|warn)/);
     }
+  });
+});
+
+describe("ホームの入力状況(employee/private-profile/status): 状態だけで、値を返さない", () => {
+  it("未登録は全項目が未。保存後は済になり、住所・口座番号・氏名などの値は応答に一切含まれない", async () => {
+    const none = json(await call(w.emp1, "GET", "employee/private-profile/status"));
+    expect(none).toMatchObject({ applicable: true, exists: false, version: 0, complete: false, bankAccountConfigured: false });
+    expect(none.items.map((i: { key: string; done: boolean }) => [i.key, i.done])).toEqual([["identity", false], ["address", false], ["station", false], ["bank", false]]);
+
+    await save(w.emp1);
+    const done = json(await call(w.emp1, "GET", "employee/private-profile/status"));
+    expect(done).toMatchObject({ applicable: true, exists: true, version: 1, complete: true, missing: [], bankAccountConfigured: true });
+    expect(done.items.every((i: { done: boolean }) => i.done)).toBe(true);
+    const text = JSON.stringify(done);
+    for (const s of [ACCT, "8765", ADDR, "試験 一郎", "ichiro@example.com", "0312345678", "試験銀行", "東京"]) expect(text).not.toContain(s);
+  });
+
+  it("一部だけ入力済みなら、未入力の項目だけが未になる(任意項目の建物名・路線名は判定に使わない)", async () => {
+    await save(w.emp1, { accountNumber: "", bankCode: "", bankName: "", branchCode: "", branchName: "", accountType: "", accountHolderKana: "", stationName: "", building: "", lineName: "" });
+    const s = json(await call(w.emp1, "GET", "employee/private-profile/status"));
+    expect(s.items.filter((i: { done: boolean }) => !i.done).map((i: { key: string }) => i.key)).toEqual(["station", "bank"]);
+    expect(s.bankAccountConfigured).toBe(false);
+    expect(s.complete).toBe(false);
+  });
+
+  it("本人の分だけ。別の従業員の保存は影響せず、従業員との紐付けがない利用者は applicable=false(未登録とは扱わない)", async () => {
+    await save(w.emp2);
+    expect(json(await call(w.emp1, "GET", "employee/private-profile/status"))).toMatchObject({ exists: false });
+    expect(json(await call(w.emp2, "GET", "employee/private-profile/status"))).toMatchObject({ exists: true });
+    const unlinked = { ...w.mgr1, employeeId: null } as unknown as Actor;
+    expect(json(await call(unlinked, "GET", "employee/private-profile/status"))).toEqual({ applicable: false });
+    // 店長は給与担当用の一覧を呼べない(従来どおり)
+    expect((await failure(call(w.mgr1, "GET", "payroll/private-profiles"))).status).toBe(403);
+  });
+
+  it("ホーム・個人ページの画面コードは localStorage / sessionStorage を使わず、打刻・認証のキャッシュ(サービスワーカー)を持たない", () => {
+    for (const f of ["src/app/(talmo)/talmo/employee/employee-home.tsx", "src/app/(talmo)/talmo/employee/employee-app.tsx"]) {
+      const code = fs.readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      expect(code, f).not.toMatch(/localStorage|sessionStorage|serviceWorker|console\.(log|error|warn)/);
+    }
+    expect(fs.existsSync("public/sw.js")).toBe(false);
+    const manifest = fs.readFileSync("src/app/manifest.ts", "utf8");
+    expect(manifest).toContain('display: "standalone"');
+    expect(manifest).toContain('start_url: "/talmo/employee"');
   });
 });

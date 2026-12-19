@@ -5,15 +5,19 @@
  */
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import JSZip from "jszip";
-import { db, admin, freshWorld, workShift, disconnectAll, key, MONTH, PAY_DATE, type World } from "./fixture";
+import { db, admin, freshWorld, workShift, qrPunch, disconnectAll, key, MONTH, PAY_DATE, type World } from "./fixture";
 import { dispatch } from "@/lib/talmo/api";
 import { HttpError, type Actor } from "@/lib/talmo/authz";
 import * as shift from "@/lib/talmo/services/shift";
-import * as punchSvc from "@/lib/talmo/services/punch";
 import * as att from "@/lib/talmo/services/attendance";
 import * as pay from "@/lib/talmo/services/payroll";
 import * as out from "@/lib/talmo/services/outputs";
 import { rawClient } from "../testDb";
+
+/** 打刻はQR経由だけ。従来の呼び方のまま、店舗の表示セッションを用意したQR打刻の確定処理(punchByQr)を使う */
+const punchSvc = {
+  punch: (_db: unknown, actor: Actor, input: { type: string; requestKey?: string; storeId?: string }, at?: Date) => qrPunch(actor, input, at),
+};
 
 let w: World;
 beforeEach(async () => {

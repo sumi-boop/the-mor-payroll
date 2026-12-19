@@ -9,17 +9,26 @@ import os from "node:os";
 import path from "node:path";
 import JSZip from "jszip";
 import { NextRequest } from "next/server";
-import { db, freshWorld, key, workShift, MONTH, PAY_DATE, type World, admin, disconnectAll } from "./fixture";
-import { HttpError, loadActor } from "@/lib/talmo/authz";
+import { db, freshWorld, key, workShift, qrPunch, confirmAllPunchReviews, MONTH, PAY_DATE, type World, admin, disconnectAll } from "./fixture";
+import { HttpError, loadActor, type Actor } from "@/lib/talmo/authz";
 import { dispatch } from "@/lib/talmo/api";
 import * as shift from "@/lib/talmo/services/shift";
-import * as punchSvc from "@/lib/talmo/services/punch";
+import * as punchReal from "@/lib/talmo/services/punch";
 import * as att from "@/lib/talmo/services/attendance";
 import * as pay from "@/lib/talmo/services/payroll";
 import * as out from "@/lib/talmo/services/outputs";
 import { parseJst } from "@/lib/talmo/time";
 import { formatYen } from "@/lib/format";
 import { proxy } from "@/proxy";
+
+/**
+ * 打刻はQR経由だけ(直接打刻はサービス・API・DBとも拒否: tests/talmo/punch-qr.test.ts)。
+ * この試験では従来の呼び方のまま、店舗の表示セッションを用意したQR打刻の確定処理(punchByQr)を使う。
+ */
+const punchSvc = {
+  getPunchState: punchReal.getPunchState,
+  punch: (_db: unknown, actor: Actor, input: { type: string; requestKey?: string; storeId?: string }, at?: Date) => qrPunch(actor, input, at),
+};
 
 let w: World;
 beforeEach(async () => {
@@ -156,6 +165,11 @@ describe("C07 休憩開始・終了", () => {
     await rejects(punchSvc.punch(db, w.emp1, { type: "clock_out", requestKey: key() }, parseJst("2026-12-07", "12:10")), 409);
     await punchSvc.punch(db, w.emp1, { type: "break_end", requestKey: key() }, parseJst("2026-12-07", "13:00"));
     await punchSvc.punch(db, w.emp1, { type: "clock_out", requestKey: key() }, parseJst("2026-12-07", "18:00"));
+    // この日は公開シフトがないため、打刻は記録されたうえで店長確認待ち(punch_review)になる(QR打刻の仕様)。確認前は締めを止める
+    const before = await att.getAttendanceBoard(db, w.mgr1, { storeId: w.d.store1.id, from: "2026-12-01", to: "2026-12-31" });
+    expect(before.rows[0].issues).toContain("punch_review");
+    // 店長が確認すると、休憩分が実績に反映された問題なしの勤務になる
+    await confirmAllPunchReviews();
     const board = await att.getAttendanceBoard(db, w.mgr1, { storeId: w.d.store1.id, from: "2026-12-01", to: "2026-12-31" });
     expect(board.rows[0]).toMatchObject({ breakMinutes: 60, workMinutes: 480, issues: [] });
   });
@@ -398,11 +412,14 @@ describe("C19 承認済み勤怠だけで給与締め", () => {
     expect(run.blockingCount).toBe(0);
     expect((await pay.finalizeRun(db, w.payA, { runId: run.id })).status).toBe("finalized");
   });
-  it("勤怠締め後に給与計算した結果は、締め後の勤怠変更(新しい打刻)に影響されない", async () => {
+  it("勤怠締め後は、締め済みの日の新しい出勤打刻がQRでは記録されず(409)、給与計算の結果は変わらない", async () => {
     await setupPay();
     await workShift(w.emp1, w.d.store1.id, "2026-12-08", "09:00", "18:00", { breakStart: "12:00", breakEnd: "13:00" });
     await att.closeAttendance(db, w.mgr1, { storeId: w.d.store1.id, periodStart: "2026-12-01", periodEnd: "2026-12-31" });
-    await workShift(w.emp1, w.d.store1.id, "2026-12-09", "09:00", "18:00", { breakStart: "12:00", breakEnd: "13:00" });
+    // 締め後の変更は修正申請で扱う。QRでの出勤は拒否され、打刻は1件も増えない
+    const before = await admin.timeEvent.count({ where: { employeeId: w.d.emp1.id } });
+    await rejects(punchSvc.punch(db, w.emp1, { type: "clock_in", requestKey: key(), storeId: w.d.store1.id }, parseJst("2026-12-09", "09:00")), 409);
+    expect(await admin.timeEvent.count({ where: { employeeId: w.d.emp1.id } })).toBe(before);
     const run = await pay.computeDraft(db, w.payA, { targetMonth: MONTH, payDate: PAY_DATE });
     expect(run.lines.find((l) => l.employeeId === w.d.emp1.id)!.workMinutes).toBe(480);
   });

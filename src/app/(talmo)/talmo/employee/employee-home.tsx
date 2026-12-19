@@ -1,0 +1,307 @@
+"use client";
+
+/**
+ * 従業員のホーム: 今日の日付と打刻状況、来店時のQR導線、シフト・希望提出への近道、未登録の個人情報。
+ * - 個人情報は「状態」だけを使う(employee/private-profile/status)。住所・連絡先・口座などの値はこの画面に届かない。
+ * - 取得に失敗したときは「未登録」とは表示しない(取得できなかったことだけを伝える)。従業員との紐付けが無い人には入力状況を出さない。
+ * - 任意項目(建物名・路線名)は未登録として扱わない(サーバーの完了状況に含まれないため)。
+ * - 通信できないときに打刻・保存はしない(この画面は読み取り専用)。
+ */
+import { useEffect, useState } from "react";
+import { ChevronRight, QrCode } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { StateBadge, api, hhmm, todayJst, wd } from "../kit";
+
+type PunchStateRes = {
+  state: "off" | "working" | "break";
+  events: { id: string; type: string; workDate: string; occurredAt: string }[];
+};
+type PeriodRes = { id: string; storeName: string; status: string; submitDeadline: string | null; preferences: unknown[] }[];
+type ProfileStatus =
+  | { applicable: false }
+  | { applicable: true; exists: boolean; complete: boolean; items: { key: string; label: string; done: boolean }[]; bankAccountConfigured: boolean };
+
+const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "休憩開始", break_end: "休憩終了", clock_out: "退勤" };
+const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中" } as const;
+
+/** 未登録の項目をタップしたとき、個人情報の画面で最初に入力する欄 */
+export const PROFILE_FOCUS: Record<string, string> = {
+  identity: "pp-name",
+  address: "pp-zip",
+  station: "pp-station",
+  bank: "pp-bcode",
+};
+
+type Loaded<T> = { status: "loading" } | { status: "error"; error: string } | { status: "ok"; data: T };
+
+function useApi<T>(path: string) {
+  const [s, setS] = useState<Loaded<T>>({ status: "loading" });
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    void api<T>(path).then((r) => {
+      if (alive) setS(r.ok ? { status: "ok", data: r.data } : { status: "error", error: r.error });
+    });
+    return () => { alive = false; };
+  }, [path, n]);
+  return {
+    s,
+    reload: () => {
+      setS({ status: "loading" });
+      setN((x) => x + 1);
+    },
+  };
+}
+
+function dateLabel(date: string) {
+  return `${Number(date.slice(0, 4))}年${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日(${wd(date)})`;
+}
+
+const card = "rounded-lg border border-border bg-card p-4";
+const cardTitle = "mb-2 text-base font-bold text-primary";
+
+function Retry({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <span role="status">{what}を読み込めませんでした。</span>
+      <Button type="button" variant="outline" size="sm" onClick={onRetry}>もう一度読み込む</Button>
+    </div>
+  );
+}
+
+type MonthSummary =
+  | { applicable: false }
+  | { applicable: true; month: string; confirmedMinutes: number; provisionalMinutes: number; totalMinutes: number; workDays: number; provisionalDays: number; excludedDays: number };
+type Wage = { applicable: false } | { applicable: true; kind: "hourly"; hourlyWage: number } | { applicable: true; kind: "monthly" | "unset" };
+type OwnReset = { outcome: "queued" | "no_contact" | "rate_limited" | "mail_unavailable" | "admin_link_active"; message: string };
+
+const hoursLabel = (min: number) => `${Math.floor(min / 60)}時間${String(min % 60).padStart(2, "0")}分`;
+
+/** 当月の勤務(時間・日数)と現在の時給。時給は機微なので、端末保持から復旧したセッションでは自動では取らず、明示操作(追加確認つき)で表示する */
+function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }) {
+  const [wage, setWage] = useState<{ status: "loading" } | { status: "locked" } | { status: "error" } | { status: "ok"; data: Wage }>({ status: "loading" });
+  useEffect(() => {
+    let alive = true;
+    // 自動取得は追加確認の画面を開かない(通常のfetch)。確認が必要(復旧セッション)なら「表示する」ボタンに切り替える
+    void (async () => {
+      try {
+        const res = await fetch("/api/talmo/employee/current-wage");
+        const body = (await res.json().catch(() => ({}))) as { code?: string };
+        if (!alive) return;
+        if (res.ok) setWage({ status: "ok", data: body as unknown as Wage });
+        else if (res.status === 403 && body.code === "step_up_required") setWage({ status: "locked" });
+        else setWage({ status: "error" });
+      } catch {
+        if (alive) setWage({ status: "error" });
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
+  async function reveal() {
+    const r = await api<Wage>("employee/current-wage"); // 追加確認(認証アプリ)のあと、取得をやり直す
+    setWage(r.ok ? { status: "ok", data: r.data } : { status: r.status === 403 ? "locked" : "error" });
+  }
+
+  if (month.s.status === "ok" && !month.s.data.applicable) return null;
+  const d = month.s.status === "ok" && month.s.data.applicable ? month.s.data : null;
+  return (
+    <section className={card} aria-labelledby="home-month-title" data-testid="home-month">
+      <h2 id="home-month-title" className={cardTitle}>今月の勤務{d ? `(${Number(d.month.slice(5, 7))}月)` : ""}</h2>
+      {month.s.status === "loading" && <p className="text-sm text-muted-foreground">読み込み中…</p>}
+      {month.s.status === "error" && <Retry what="今月の勤務" onRetry={month.reload} />}
+      {d && (
+        <dl className="grid grid-cols-2 gap-3 text-sm">
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">実働時間</dt>
+            <dd className="text-lg font-bold tabular-nums" data-testid="home-month-hours">{hoursLabel(d.totalMinutes)}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-muted-foreground">勤務日数</dt>
+            <dd className="text-lg font-bold tabular-nums" data-testid="home-month-days">{d.workDays}日</dd>
+          </div>
+        </dl>
+      )}
+      {d && d.provisionalMinutes > 0 && (
+        <p className="mt-2 text-xs text-muted-foreground" data-testid="home-month-provisional">
+          うち{hoursLabel(d.provisionalMinutes)}は、店長の締め前の打刻から計算した暫定値です(締めで確定します)。
+        </p>
+      )}
+      {d && d.excludedDays > 0 && (
+        <p className="mt-1 text-xs text-warn-text" data-testid="home-month-excluded">
+          退勤の打刻漏れ・確認待ちの申請がある日が{d.excludedDays}日あり、含めていません。
+        </p>
+      )}
+      {d && <p className="mt-1 text-xs text-muted-foreground">シフトの予定ではなく、打刻した実績です。休憩は除いています。</p>}
+
+      <div className="mt-3 border-t border-border pt-3 text-sm" data-testid="home-wage">
+        {wage.status === "loading" && <span className="text-muted-foreground">時給を確認中…</span>}
+        {wage.status === "error" && <span role="status">時給を表示できませんでした。</span>}
+        {wage.status === "locked" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted-foreground">時給は、追加の本人確認のあとに表示します。</span>
+            <Button type="button" variant="outline" size="sm" className="min-h-10" data-testid="home-wage-reveal" onClick={() => void reveal()}>時給を表示する</Button>
+          </div>
+        )}
+        {wage.status === "ok" && wage.data.applicable && (
+          <p>
+            <span className="text-muted-foreground">現在の時給 </span>
+            {wage.data.kind === "hourly" && <span className="font-bold tabular-nums" data-testid="home-wage-value">{wage.data.hourlyWage.toLocaleString("ja-JP")}円</span>}
+            {wage.data.kind === "monthly" && <span data-testid="home-wage-value">月給制のため、時給はありません</span>}
+            {wage.data.kind === "unset" && <span data-testid="home-wage-value">未設定(給与担当にご確認ください)</span>}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** パスワード変更: 登録済みの認証用メールへ、期限つき・1回限りの再設定リンクを送る。宛先は入力できない。結果(受付/できない理由)を区別して出す */
+function PasswordCard() {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ kind: "ok" | "info" | "error"; text: string } | null>(null);
+  async function send() {
+    setBusy(true);
+    setResult(null);
+    const r = await api<OwnReset>("account/password-reset-request", { method: "POST", body: {} });
+    setBusy(false);
+    if (!r.ok) {
+      setResult({ kind: "error", text: r.status === 429 ? "操作が多すぎます。しばらく待ってからお試しください。" : `失敗: ${r.error}` });
+      return;
+    }
+    setResult({ kind: r.data.outcome === "queued" ? "ok" : "info", text: r.data.message });
+  }
+  return (
+    <section className={card} aria-labelledby="home-password-title" data-testid="home-password">
+      <h2 id="home-password-title" className={cardTitle}>パスワード変更</h2>
+      <p className="mb-3 text-sm">登録済みの認証用メールアドレスに、パスワード再設定のリンクを送ります。メールの宛先はここでは変更できません。</p>
+      <Button type="button" variant="outline" className="h-12 w-full sm:w-auto" disabled={busy} data-testid="home-password-send" onClick={() => void send()}>
+        {busy ? "送信を依頼中…" : "パスワード変更のメールを送る"}
+      </Button>
+      {result && (
+        <p
+          role={result.kind === "error" ? "alert" : "status"}
+          data-testid="home-password-result"
+          data-kind={result.kind}
+          className={`mt-2 rounded-md border px-3 py-2 text-sm ${result.kind === "error" ? "border-error-field-border bg-error-field text-error-text" : result.kind === "ok" ? "border-result-field-border bg-result-field" : "border-warn-field-border bg-warn-field text-warn-text"}`}
+        >
+          {result.kind === "error" ? "✕ " : result.kind === "ok" ? "✓ " : "● "}{result.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => void }) {
+  // 描画のたびに時刻が変わらないよう、開いた時点の日付・時刻を固定する(ホームを開き直すと更新される)
+  const [today] = useState(() => todayJst());
+  const [openedAt] = useState(() => Date.now());
+  const punch = useApi<PunchStateRes>("employee/punch");
+  const periods = useApi<PeriodRes>("employee/periods");
+  const profile = useApi<ProfileStatus>("employee/private-profile/status");
+  const month = useApi<MonthSummary>("employee/month-summary");
+
+  // 締切前で、まだ1日も出していない受付中の期間だけを「未提出」として出す(締切が無い・過ぎている・取得できない場合は出さない)
+  const pendingPrefs = periods.s.status === "ok"
+    ? periods.s.data.filter((p) => p.status === "draft" && p.submitDeadline && new Date(p.submitDeadline).getTime() > openedAt && p.preferences.length === 0)
+    : [];
+
+  // APIのeventsは昇順(古い順)。該当日の最後(=最新)のイベントを出す
+  const lastEvent = punch.s.status === "ok" ? punch.s.data.events.filter((e) => e.workDate === today).at(-1) : undefined;
+
+  return (
+    <div className="flex flex-col gap-4" data-testid="employee-home">
+      <div>
+        <p className="text-sm text-muted-foreground">今日</p>
+        <p className="text-2xl font-bold" data-testid="home-date">{dateLabel(today)}</p>
+      </div>
+
+      <section className={card} aria-labelledby="home-punch-title">
+        <h2 id="home-punch-title" className={cardTitle}>打刻</h2>
+        {punch.s.status === "loading" && <p className="text-sm text-muted-foreground">読み込み中…</p>}
+        {punch.s.status === "error" && (
+          <div className="flex flex-col gap-2">
+            <p className="text-sm" role="status">打刻の状況を表示できません。{punch.s.error}</p>
+            <div><Button type="button" variant="outline" size="sm" onClick={punch.reload}>もう一度読み込む</Button></div>
+          </div>
+        )}
+        {punch.s.status === "ok" && (
+          <p className="flex flex-wrap items-center gap-2 text-base" data-testid="home-punch-state">
+            いまは
+            <StateBadge kind={punch.s.data.state === "off" ? "info" : punch.s.data.state === "working" ? "ok" : "warn"}>{STATE_LABEL[punch.s.data.state]}</StateBadge>
+            {lastEvent && <span className="text-sm text-muted-foreground">最後の打刻: {PUNCH_LABEL[lastEvent.type] ?? lastEvent.type} {hhmm(lastEvent.occurredAt)}</span>}
+          </p>
+        )}
+        <div className="mt-3 flex items-start gap-3 text-sm">
+          <QrCode className="mt-0.5 size-6 shrink-0 text-primary" aria-hidden="true" />
+          <p>店に着いたら、店の画面に出ているQRコードをスマートフォンの標準カメラで読み取ってください。</p>
+        </div>
+        <div className="mt-3">
+          <Button type="button" variant="outline" className="h-11 w-full sm:w-auto" onClick={() => go("punch")}>打刻のしかたを見る</Button>
+        </div>
+      </section>
+
+      <MonthCard month={month} />
+
+      {periods.s.status === "ok" && pendingPrefs.length > 0 && (
+        <section className={card} aria-labelledby="home-pref-title" data-testid="home-pref-pending">
+          <h2 id="home-pref-title" className={cardTitle}>希望シフト</h2>
+          <ul className="flex flex-col gap-1 text-sm">
+            {pendingPrefs.map((p) => (
+              <li key={p.id}>
+                {p.storeName}の希望がまだ出ていません。
+                <span className="font-semibold">
+                  締切 {new Date(p.submitDeadline as string).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section aria-label="よく使う操作" className="grid grid-cols-2 gap-3">
+        <Button type="button" variant="outline" className="h-12" onClick={() => go("shifts")}>シフトを見る</Button>
+        <Button type="button" variant={pendingPrefs.length > 0 ? "default" : "outline"} className="h-12" onClick={() => go("prefs")}>希望を出す</Button>
+      </section>
+
+      {profile.s.status === "loading" && <p className="text-sm text-muted-foreground">個人情報の入力状況を確認中…</p>}
+      {profile.s.status === "error" && (
+        <section className={card} aria-labelledby="home-profile-title">
+          <h2 id="home-profile-title" className={cardTitle}>個人情報・振込口座</h2>
+          <Retry what="入力状況" onRetry={profile.reload} />
+        </section>
+      )}
+      {profile.s.status === "ok" && profile.s.data.applicable && (
+        <section className={card} aria-labelledby="home-profile-title" data-testid="home-profile">
+          <h2 id="home-profile-title" className={cardTitle}>個人情報・振込口座</h2>
+          {profile.s.data.complete ? (
+            <p className="text-sm" data-testid="home-profile-complete">すべて登録済みです。</p>
+          ) : (
+            <>
+              <p className="mb-2 text-sm">未登録の項目があります。タップして入力してください。</p>
+              <ul className="divide-y divide-border rounded-md border border-border">
+                {profile.s.data.items.filter((i) => !i.done).map((i) => (
+                  <li key={i.key}>
+                    <button
+                      type="button"
+                      data-testid={`home-missing-${i.key}`}
+                      className="flex min-h-12 w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => go("private", PROFILE_FOCUS[i.key])}
+                    >
+                      <span className="font-medium">{i.label}</span>
+                      <span className="flex items-center gap-1 font-semibold text-warn-text">
+                        未登録
+                        <ChevronRight className="size-4" aria-hidden="true" />
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </section>
+      )}
+
+      <PasswordCard />
+    </div>
+  );
+}

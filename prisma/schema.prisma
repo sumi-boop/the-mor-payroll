@@ -72,7 +72,8 @@ model User {
 
   twoFactor        UserTwoFactor[] // 実際は利用者あたり最大1行(userId が主キー)
   recoveryCodes    TwoFactorRecoveryCode[]
-  managedStores    StoreManager[]
+  trustedDevices   TrustedDevice[]
+  managedStores   StoreManager[]
   auditLogs        AuditLog[]
   billingCheckouts BillingCheckoutSession[]
   notifications    Notification[]
@@ -130,6 +131,7 @@ model Employee {
   preferences        ShiftPreference[]
   assignments        ShiftAssignment[]
   timeEvents         TimeEvent[]
+  punchReviews       PunchReview[]
   corrections        AttendanceCorrection[]
   records            AttendanceRecord[]
   privateProfile     EmployeePrivateProfile?
@@ -183,6 +185,8 @@ model Store {
   periods     ShiftPeriod[]
   fixedShifts FixedShift[]
   timeEvents  TimeEvent[]
+  punchDisplaySessions PunchDisplaySession[]
+  punchReviews PunchReview[]
   corrections AttendanceCorrection[]
   closes      AttendanceClose[]
   records     AttendanceRecord[]
@@ -378,12 +382,62 @@ model TimeEvent {
   workDate   String // 出勤日(日またぎでも出勤した暦日)
   occurredAt DateTime
   requestKey String // 端末が発行する再送判別キー
+  // 打刻を確定したQR表示セッション(=店舗端末ID)。アプリ通常ロールの打刻はDBトリガーでこれを必須にする(QRなしの直接打刻はDBも拒否)
+  deviceSessionId String?
+  deviceSession   PunchDisplaySession? @relation(fields: [deviceSessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  review     PunchReview?
   createdAt  DateTime @default(now())
 
+  @@index([deviceSessionId])
   @@unique([employeeId, requestKey])
   @@index([companyId, employeeId, workDate])
   @@index([companyId, storeId, workDate])
   @@map("time_events")
+  @@schema("public")
+}
+
+// 店舗の共用端末のQR表示セッション(最長12時間)。端末が持つのは表示専用の乱数トークンで、DBには SHA-256 hash だけを保存する。
+// 作成・停止は給与担当(自法人)か担当店長だけ(DBトリガーでも強制)。有効性(停止・期限・発行者の権限)は app_punch.session_state が判定する。
+model PunchDisplaySession {
+  id          String    @id @default(cuid())
+  companyId   String
+  storeId     String
+  store       Store     @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  issuedById  String // 開始した利用者(users。同じ法人。トリガーで検査)
+  tokenHash   String    @unique
+  createdAt   DateTime  @default(now())
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  revokedById String?
+
+  timeEvents TimeEvent[]
+
+  @@index([companyId, storeId, expiresAt])
+  @@map("punch_display_sessions")
+  @@schema("public")
+}
+
+// 店長確認待ちの打刻(公開シフトの時刻から60分を超える・シフトがない)。確認するまで勤怠の締めは止まる。
+model PunchReview {
+  id               String    @id @default(cuid())
+  companyId        String
+  timeEventId      String    @unique
+  timeEvent        TimeEvent @relation(fields: [timeEventId], references: [id], onUpdate: Restrict)
+  employeeId       String
+  employee         Employee  @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId          String
+  store            Store     @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  workDate         String
+  reason           String // no_shift | out_of_window
+  deviationMinutes Int?
+  status           String    @default("pending") // pending | confirmed
+  decidedById      String?
+  decidedAt        DateTime?
+  decisionNote     String?
+  createdAt        DateTime  @default(now())
+
+  @@index([companyId, storeId, status])
+  @@map("punch_reviews")
   @@schema("public")
 }
 
@@ -1126,6 +1180,27 @@ model UserTwoFactor {
 
   @@index([companyId])
   @@map("user_two_factor")
+  @@schema("public")
+}
+
+// 従業員の「この端末でログインを保持」。tokenHash(SHA-256)だけを保存。表権限は無く、読み書きは app_auth.trusted_device_* 関数だけ(docs/TALMO_TRUSTED_DEVICE.md)
+model TrustedDevice {
+  id               String    @id @default(cuid())
+  userId           String
+  companyId        String
+  user             User      @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  tokenHash        String    @unique
+  credentialHash   String // 発行時のパスワード指紋(SHA-256)
+  sessionVersion   Int
+  twoFactorVersion Int
+  createdAt        DateTime  @default(now())
+  lastUsedAt       DateTime  @default(now())
+  revokedAt        DateTime?
+  revokedReason    String?
+
+  @@index([userId])
+  @@index([companyId])
+  @@map("trusted_devices")
   @@schema("public")
 }
 

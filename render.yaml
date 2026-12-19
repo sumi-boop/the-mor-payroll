@@ -49,6 +49,9 @@ services:
         sync: false
       - key: TALMO_SCHEDULER_SECRET
         sync: false
+      # QR打刻のQRを署名する専用の鍵(32文字以上の乱数。SESSION_SECRET・定時実行・暗号鍵とは別の値)。未設定・弱い値は起動検査が拒否する
+      - key: TALMO_PUNCH_QR_SECRET
+        sync: false
       # --- DB接続の上限(任意。未設定なら安全な既定値。docs/TALMO_DB_ACCESS_HARDENING_RUNBOOK.md) ---
       # DB_POOL_MAX / DB_STATEMENT_TIMEOUT_MS / DB_LOCK_TIMEOUT_MS / DB_IDLE_IN_TRANSACTION_TIMEOUT_MS / DB_APPLICATION_NAME は必要になったときだけ追加する
       # --- Stripe・公開基盤(値は書かない。Renderのダッシュボードで運用者が設定する) ---

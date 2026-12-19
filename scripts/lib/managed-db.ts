@@ -34,11 +34,13 @@ export const NOTIFY_ACCOUNT_POLICIES: Array<[string, string]> = [
  * 2FA(TOTP秘密の暗号文・回復コードhash)と break-glass の記録。RLSは有効だが、ポリシーも表権限もどのロールにも無い。
  * 読み書きは SECURITY DEFINER の DB関数(app_auth.two_factor_* は本人の検証済みコンテキスト内の talmo_app だけ / app_auth.break_glass_execute は talmo_batch だけ)。
  */
-export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events"] as const;
+export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices"] as const;
 
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
   "store_staffing_requirements",
+  // 動的QR打刻: 店舗の共用端末のQR表示セッションと、店長確認待ちの打刻(他のテナント表と同じ名前のポリシー。アプリは列限定のUPDATEだけ・DELETEなし)
+  "punch_display_sessions", "punch_reviews",
   "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs",
   "time_events", "attendance_corrections", "attendance_closes", "attendance_records",
   "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions",
@@ -245,7 +247,7 @@ export interface Inspection {
 }
 
 const ROLE_COLS = "rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls";
-const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_billing", "app_notify"];
+const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_billing", "app_notify", "app_punch"];
 
 /**
  * baseline(20261216000100)と 20261216000200 の tenant_secret 以外で、migration が新しく作る表。
@@ -259,6 +261,8 @@ export const RELATIONS_ADDED_BY: Record<string, string[]> = {
   "20261217000500_notification_outbox": ["public.notifications", "public.notification_deliveries", "public.notification_preferences", "public.user_contacts", "app_notify.scheduler_state"],
   "20261217000600_account_invitations_password_reset": ["public.account_invitations", "public.password_reset_tokens"],
   "20261217000700_two_factor_auth": ["public.user_two_factor", "public.two_factor_recovery_codes", "public.break_glass_events", "app_private.break_glass_approver"],
+  "20261217000900_dynamic_qr_punch": ["public.punch_display_sessions", "public.punch_reviews"],
+  "20261217001000_trusted_devices": ["public.trusted_devices"],
   "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
 };
 
@@ -441,7 +445,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     const wrongOwner = rels.filter((r) => r.owner !== me).length;
     checks.push(cmp("table-ownership", wrongOwner === 0, `全${rels.length}表の所有者は管理ロール(${me})`, `${wrongOwner}表の所有者が管理ロールではありません`));
     const procs = await q(
-      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify') AND pg_get_userbyid(p.proowner) <> current_user`,
+      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify','app_punch') AND pg_get_userbyid(p.proowner) <> current_user`,
     );
     checks.push(cmp("function-ownership", procs[0].n === 0, "補助スキーマの関数の所有者は管理ロール", `${procs[0].n}個の関数の所有者が管理ロールではありません`));
     const owned = await q(
@@ -561,6 +565,10 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     assertions.push(
       ["app: two_factor_succeed を実行可", `has_function_privilege('${APP_ROLE}', 'app_auth.two_factor_succeed(text,bigint,text,timestamptz)', 'EXECUTE')`, true],
       ["batch: two_factor_succeed を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.two_factor_succeed(text,bigint,text,timestamptz)', 'EXECUTE')`, false],
+      ["app: trusted_device_authenticate を実行可", `has_function_privilege('${APP_ROLE}', 'app_auth.trusted_device_authenticate(text,timestamptz)', 'EXECUTE')`, true],
+      ["batch: trusted_device_authenticate を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.trusted_device_authenticate(text,timestamptz)', 'EXECUTE')`, false],
+      ["app: trusted_device_session_valid を実行可", `has_function_privilege('${APP_ROLE}', 'app_auth.trusted_device_session_valid(text,text,text,timestamptz)', 'EXECUTE')`, true],
+      ["batch: trusted_device_session_valid を実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.trusted_device_session_valid(text,text,text,timestamptz)', 'EXECUTE')`, false],
       ["app: break_glass_execute を実行不可", `has_function_privilege('${APP_ROLE}', 'app_auth.break_glass_execute(text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')`, false],
       ["batch: break_glass_execute を実行可", `has_function_privilege('${BATCH_ROLE}', 'app_auth.break_glass_execute(text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')`, true],
       ["batch: 変更関数 break_glass_mutate を直接実行不可", `has_function_privilege('${BATCH_ROLE}', 'app_private.break_glass_mutate(text,text,text,text,text,text,text,text,text,timestamptz)', 'EXECUTE') OR has_function_privilege('${APP_ROLE}', 'app_private.break_glass_mutate(text,text,text,text,text,text,text,text,text,timestamptz)', 'EXECUTE')`, false],

@@ -40,6 +40,18 @@ export async function issuePasswordResetDb(
   return rows[0].s;
 }
 
+export type OwnResetCode = "ok_mail" | "no_contact" | "rate_limited" | "admin_link_active" | "inactive" | "forbidden";
+
+/** ログイン中の本人(DBの法人コンテキストの本人)の認証用連絡先宛てに再設定リンクを申請する。宛先・ログインIDは引数に取らない */
+export async function requestOwnPasswordResetDb(
+  tx: Db,
+  a: { id: string; tokenHash: string; now: Date; subject: string; body: string; cipher: string; cipherKeyVersion: number }
+): Promise<OwnResetCode> {
+  const rows = await tx.$queryRaw<{ s: OwnResetCode }[]>`
+    SELECT app_auth.request_own_password_reset(${a.id}, ${a.tokenHash}, ${a.now}::timestamptz, ${a.subject}, ${a.body}, ${a.cipher}, ${a.cipherKeyVersion}::int) AS s`;
+  return rows[0].s;
+}
+
 export async function revokePasswordResetDb(tx: Db, userId: string, now: Date): Promise<"ok" | "not_found" | "not_open"> {
   const rows = await tx.$queryRaw<{ s: "ok" | "not_found" | "not_open" }[]>`SELECT app_auth.revoke_password_reset(${userId}, ${now}::timestamptz) AS s`;
   return rows[0].s;

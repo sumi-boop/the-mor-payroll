@@ -59,8 +59,9 @@ afterAll(() => {
 });
 
 describe("前提", () => {
-  it("リポジトリは旧4件に9件を足した13件(試験の前提)", () => {
-    expect(all.length).toBe(13);
+  it("リポジトリは旧4件に12件を足した16件(試験の前提)", () => {
+    expect(all.length).toBe(16);
+    expect(all.slice(-4)).toEqual(["20261217000850_invitation_employee_number_normalization", "20261217000900_dynamic_qr_punch", "20261217001000_trusted_devices", "20261217001100_own_password_reset_request"]);
     expect(isStrictPrefix(OLD, all)).toBe(true);
   });
   it("厳密な先頭一致のみ候補(同一・空・順序違い・途中欠落・余分・非配列は不可)", () => {

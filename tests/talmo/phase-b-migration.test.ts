@@ -48,14 +48,61 @@ describe("migration の適用とロールバック(空のDB)", () => {
     const state = async () => {
       const [rls] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname IN ('public','legacy') AND c.relrowsecurity`);
       const [pol] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_policy`);
-      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify')`);
+      const [sch] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_namespace WHERE nspname IN ('app_auth','app_guard','app_private','app_billing','app_notify','app_punch')`);
       const [trg] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_trigger WHERE NOT tgisinternal`);
       const [tbl] = await query<{ n: number }>(adminUrl, `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname IN ('public','legacy') AND tablename <> '_prisma_migrations'`);
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    // 本人宛て再設定では、DB関数の追加・権限とロールバックを確認する。
+    const ownReset = "app_auth.request_own_password_reset(text,text,timestamptz,text,text,text,integer)";
+    const ownResetExists = () => query<{ present: boolean }>(adminUrl, `SELECT to_regprocedure('${ownReset}') IS NOT NULL AS present`);
+    expect((await ownResetExists())[0]?.present).toBe(true);
+    expect((await query(adminUrl, `SELECT
+      has_function_privilege('talmo_app','${ownReset}','EXECUTE') AS app,
+      has_function_privilege('talmo_batch','${ownReset}','EXECUTE') AS batch,
+      EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+        WHERE p.oid = to_regprocedure('${ownReset}') AND a.grantee = 0 AND a.privilege_type = 'EXECUTE') AS public`
+    ))[0]).toEqual({ app: true, batch: false, public: false });
+    await exec(adminUrl, sql("prisma/rollback/20261217001100_own_password_reset_request.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217001100_own_password_reset_request.down.sql"));
+    expect((await ownResetExists())[0]?.present).toBe(false);
+    await exec(adminUrl, sql("prisma/migrations/20261217001100_own_password_reset_request/migration.sql"));
+    expect((await ownResetExists())[0]?.present).toBe(true);
+    await exec(adminUrl, sql("prisma/rollback/20261217001100_own_password_reset_request.down.sql"));
+
+    // 端末保持(20261217001000)までの表、RLS、トリガーを確認する。
+    const appliedWithDevices = await state();
+    expect(appliedWithDevices).toEqual({ rls: 49, policies: 87, helperSchemas: 6, triggers: 77, tables: 49 });
+    const deviceFns = () => query(adminUrl, `SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'app_auth' AND proname LIKE 'trusted_device_%' ORDER BY 1`);
+    expect((await deviceFns()).map((r) => r.proname)).toEqual(["trusted_device_authenticate", "trusted_device_issue", "trusted_device_revoke", "trusted_device_session_valid"]);
+
+    // ロールバック(端末保持): 最も新しいmigrationなので最初に外す。2回流しても失敗しない。再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217001000_trusted_devices.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217001000_trusted_devices.down.sql"));
+    expect((await deviceFns()).length).toBe(0);
+    expect((await query(adminUrl, `SELECT to_regclass('public.trusted_devices') AS t`))[0]).toEqual({ t: null });
+    await exec(adminUrl, sql("prisma/migrations/20261217001000_trusted_devices/migration.sql"));
+    expect(await state()).toEqual(appliedWithDevices);
+    await exec(adminUrl, sql("prisma/rollback/20261217001000_trusted_devices.down.sql"));
+
+    // 動的QR打刻(20261217000900)まで。表2(punch_display_sessions / punch_reviews)・ポリシー4(app・batch)・補助スキーマ1(app_punch)・トリガー7
+    // (法人不変2・同一法人参照2・表示セッションの発行者/期間の検査1・打刻のDB拒否1・店長確認の更新検査1)
+    const appliedWithQr = await state();
+    expect(appliedWithQr).toEqual({ rls: 48, policies: 87, helperSchemas: 6, triggers: 76, tables: 48 });
+
+    // ロールバック(QR打刻): 最も新しいmigrationなので最初に外す。2回流しても失敗しない。招待0850以前の状態へ戻り、再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000900_dynamic_qr_punch.down.sql"));
+    await exec(adminUrl, sql("prisma/rollback/20261217000900_dynamic_qr_punch.down.sql"));
     const appliedWithVisibility = await state();
     expect(appliedWithVisibility).toEqual({ rls: 46, policies: 83, helperSchemas: 5, triggers: 69, tables: 46 }); // 2FA・break-glassの関数専用3表(RLS有効・ポリシーなし)+ トリガー6(users版数1・回復コード1・追記専用1・法人不変3)+ 店舗の公開範囲の変更権限トリガー1
+    expect((await query(adminUrl, `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'time_events' AND column_name = 'deviceSessionId'`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_proc WHERE proname IN ('time_event_punch_guard','punch_review_guard','punch_display_guard','session_state','authenticate_display')`)).length).toBe(0);
+    expect((await query(adminUrl, `SELECT 1 FROM pg_tables WHERE tablename IN ('punch_display_sessions','punch_reviews')`)).length).toBe(0);
+    await exec(adminUrl, sql("prisma/migrations/20261217000900_dynamic_qr_punch/migration.sql"));
+    expect(await state()).toEqual(appliedWithQr); // 再適用で元に戻る
+    await exec(adminUrl, sql("prisma/rollback/20261217000900_dynamic_qr_punch.down.sql"));
+    expect(await state()).toEqual(appliedWithVisibility);
 
     // 招待の従業員番号の正規化(関数の差し替えのみ。表・ポリシー・トリガーの数は変わらない)。down で 20261217000600 の定義に戻り、再適用で戻る
     const acceptDef = async () => (await query<{ d: string }>(adminUrl, `SELECT pg_get_functiondef('app_auth.accept_invitation(text,timestamptz,text,text,text,text,boolean)'::regprocedure) AS d`))[0].d;

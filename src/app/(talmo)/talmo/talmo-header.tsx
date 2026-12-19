@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { LogoutButton } from "@/app/(app)/logout-button";
 
 const LINKS: Record<string, { href: string; label: string }[]> = {
-  employee: [{ href: "/talmo/employee", label: "従業員メニュー" }],
+  employee: [{ href: "/talmo/employee", label: "個人ページ" }],
   manager: [
     { href: "/talmo/manager", label: "店長メニュー" },
     { href: "/talmo/employee", label: "自分の打刻・申請" },
@@ -40,7 +40,7 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
   const pathname = usePathname();
   const unread = useUnreadCount(pathname);
   return (
-    <header className="border-b border-border bg-card text-foreground">
+    <header className="border-b border-border bg-card pt-[env(safe-area-inset-top)] text-foreground">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2 focus:text-primary">
         本文へ移動
       </a>

@@ -17,7 +17,7 @@ type Fields = {
   postalCode: string; prefecture: string; city: string; street: string; building: string;
   currentSameAsResident: boolean;
   currentPostalCode: string; currentPrefecture: string; currentCity: string; currentStreet: string; currentBuilding: string;
-  lineName: string; stationName: string; phone: string; email: string;
+  lineName: string; stationName: string; email: string; // 電話番号は入力欄を廃止(保存済みの値は触らない。送信もしない)
   bankCode: string; bankName: string; branchCode: string; branchName: string; accountType: "" | "ordinary" | "checking"; accountHolderKana: string;
 };
 type View = Fields & { bankAccountLast4: string; bankAccountConfigured: boolean };
@@ -27,7 +27,7 @@ type SaveRes = { saved: boolean; version: number; complete: boolean; missing: st
 const EMPTY: Fields = {
   name: "", nameKana: "", birthDate: "", postalCode: "", prefecture: "", city: "", street: "", building: "",
   currentSameAsResident: true, currentPostalCode: "", currentPrefecture: "", currentCity: "", currentStreet: "", currentBuilding: "",
-  lineName: "", stationName: "", phone: "", email: "", bankCode: "", bankName: "", branchCode: "", branchName: "", accountType: "", accountHolderKana: "",
+  lineName: "", stationName: "", email: "", bankCode: "", bankName: "", branchCode: "", branchName: "", accountType: "", accountHolderKana: "",
 };
 
 export function PrivateProfilePanel() {
@@ -50,7 +50,9 @@ export function PrivateProfilePanel() {
     setMissing(r.data.missing);
     setComplete(r.data.complete);
     if (r.data.profile) {
-      const { bankAccountConfigured, bankAccountLast4, ...rest } = r.data.profile;
+      // 電話番号は画面では扱わない。保存時は送らないので、サーバーの保存済みの値が残る
+      const { bankAccountConfigured, bankAccountLast4, phone: _phone, ...rest } = r.data.profile as View & { phone?: string };
+      void _phone;
       setF(rest);
       setBank({ configured: bankAccountConfigured, last4: bankAccountLast4 });
     }
@@ -101,22 +103,25 @@ export function PrivateProfilePanel() {
         <p className="mt-2 text-xs text-muted-foreground">
           入力した内容は暗号化して保存され、本人と給与担当者だけが扱います(店長には表示されません)。マイナンバーはこの画面では入力しません。
         </p>
+        <p className="mt-1 text-xs text-muted-foreground" data-testid="pp-required-legend">
+          <span className="font-semibold text-foreground">※</span> は、「すべて入力済み」になるために必要な項目です。途中まででも保存できます。ついていない項目は任意です。
+        </p>
       </Section>
 
       <Section title="本人情報">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="氏名(漢字)" htmlFor="pp-name"><Input id="pp-name" maxLength={60} autoComplete="name" {...text("name")} /></Field>
-          <Field label="氏名(カナ・全角)" htmlFor="pp-kana"><Input id="pp-kana" maxLength={60} {...text("nameKana")} /></Field>
-          <Field label="生年月日" htmlFor="pp-birth"><Input id="pp-birth" type="date" max="9999-12-31" {...text("birthDate")} /></Field>
+          <Field label="氏名(漢字)※" htmlFor="pp-name"><Input id="pp-name" maxLength={60} autoComplete="name" {...text("name")} /></Field>
+          <Field label="氏名(カナ・全角)※" htmlFor="pp-kana"><Input id="pp-kana" maxLength={60} {...text("nameKana")} /></Field>
+          <Field label="生年月日※" htmlFor="pp-birth"><Input id="pp-birth" type="date" max="9999-12-31" {...text("birthDate")} /></Field>
         </div>
       </Section>
 
       <Section title="住民票の住所">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="郵便番号(7桁)" htmlFor="pp-zip"><Input id="pp-zip" inputMode="numeric" maxLength={8} placeholder="1234567" {...text("postalCode")} /></Field>
-          <Field label="都道府県" htmlFor="pp-pref"><Input id="pp-pref" maxLength={10} placeholder="東京都" {...text("prefecture")} /></Field>
-          <Field label="市区町村" htmlFor="pp-city"><Input id="pp-city" maxLength={60} {...text("city")} /></Field>
-          <Field label="町名・番地" htmlFor="pp-street"><Input id="pp-street" maxLength={100} {...text("street")} /></Field>
+          <Field label="郵便番号(7桁)※" htmlFor="pp-zip"><Input id="pp-zip" inputMode="numeric" maxLength={8} placeholder="1234567" {...text("postalCode")} /></Field>
+          <Field label="都道府県※" htmlFor="pp-pref"><Input id="pp-pref" maxLength={10} placeholder="東京都" {...text("prefecture")} /></Field>
+          <Field label="市区町村※" htmlFor="pp-city"><Input id="pp-city" maxLength={60} {...text("city")} /></Field>
+          <Field label="町名・番地※" htmlFor="pp-street"><Input id="pp-street" maxLength={100} {...text("street")} /></Field>
           <Field label="建物名・部屋番号(任意)" htmlFor="pp-bldg" className="sm:col-span-2"><Input id="pp-bldg" maxLength={100} {...text("building")} /></Field>
         </div>
       </Section>
@@ -128,10 +133,10 @@ export function PrivateProfilePanel() {
         </label>
         {!f.currentSameAsResident && (
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <Field label="郵便番号(7桁)" htmlFor="pp-czip"><Input id="pp-czip" inputMode="numeric" maxLength={8} {...text("currentPostalCode")} /></Field>
-            <Field label="都道府県" htmlFor="pp-cpref"><Input id="pp-cpref" maxLength={10} {...text("currentPrefecture")} /></Field>
-            <Field label="市区町村" htmlFor="pp-ccity"><Input id="pp-ccity" maxLength={60} {...text("currentCity")} /></Field>
-            <Field label="町名・番地" htmlFor="pp-cstreet"><Input id="pp-cstreet" maxLength={100} {...text("currentStreet")} /></Field>
+            <Field label="郵便番号(7桁)※" htmlFor="pp-czip"><Input id="pp-czip" inputMode="numeric" maxLength={8} {...text("currentPostalCode")} /></Field>
+            <Field label="都道府県※" htmlFor="pp-cpref"><Input id="pp-cpref" maxLength={10} {...text("currentPrefecture")} /></Field>
+            <Field label="市区町村※" htmlFor="pp-ccity"><Input id="pp-ccity" maxLength={60} {...text("currentCity")} /></Field>
+            <Field label="町名・番地※" htmlFor="pp-cstreet"><Input id="pp-cstreet" maxLength={100} {...text("currentStreet")} /></Field>
             <Field label="建物名・部屋番号(任意)" htmlFor="pp-cbldg" className="sm:col-span-2"><Input id="pp-cbldg" maxLength={100} {...text("currentBuilding")} /></Field>
           </div>
         )}
@@ -140,33 +145,37 @@ export function PrivateProfilePanel() {
       <Section title="最寄駅・連絡先">
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="路線名(任意)" htmlFor="pp-line"><Input id="pp-line" maxLength={60} {...text("lineName")} /></Field>
-          <Field label="最寄駅" htmlFor="pp-station"><Input id="pp-station" maxLength={60} {...text("stationName")} /></Field>
-          <Field label="電話番号" htmlFor="pp-phone"><Input id="pp-phone" type="tel" inputMode="tel" maxLength={14} autoComplete="tel" {...text("phone")} /></Field>
-          <Field label="個人メールアドレス" htmlFor="pp-mail"><Input id="pp-mail" type="email" maxLength={254} autoComplete="email" {...text("email")} /></Field>
+          <Field label="最寄駅※" htmlFor="pp-station"><Input id="pp-station" maxLength={60} {...text("stationName")} /></Field>
+          <Field label="連絡用メールアドレス(任意・自己申告)" htmlFor="pp-mail" className="sm:col-span-2">
+            <Input id="pp-mail" type="email" maxLength={254} autoComplete="email" aria-describedby="pp-mail-note" {...text("email")} />
+            <p id="pp-mail-note" className="mt-1 text-xs text-muted-foreground" data-testid="pp-mail-note">
+              年末調整などの書類用の連絡先です。ログインやパスワード再設定に使う「認証用のメール」とは別で、ここを変えても認証用のメールは変わりません。
+            </p>
+          </Field>
         </div>
       </Section>
 
       <Section title="振込口座">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="金融機関コード(4桁)" htmlFor="pp-bcode"><Input id="pp-bcode" inputMode="numeric" maxLength={4} placeholder="0001" {...text("bankCode")} /></Field>
-          <Field label="金融機関名" htmlFor="pp-bname"><Input id="pp-bname" maxLength={60} {...text("bankName")} /></Field>
-          <Field label="支店コード(3桁)" htmlFor="pp-brcode"><Input id="pp-brcode" inputMode="numeric" maxLength={3} placeholder="001" {...text("branchCode")} /></Field>
-          <Field label="支店名" htmlFor="pp-brname"><Input id="pp-brname" maxLength={60} {...text("branchName")} /></Field>
-          <Field label="口座種別" htmlFor="pp-type">
+          <Field label="金融機関コード(4桁)※" htmlFor="pp-bcode"><Input id="pp-bcode" inputMode="numeric" maxLength={4} placeholder="0001" {...text("bankCode")} /></Field>
+          <Field label="金融機関名※" htmlFor="pp-bname"><Input id="pp-bname" maxLength={60} {...text("bankName")} /></Field>
+          <Field label="支店コード(3桁)※" htmlFor="pp-brcode"><Input id="pp-brcode" inputMode="numeric" maxLength={3} placeholder="001" {...text("branchCode")} /></Field>
+          <Field label="支店名※" htmlFor="pp-brname"><Input id="pp-brname" maxLength={60} {...text("branchName")} /></Field>
+          <Field label="口座種別※" htmlFor="pp-type">
             <select id="pp-type" className={selectCls} value={f.accountType} onChange={(e) => set({ accountType: e.target.value as Fields["accountType"] })}>
               <option value="">選択してください</option>
               <option value="ordinary">普通</option>
               <option value="checking">当座</option>
             </select>
           </Field>
-          <Field label={bank.configured ? "口座番号(変更する場合のみ入力)" : "口座番号(4〜8桁)"} htmlFor="pp-acct">
+          <Field label={bank.configured ? "口座番号※(変更する場合のみ入力)" : "口座番号(4〜8桁)※"} htmlFor="pp-acct">
             <Input
               id="pp-acct" inputMode="numeric" maxLength={8} autoComplete="off" spellCheck={false}
               placeholder={bank.configured ? `登録済み(末尾 ${bank.last4})` : ""}
               value={account} onChange={(e) => { setAccount(e.target.value); act.markUnsaved(); }}
             />
           </Field>
-          <Field label="口座名義(カナ・全角)" htmlFor="pp-holder" className="sm:col-span-2"><Input id="pp-holder" maxLength={60} {...text("accountHolderKana")} /></Field>
+          <Field label="口座名義(カナ・全角)※" htmlFor="pp-holder" className="sm:col-span-2"><Input id="pp-holder" maxLength={60} {...text("accountHolderKana")} /></Field>
         </div>
         <p className="mt-2 text-sm">
           {bank.configured ? <>口座番号: <span className="font-semibold tabular-nums">登録済み(末尾 {bank.last4})</span></> : <span className="text-warn-text">口座番号: 未登録</span>}

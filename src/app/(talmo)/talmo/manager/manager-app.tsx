@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
+import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardDay } from "./shift-views";
 import { AccountsPanel } from "../accounts-panel";
 
@@ -28,6 +29,7 @@ type Row = {
 type AttBoard = {
   rows: Row[];
   pendingCorrections: { id: string; employeeName: string; workDate: string; reason: string; proposedClockIn: string | null; proposedClockOut: string | null; proposedBreakMinutes: number | null }[];
+  pendingPunchReviews: { id: string; employeeName: string; workDate: string; type: string; occurredAt: string; reason: string; deviationMinutes: number | null }[];
   closes: { id: string; periodStart: string; periodEnd: string; closedAt: string }[];
   summary: { needsReview: number; noPunch: number; total: number };
 };
@@ -87,6 +89,7 @@ export function ManagerApp() {
             : []),
           { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
           { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
+          { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
           { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
         ]}
       />
@@ -202,7 +205,8 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   );
 }
 
-const ISSUE_LABEL: Record<string, string> = { clock_out_missing: "退勤の打刻漏れ", break_open: "休憩終了の打刻漏れ", no_punch: "打刻なし", pending_correction: "修正申請の確認待ち" };
+const ISSUE_LABEL: Record<string, string> = { clock_out_missing: "退勤の打刻漏れ", break_open: "休憩終了の打刻漏れ", no_punch: "打刻なし", pending_correction: "修正申請の確認待ち", punch_review: "打刻の確認待ち" };
+const PUNCH_TYPE_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "休憩開始", break_end: "休憩終了", clock_out: "退勤" };
 
 function useAttendance(storeId: string, period: { startDate: string; endDate: string }) {
   const [data, setData] = useState<AttBoard | null>(null);
@@ -259,9 +263,26 @@ function Corrections({ storeId, period }: { storeId: string; period: { startDate
     const r = await act.run(() => api("manager/corrections/decide", { method: "POST", body: { id, decision, note: notes[id] || undefined } }), decision === "approve" ? "承認しました" : "却下しました");
     if (r.ok) await load();
   }
+  async function confirmReview(id: string) {
+    const r = await act.run(() => api("manager/punch-reviews/confirm", { method: "POST", body: { id } }), "打刻を確認しました");
+    if (r.ok) await load();
+  }
   if (!data) return <p className="text-sm">読み込み中…</p>;
   return (
-    <Section title="修正申請の承認・却下">
+    <Section title="打刻の確認・修正申請の承認・却下">
+      <h3 className="text-sm font-semibold">打刻の確認(シフトから60分を超える・シフトがない打刻)</h3>
+      {data.pendingPunchReviews.length === 0 ? <p className="mb-3 text-sm text-muted-foreground">確認待ちの打刻はありません</p> : (
+        <ul className="mb-4 flex flex-col gap-3">
+          {data.pendingPunchReviews.map((p) => (
+            <li key={p.id} className="border-l-4 border-warn-field-border pl-3 text-sm" data-testid="punch-review">
+              <div className="flex justify-between gap-2"><span className="font-semibold">{p.employeeName} {dayLabel(p.workDate)} {PUNCH_TYPE_LABEL[p.type] ?? p.type} {hhmm(p.occurredAt)}</span><StateBadge kind="warn">確認待ち</StateBadge></div>
+              <p className="mt-1 text-xs">{p.reason === "no_shift" ? "公開シフトがない日の打刻です" : `公開シフトの時刻から${p.deviationMinutes ?? "?"}分ずれています`}。実際の時刻と違う場合は、本人に修正申請を依頼してください。</p>
+              <div className="mt-2"><Button size="sm" disabled={act.phase === "saving"} onClick={() => confirmReview(p.id)} aria-label={`${p.employeeName}の打刻を確認済みにする`}>この打刻でよい(確認済みにする)</Button></div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <h3 className="text-sm font-semibold">修正申請</h3>
       {data.pendingCorrections.length === 0 ? <p className="text-sm text-muted-foreground">確認待ちの申請はありません</p> : (
         <ul className="flex flex-col gap-3">
           {data.pendingCorrections.map((c) => (

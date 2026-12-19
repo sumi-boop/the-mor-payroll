@@ -94,8 +94,9 @@ describe("法人境界 詳細(ID指定)", () => {
   it("法人BのID(給与期間・シフト期間・申請・明細)を指定しても404/403で、存在を悟らせない", async () => {
     const { runA, runB } = await finalizeBothCompanies();
     const periodB = await shift.createPeriod(db, w.mgrB, { storeId: w.d.storeB.id, startDate: "2026-12-01", endDate: "2026-12-31" });
-    await workShift(w.empB, w.d.storeB.id, "2026-12-02", "09:00", "", { noOut: true });
-    const corrB = await att.submitCorrection(db, w.empB, { storeId: w.d.storeB.id, workDate: "2026-12-02", reason: "退勤押し忘れ", clockOut: "2026-12-02T18:00" });
+    // 12月の勤怠は上で締め済み(締め済みの日の出勤はQRでは打刻できない仕様)。締め期間の前日(11/30)の退勤漏れを修正申請の対象にする
+    await workShift(w.empB, w.d.storeB.id, "2026-11-30", "09:00", "", { noOut: true });
+    const corrB = await att.submitCorrection(db, w.empB, { storeId: w.d.storeB.id, workDate: "2026-11-30", reason: "退勤押し忘れ", clockOut: "2026-11-30T18:00" });
     const lineB = await admin.payrollRunLine.findFirstOrThrow({ where: { runId: runB.id } });
     const lineA = await admin.payrollRunLine.findFirstOrThrow({ where: { runId: runA.id, employeeId: w.d.emp1.id } });
 
@@ -355,13 +356,32 @@ describe("旧admin APIとTALMO APIの境界", () => {
     });
 
   it("旧APIの route.ts は全て requireApiAdmin で旧管理者だけに限定(認証系・TALMOを除く)", () => {
-    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`) && !/api\/(billing|stripe|health|internal)\//.test(f));
+    const routes = walk("src/app/api").filter((f) => f.endsWith("route.ts") && !f.includes(`${path.sep}auth${path.sep}`) && !f.includes(`${path.sep}talmo${path.sep}`) && !/api\/(billing|stripe|health|internal|punch-display)\//.test(f));
     expect(routes.length).toBeGreaterThanOrEqual(14);
     for (const f of routes) {
       const src = read(f);
       expect(src, `${f} が requireApiAdmin を呼ぶ`).toMatch(/await requireApiAdmin\(\)/);
       expect(src, `${f} がTALMOのActor/サービスを使わない`).not.toMatch(/lib\/talmo/);
     }
+  });
+
+  it("QR端末表示専用API(/api/punch-display)は旧管理者の認可・ログインCookie・法人ID入力を使わず、表示専用トークンだけでQRの発行に限る", () => {
+    const routes = walk("src/app/api/punch-display").filter((f) => f.endsWith("route.ts"));
+    expect(routes.map((f) => f.split(path.sep).join("/"))).toEqual(["src/app/api/punch-display/qr/route.ts"]);
+    for (const f of routes) {
+      const src = read(f);
+      expect(src, f).not.toContain("requireApiAdmin");
+      expect(src, f).not.toMatch(/verifySession|getSession|cookies\(|loadActor|withActor\(/); // ログイン(Cookie)の資格を使わない
+      expect(src, f).not.toMatch(/searchParams\.get\(["']companyId["']\)|body\??\.companyId|data\.companyId/); // 法人はトークンからDBで決める
+      expect(src, f).toContain("issueDeviceQr(prisma, body.data.token)"); // 表示専用トークンだけを受け、QRの発行以外の処理はしない
+      expect(src, f).toContain("guardPublic(");
+      expect(src, f).toContain("limitBy(");
+      expect(src, f).not.toMatch(/prisma\.(employee|user|auditLog|company|store|timeEvent)\b/); // 業務表へ直接触れない
+    }
+    // この入口は公開パスとして proxy に明示されている(他の /api/talmo を公開にしていない)
+    const proxy = read("src/proxy.ts");
+    expect(proxy).toContain('"/api/punch-display"');
+    expect(proxy).not.toMatch(/PUBLIC_PATHS = \[[^\]]*"\/(talmo|api\/talmo)/);
   });
 
   it("課金・Webhook・ヘルスのAPIは旧管理者の認可を使わない(課金は給与担当のActor、Webhookは署名、ヘルスは非機密)", () => {

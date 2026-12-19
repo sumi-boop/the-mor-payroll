@@ -66,10 +66,12 @@ export const PROFILE_FIELDS = {
 };
 
 /** 本人の保存リクエスト。strict なので、マイナンバー等の未知のキーは保存されず400になる。法人ID・従業員IDはそもそも受け取らない */
-export const saveProfileInput = z.strictObject({ ...PROFILE_FIELDS, expectedVersion: z.number().int().min(0).max(1_000_000) });
+// 電話番号は業務で使わないため、本人の入力欄から外した。旧データ・旧APIとの互換のため、送られてきたときだけ検証して保存する。
+// 送られなかった(phone なし)ときは、保存済みの電話番号をそのまま残す(他の項目の保存で消さない)
+export const saveProfileInput = z.strictObject({ ...PROFILE_FIELDS, phone: phone.optional(), expectedVersion: z.number().int().min(0).max(1_000_000) });
 export type SaveProfileInput = z.infer<typeof saveProfileInput>;
 
-export type ProfilePayload = Omit<SaveProfileInput, "expectedVersion">;
+export type ProfilePayload = Omit<SaveProfileInput, "expectedVersion" | "phone"> & { phone: string };
 export type ProfileView = Omit<ProfilePayload, "accountNumber"> & { bankAccountLast4: string; bankAccountConfigured: boolean };
 
 export const EMPTY_PROFILE: ProfilePayload = {
@@ -87,15 +89,20 @@ export function normalizeStored(raw: unknown): ProfilePayload {
   return out as ProfilePayload;
 }
 
-/** 入力完了状況のbitset。1=本人情報 2=住所 4=最寄駅 8=連絡先 16=振込口座 */
+/**
+ * 入力完了状況のbitset。1=本人情報 2=住所 4=最寄駅 8=(旧)連絡先 16=振込口座。
+ * 登録完了に必要なのは 1・2・4・16。8(旧「電話・メール」)は、電話番号を使わなくなったため必須から外した
+ * (個人メールは任意の自己申告。入力があれば参考として立てるだけ)。保存済みの旧データは bit 8 の有無にかかわらず、必須の4つだけで判定する。
+ */
 export const COMPLETENESS_BITS = [
-  { bit: 1, label: "氏名・カナ・生年月日" },
-  { bit: 2, label: "住所" },
-  { bit: 4, label: "最寄駅" },
-  { bit: 8, label: "電話・メール" },
-  { bit: 16, label: "振込口座" },
+  { bit: 1, key: "identity", label: "氏名・カナ・生年月日" },
+  { bit: 2, key: "address", label: "住所" },
+  { bit: 4, key: "station", label: "最寄駅" },
+  { bit: 16, key: "bank", label: "振込口座" },
 ] as const;
-export const COMPLETE_ALL = 31;
+export const COMPLETE_ALL = 1 | 2 | 4 | 16;
+/** 保存済みの完了状況(旧データ含む)が「すべて登録済み」か */
+export const isComplete = (completeness: number) => (completeness & COMPLETE_ALL) === COMPLETE_ALL;
 
 const filled = (...v: string[]) => v.every((x) => x.length > 0);
 
@@ -150,7 +157,7 @@ export function completenessOf(p: ProfilePayload): number {
   const current = p.currentSameAsResident || filled(p.currentPostalCode, p.currentPrefecture, p.currentCity, p.currentStreet);
   if (resident && current) bits |= 2;
   if (filled(p.stationName)) bits |= 4;
-  if (filled(p.phone, p.email)) bits |= 8;
+  if (filled(p.email)) bits |= 8; // 参考(必須ではない)
   if (hasCompleteBank(p)) bits |= 16;
   return bits;
 }

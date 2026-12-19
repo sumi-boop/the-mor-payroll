@@ -1,12 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
+import * as Tabs from "@radix-ui/react-tabs";
+import { CalendarDays, ChevronLeft, ChevronRight, Ellipsis, House, QrCode } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { PrivateProfilePanel } from "./private-profile-panel";
 import { ShiftCalendar } from "./shift-calendar";
-import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, eachDay, hhmm, selectCls, textareaCls, todayJst, useAction, yen } from "../kit";
+import { EmployeeHome } from "./employee-home";
+import { PreferencePanel } from "./preference-panel";
+import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, selectCls, textareaCls, todayJst, useAction, yen } from "../kit";
 
 type PunchStateRes = {
   state: "off" | "working" | "break";
@@ -15,48 +21,227 @@ type PunchStateRes = {
   stores: { id: string; name: string; kind: string }[];
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
-type Period = {
-  id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null;
-  preferences: { date: string; kind: string; startTime: string | null; endTime: string | null }[];
-};
 type Correction = { id: string; workDate: string; reason: string; status: string; decisionNote: string | null };
 type Payslip = { id: string; targetMonth: string; version: number; payDate: string; totalPayment: number; totalDeduction: number; netPayment: number };
 
 const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "休憩開始", break_end: "休憩終了", clock_out: "退勤" };
 const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中" } as const;
-const newKey = () => crypto.randomUUID().replace(/-/g, "");
 
-const TAB_KEYS = ["punch", "prefs", "shifts", "fix", "slips", "private"];
+/** 画面の種類。home=既定。more=スマホの「その他」メニュー(PCでは使わない) */
+const TAB_KEYS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private", "more"];
+/** スマホの「その他」の下に置く画面 */
+const MORE_ITEMS = [
+  { value: "prefs", label: "希望提出", hint: "出勤したい日・休みたい日を出します" },
+  { value: "fix", label: "修正申請", hint: "打刻の漏れや間違いを申し出ます" },
+  { value: "slips", label: "給与明細", hint: "確定した明細を見ます" },
+  { value: "private", label: "個人情報・振込口座", hint: "住所・連絡先・口座を登録します" },
+] as const;
+const TITLES: Record<string, string> = {
+  home: "ホーム", punch: "打刻", prefs: "希望提出", shifts: "シフト", fix: "修正申請", slips: "給与明細", private: "個人情報・振込口座", more: "その他",
+};
+/** PCの上部タブの並び(ホームを先頭に、従来の並びを維持) */
+const DESKTOP_TABS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private"];
+/** スマホの下部ナビ */
+const BOTTOM_NAV = [
+  { value: "home", label: "ホーム", Icon: House },
+  { value: "shifts", label: "シフト", Icon: CalendarDays },
+  { value: "punch", label: "打刻", Icon: QrCode },
+  { value: "more", label: "その他", Icon: Ellipsis },
+] as const;
 
-/** defaultTab: お知らせのリンク(?tab=...)から開く画面。未知の値は無視する */
+const MOBILE_QUERY = "(max-width: 767px)";
+function subscribeMobile(cb: () => void) {
+  const m = window.matchMedia(MOBILE_QUERY);
+  m.addEventListener("change", cb);
+  return () => m.removeEventListener("change", cb);
+}
+/** サーバー描画ではPC表示。ブラウザーで画面幅を見て切り替える */
+function useIsMobile() {
+  return useSyncExternalStore(subscribeMobile, () => window.matchMedia(MOBILE_QUERY).matches, () => false);
+}
+function subscribeOnline(cb: () => void) {
+  window.addEventListener("online", cb);
+  window.addEventListener("offline", cb);
+  return () => { window.removeEventListener("online", cb); window.removeEventListener("offline", cb); };
+}
+function useOnline() {
+  return useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
+}
+
+/** defaultTab: お知らせのリンク(?tab=...)から開く画面。未知の値は無視してホームを開く */
 export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
+  const [tab, setTab] = useState(defaultTab && TAB_KEYS.includes(defaultTab) ? defaultTab : "home");
+  const pendingFocus = useRef<string | null>(null);
+  const mobile = useIsMobile();
+  const online = useOnline();
+  const current = !mobile && tab === "more" ? "home" : tab;
+
+  const go = useCallback((next: string, focusId?: string) => {
+    pendingFocus.current = focusId ?? null;
+    setTab(next);
+    // URL(?tab=)を画面に合わせる。再読み込み・共有・お知らせのリンクと同じ形のまま
+    const url = new URL(window.location.href);
+    if (next === "home") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", next);
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}`);
+    if (!focusId) window.scrollTo({ top: 0 });
+  }, []);
+
+  // ホームの未登録項目から開いたときは、その入力欄へ移動する(画面の読み込み後に見つかるまで少し待つ)
+  useEffect(() => {
+    if (!pendingFocus.current) return;
+    let tries = 0;
+    const timer = setInterval(() => {
+      const el = pendingFocus.current ? document.getElementById(pendingFocus.current) : null;
+      if (el) {
+        el.scrollIntoView({ block: "center" });
+        el.focus({ preventScroll: true });
+        pendingFocus.current = null;
+        clearInterval(timer);
+      } else if (++tries > 40) {
+        pendingFocus.current = null;
+        clearInterval(timer);
+      }
+    }, 100);
+    return () => clearInterval(timer);
+  }, [tab]);
+
+  const contents: Record<string, React.ReactNode> = {
+    home: <EmployeeHome go={go} />,
+    punch: <PunchPanel />,
+    prefs: <PreferencePanel />,
+    shifts: <ShiftCalendar />,
+    fix: <CorrectionPanel />,
+    slips: <PayslipPanel />,
+    private: <PrivateProfilePanel />,
+    more: <MorePanel go={go} />,
+  };
+  const inMore = MORE_ITEMS.some((m) => m.value === current);
+  const activeNav = inMore ? "more" : current;
+
   return (
-    <TabShell
-      defaultValue={defaultTab && TAB_KEYS.includes(defaultTab) ? defaultTab : undefined}
-      tabs={[
-        { value: "punch", label: "打刻", content: <PunchPanel /> },
-        { value: "prefs", label: "希望提出", content: <PreferencePanel /> },
-        { value: "shifts", label: "シフト", content: <ShiftCalendar /> },
-        { value: "fix", label: "修正申請", content: <CorrectionPanel /> },
-        { value: "slips", label: "給与明細", content: <PayslipPanel /> },
-        { value: "private", label: "個人情報・振込口座", content: <PrivateProfilePanel /> },
-      ]}
-    />
+    <Tabs.Root value={current} onValueChange={(v) => go(v)} className={cn("flex flex-col gap-4", mobile && "pb-24")}>
+      {!online && (
+        <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
+          オフラインです。打刻や保存はできません。電波の良い場所で開き直してください。
+        </p>
+      )}
+      {!mobile && (
+        <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-border">
+          {DESKTOP_TABS.map((v) => (
+            <Tabs.Trigger
+              key={v}
+              value={v}
+              className="-mb-px min-h-10 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {TITLES[v]}
+            </Tabs.Trigger>
+          ))}
+        </Tabs.List>
+      )}
+      {mobile && inMore && (
+        <div>
+          <Button type="button" variant="outline" size="sm" className="min-h-10" onClick={() => go("more")}>
+            <ChevronLeft className="size-4" aria-hidden="true" />
+            その他に戻る
+          </Button>
+        </div>
+      )}
+      {Object.entries(contents).map(([v, node]) => (
+        <Tabs.Content
+          key={v}
+          value={v}
+          {...(mobile ? { "aria-labelledby": undefined, "aria-label": TITLES[v] } : {})}
+          className="flex flex-col gap-3 focus-visible:outline-none"
+        >
+          {node}
+        </Tabs.Content>
+      ))}
+      {mobile && (
+        <nav
+          aria-label="メインメニュー"
+          className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-card pb-[env(safe-area-inset-bottom)]"
+        >
+          <ul className="mx-auto grid max-w-md grid-cols-4">
+            {BOTTOM_NAV.map(({ value, label, Icon }) => (
+              <li key={value}>
+                <button
+                  type="button"
+                  aria-current={activeNav === value ? "page" : undefined}
+                  data-testid={`bottom-nav-${value}`}
+                  onClick={() => go(value)}
+                  className={cn(
+                    "flex min-h-16 w-full flex-col items-center justify-center gap-1 border-t-2 px-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    activeNav === value ? "border-primary font-bold text-primary" : "border-transparent text-muted-foreground"
+                  )}
+                >
+                  <Icon className="size-6" aria-hidden="true" />
+                  {label}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )}
+    </Tabs.Root>
+  );
+}
+
+/** スマホの「その他」: 使用頻度の低い画面への入口と、お知らせ・セキュリティ設定 */
+function MorePanel({ go }: { go: (tab: string) => void }) {
+  const row = "flex min-h-14 w-full items-center justify-between gap-3 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  return (
+    <div className="flex flex-col gap-4">
+      <h2 className="text-lg font-bold text-primary">その他</h2>
+      <ul className="divide-y divide-border rounded-lg border border-border">
+        {MORE_ITEMS.map((m) => (
+          <li key={m.value}>
+            <button type="button" className={row} data-testid={`more-${m.value}`} onClick={() => go(m.value)}>
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold">{m.label}</span>
+                <span className="block text-xs text-muted-foreground">{m.hint}</span>
+              </span>
+              <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <ul className="divide-y divide-border rounded-lg border border-border">
+        <li><Link href="/talmo/notifications" className={row}><span className="text-sm font-semibold">お知らせ</span><ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" /></Link></li>
+        <li><Link href="/account/two-factor" className={row}><span className="text-sm font-semibold">セキュリティ設定</span><ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" /></Link></li>
+      </ul>
+      <AddToHomeGuide />
+    </div>
+  );
+}
+
+const noSubscribe = () => () => {};
+
+/** iPhoneのSafariで、ホーム画面にアプリのように置く手順(すでにホーム画面から開いているときは出さない) */
+function AddToHomeGuide() {
+  const standalone = useSyncExternalStore(
+    noSubscribe,
+    () => window.matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true,
+    () => true
+  );
+  if (standalone) return null;
+  return (
+    <section className="rounded-lg border border-border p-4 text-sm" aria-labelledby="a2hs-title" data-testid="add-to-home-guide">
+      <h3 id="a2hs-title" className="mb-2 text-base font-bold text-primary">ホーム画面に追加する</h3>
+      <p>iPhoneでは、Safariで開いて、共有ボタンから「ホーム画面に追加」を選びます。アイコンから、アプリのようにすぐ開けます。</p>
+      <p className="mt-2 text-muted-foreground">Androidなどは、ブラウザーのメニューから「ホーム画面に追加」を選びます。追加しなくても、ブラウザーでそのまま使えます。</p>
+    </section>
   );
 }
 
 function PunchPanel() {
   const [st, setSt] = useState<PunchStateRes | null>(null);
-  const [storeId, setStoreId] = useState("");
   const act = useAction();
-  // 同じ操作の再送には同じキーを使い、サーバー側で二重登録を防ぐ。成功・確定的な失敗でキーを更新する
-  const keys = useRef<Record<string, string>>({});
 
   const load = useCallback(async () => {
     const r = await api<PunchStateRes>("employee/punch");
     if (r.ok) {
       setSt(r.data);
-      setStoreId((cur) => cur || r.data.stores[0]?.id || "");
     } else {
       act.setPhase("error");
       act.setMessage(`失敗: ${r.error}`);
@@ -68,13 +253,6 @@ function PunchPanel() {
     void load();
   }, [load]);
 
-  async function punch(type: string) {
-    const requestKey = (keys.current[type] ??= newKey());
-    const r = await act.run(() => api<{ duplicate: boolean }>("employee/punch", { method: "POST", body: { type, requestKey, storeId: type === "clock_in" ? storeId : undefined } }), `${PUNCH_LABEL[type]}を記録しました`);
-    if (r.ok || r.status !== 0) delete keys.current[type]; // 通信失敗(status 0)のときだけ同じキーで再送
-    await load();
-  }
-
   return (
     <Section title="打刻">
       {!st ? (
@@ -84,29 +262,13 @@ function PunchPanel() {
           <p className="flex items-center gap-2 text-lg font-semibold" data-testid="punch-state">
             現在の状態: <StateBadge kind={st.state === "off" ? "info" : st.state === "working" ? "ok" : "warn"}>{STATE_LABEL[st.state]}</StateBadge>
           </p>
-          {st.state === "off" && st.stores.length > 1 && (
-            <Field label="勤務する店舗(応援勤務はここで選択)" htmlFor="punch-store">
-              <select id="punch-store" className={selectCls} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
-                {st.stores.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name}{s.kind === "support" ? "(応援)" : ""}</option>
-                ))}
-              </select>
-            </Field>
-          )}
-          <div className="grid grid-cols-2 gap-2">
-            {(["clock_in", "break_start", "break_end", "clock_out"] as const).map((t) => (
-              <Button
-                key={t}
-                size="lg"
-                className="h-14 text-base"
-                variant={t === "clock_out" ? "destructive" : "default"}
-                disabled={!st.allowed.includes(t) || act.phase === "saving"}
-                onClick={() => punch(t)}
-              >
-                {PUNCH_LABEL[t]}
-              </Button>
-            ))}
-          </div>
+          <Alert data-testid="punch-qr-guide">
+            <AlertDescription>
+              打刻は、店舗の画面に表示されたQRコードを<strong>スマートフォンの標準カメラ</strong>で読み取って行います。
+              読み取ると本人の確認画面が開き、出勤・休憩・退勤を選んで確定できます(応援勤務の店舗も、その店舗のQRを読み取ります)。
+              QRが読み取れない・打刻を忘れたときは、「修正申請」から申告してください。
+            </AlertDescription>
+          </Alert>
           <StatusLine phase={act.phase} message={act.message} />
           <div>
             <h3 className="mb-1 text-sm font-semibold">直近の打刻</h3>
@@ -125,105 +287,6 @@ function PunchPanel() {
           </div>
         </div>
       )}
-    </Section>
-  );
-}
-
-type Draft = Record<string, { kind: "" | "work" | "off"; startTime: string; endTime: string }>;
-
-function PreferencePanel() {
-  const [periods, setPeriods] = useState<Period[] | null>(null);
-  const [periodId, setPeriodId] = useState("");
-  const [draft, setDraft] = useState<Draft>({});
-  const act = useAction();
-
-  const load = useCallback(async () => {
-    const r = await api<Period[]>("employee/periods");
-    if (r.ok) {
-      setPeriods(r.data);
-      setPeriodId((cur) => cur || r.data.find((p) => p.status === "draft")?.id || r.data[0]?.id || "");
-    }
-  }, []);
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
-  }, [load]);
-
-  const period = periods?.find((p) => p.id === periodId);
-  useEffect(() => {
-    if (!period) return;
-    const d: Draft = {};
-    for (const p of period.preferences) d[p.date] = { kind: p.kind as "work" | "off", startTime: p.startTime ?? "10:00", endTime: p.endTime ?? "18:00" };
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setDraft(d);
-  }, [period]);
-
-  function update(date: string, patch: Partial<Draft[string]>) {
-    setDraft((cur) => {
-      const base: Draft[string] = cur[date] ?? { kind: "", startTime: "10:00", endTime: "18:00" };
-      return { ...cur, [date]: { ...base, ...patch } };
-    });
-    act.markUnsaved();
-  }
-
-  async function submit() {
-    if (!period) return;
-    const items = Object.entries(draft)
-      .filter(([, v]) => v.kind)
-      .map(([date, v]) => (v.kind === "work" ? { date, kind: v.kind, startTime: v.startTime, endTime: v.endTime } : { date, kind: v.kind }));
-    if (items.length === 0) {
-      act.setPhase("error");
-      act.setMessage("失敗: 提出する日がありません。勤務希望か休み希望を選んでください");
-      return;
-    }
-    const r = await act.run(() => api("employee/preferences", { method: "POST", body: { periodId: period.id, items } }), `${items.length}日分を提出しました(保存済み)`);
-    if (r.ok) await load();
-  }
-
-  if (!periods) return <Section title="希望シフトの提出"><p className="text-sm">読み込み中…</p></Section>;
-  if (periods.length === 0) return <Section title="希望シフトの提出"><p className="text-sm text-muted-foreground">提出できるシフト期間がありません。店長が期間を作成するまでお待ちください。</p></Section>;
-  const locked = period?.status === "published";
-  return (
-    <Section title="希望シフトの提出">
-      <Field label="対象期間" htmlFor="pref-period">
-        <select id="pref-period" className={selectCls} value={periodId} onChange={(e) => setPeriodId(e.target.value)}>
-          {periods.map((p) => (
-            <option key={p.id} value={p.id}>{p.storeName} {p.startDate}〜{p.endDate}({p.status === "published" ? "公開済み" : "受付中"})</option>
-          ))}
-        </select>
-      </Field>
-      {period?.submitDeadline && !locked && <p className="mt-2 text-sm">提出締切: <span className="font-semibold">{new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}</span></p>}
-      {locked && <Alert variant="warn" className="mt-2"><AlertDescription>公開済みのため、希望の変更はできません。変更は店長へ連絡してください。</AlertDescription></Alert>}
-      {period && (
-        <ul className="mt-3 flex flex-col gap-2">
-          {eachDay(period.startDate, period.endDate).map((date) => {
-            const v = draft[date] ?? { kind: "", startTime: "10:00", endTime: "18:00" };
-            return (
-              <li key={date} className="rounded-md border border-border p-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="w-20 shrink-0 text-sm font-semibold">{dayLabel(date)}</span>
-                  <select aria-label={`${dayLabel(date)}の希望`} className={`${selectCls} w-32`} disabled={locked} value={v.kind} onChange={(e) => update(date, { kind: e.target.value as Draft[string]["kind"] })}>
-                    <option value="">未入力</option>
-                    <option value="work">勤務希望</option>
-                    <option value="off">休み希望</option>
-                  </select>
-                  {v.kind === "work" && (
-                    <>
-                      <Input aria-label={`${dayLabel(date)}の開始時刻`} type="time" className="w-28" disabled={locked} value={v.startTime} onChange={(e) => update(date, { startTime: e.target.value })} />
-                      <span aria-hidden="true">〜</span>
-                      <Input aria-label={`${dayLabel(date)}の終了時刻`} type="time" className="w-28" disabled={locked} value={v.endTime} onChange={(e) => update(date, { endTime: e.target.value })} />
-                    </>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <div className="sticky bottom-0 mt-3 bg-card pb-1 pt-2">
-        <Button className="h-12 w-full" disabled={locked || act.phase === "saving"} onClick={submit}>提出する</Button>
-        <StatusLine phase={act.phase} message={act.message} />
-      </div>
     </Section>
   );
 }
@@ -306,12 +369,15 @@ function CorrectionPanel() {
 
 function PayslipPanel() {
   const [slips, setSlips] = useState<Payslip[] | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   useEffect(() => {
-    void api<Payslip[]>("employee/payslips").then((r) => r.ok && setSlips(r.data));
+    void api<Payslip[]>("employee/payslips").then((r) => (r.ok ? setSlips(r.data) : setListError(r.error)));
   }, []);
   return (
     <Section title="給与明細(確定済みのみ)">
-      {!slips ? <p className="text-sm">読み込み中…</p> : slips.length === 0 ? (
+      {pdfError && <p role="alert" className="mb-2 text-sm text-error-text">{pdfError}</p>}
+      {!slips ? <p className="text-sm" role={listError ? "alert" : undefined}>{listError ? `読み込めませんでした: ${listError}` : "読み込み中…"}</p> : slips.length === 0 ? (
         <p className="text-sm text-muted-foreground">確定済みの明細はまだありません</p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -326,9 +392,21 @@ function PayslipPanel() {
                 <div><dt className="text-muted-foreground">控除</dt><dd className="tabular-nums">{yen(s.totalDeduction)}</dd></div>
                 <div><dt className="text-muted-foreground">差引支給</dt><dd className="font-bold tabular-nums">{yen(s.netPayment)}</dd></div>
               </dl>
-              <Button asChild variant="outline" size="sm" className="mt-2">
-                <a href={`/api/talmo/employee/payslip-pdf?id=${encodeURIComponent(s.id)}`}>PDFを開く</a>
+              {/* リンク(GET遷移)では追加の本人確認ができないため、step-up対応のダウンロードを使う */}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                onClick={async () => {
+                  setPdfError(null);
+                  const r = await downloadWithStepUp(`employee/payslip-pdf?id=${encodeURIComponent(s.id)}`, "payslip.pdf");
+                  if (!r.ok) setPdfError(r.error);
+                }}
+              >
+                PDFをダウンロード
               </Button>
+
             </li>
           ))}
         </ul>

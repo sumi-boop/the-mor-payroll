@@ -9,7 +9,7 @@ import { type Actor, type Db, HttpError, requireRole, scoped } from "../authz";
 import { checkRateLimit } from "../rateLimit";
 import { tenantDb } from "../tenant";
 import { newToken } from "@/lib/auth/secretToken";
-import { createInvitationDb, issuePasswordResetDb, revokeInvitationDb, revokePasswordResetDb } from "@/lib/auth/accountDb";
+import { createInvitationDb, issuePasswordResetDb, requestOwnPasswordResetDb, revokeInvitationDb, revokePasswordResetDb } from "@/lib/auth/accountDb";
 import { invitationEmail, passwordResetEmail } from "@/lib/notify/messages";
 import { canEmailSecretLinks, publicBaseUrl } from "@/lib/notify/config";
 import { normalizeEmail, sealContactEmail, sealSecretLink } from "@/lib/notify/secretMail";
@@ -246,6 +246,41 @@ async function issuePasswordResetImpl(db: Db, actor: Actor, input: { userId: str
   };
 }
 
+export type OwnResetOutcome = "queued" | "no_contact" | "rate_limited" | "mail_unavailable" | "admin_link_active";
+
+/**
+ * 個人ページの「パスワード変更」: ログイン本人の認証用連絡先(user_contacts)へ、既存のワンタイム・30分期限の再設定リンクを送る。
+ * 宛先・ログインIDは入力に取らない(本人はセッションから決まり、宛先はDBの user_contacts)。応答は結果の種類を区別して返す:
+ *   queued = メールの送信キューに受け付けた(送信完了ではない) / mail_unavailable = このサーバーはメールにリンクを載せられない構成(何も作らない) / ほか
+ */
+async function requestOwnPasswordResetImpl(db: Db, actor: Actor): Promise<{ outcome: OwnResetOutcome; message: string; expiresInMinutes?: number }> {
+  requireRole(actor, "employee", "manager", "payroll"); // API(account/password-reset-request)の許可ロールと一致。本人はセッション(DB側のコンテキスト)で決まる
+  if (!canEmailSecretLinks()) {
+    return { outcome: "mail_unavailable", message: "メールの送信設定が未完了のため、いまはメールでの再設定は使えません。管理者に再設定リンクの発行を依頼してください。" };
+  }
+  const base = publicBaseUrl();
+  if (!base) return { outcome: "mail_unavailable", message: "メールの送信設定が未完了のため、いまはメールでの再設定は使えません。管理者に再設定リンクの発行を依頼してください。" };
+  const { token, hash } = newToken();
+  const id = randomUUID();
+  const tpl = passwordResetEmail();
+  const sealed = sealSecretLink(`${base}${resetLinkPath(token)}`, "password_reset", id);
+  const code = await requestOwnPasswordResetDb(db, { id, tokenHash: hash, now: new Date(), subject: tpl.subject, body: tpl.body, cipher: sealed.encrypted, cipherKeyVersion: sealed.keyVersion });
+  switch (code) {
+    case "ok_mail":
+      return { outcome: "queued", expiresInMinutes: 30, message: "登録済みの認証用メールアドレスへ、再設定のご案内を送る準備ができました(送信の受付です。届くまで数分かかることがあります)。リンクは30分間・1回だけ使えます。" };
+    case "no_contact":
+      return { outcome: "no_contact", message: "認証用のメールアドレスが登録されていないため、メールでは再設定できません。管理者に再設定リンクの発行を依頼してください。" };
+    case "rate_limited":
+      return { outcome: "rate_limited", message: "再設定の依頼が多すぎます。1時間ほど待ってからお試しください。" };
+    case "admin_link_active":
+      return { outcome: "admin_link_active", message: "管理者が発行した再設定リンクがまだ有効です。そちらを使うか、期限(30分)が切れてからお試しください。" };
+    case "inactive":
+      throw new HttpError(403, "このアカウントは利用できません");
+    default:
+      throw new HttpError(403, "この操作を行う権限がありません");
+  }
+}
+
 async function revokePasswordResetImpl(db: Db, actor: Actor, input: { userId: string }) {
   requireIssuer(actor);
   const r = await revokePasswordResetDb(db, input.userId, new Date());
@@ -262,3 +297,4 @@ export const revokeInvitation = scoped(revokeInvitationImpl);
 export const listAccounts = scoped(listAccountsImpl);
 export const issuePasswordReset = scoped(issuePasswordResetImpl);
 export const revokePasswordReset = scoped(revokePasswordResetImpl);
+export const requestOwnPasswordReset = scoped(requestOwnPasswordResetImpl);

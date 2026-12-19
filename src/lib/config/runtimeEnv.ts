@@ -112,6 +112,14 @@ export function validateRuntimeEnv(env: NodeJS.ProcessEnv, opts: ValidateOptions
   if (!sch) err("scheduler_unprotected", "TALMO_SCHEDULER_SECRET が未設定です(定時実行を署名で保護できません)");
   else if (sch.length < 32 || weakString(sch, 12)) err("scheduler_secret_weak", "TALMO_SCHEDULER_SECRET が短い・単純な値です(32文字以上のランダムな値にしてください)");
 
+  // --- QR打刻の署名鍵(専用。他の鍵と別の値) ---
+  const qr = env.TALMO_PUNCH_QR_SECRET;
+  if (!qr || !qr.trim()) err("punch_qr_secret_missing", "TALMO_PUNCH_QR_SECRET が未設定です(QR打刻のQRを署名できません)");
+  else if (qr.length < 32 || weakString(qr, 12)) err("punch_qr_secret_weak", "TALMO_PUNCH_QR_SECRET が短い・単純・見本らしい値です(32文字以上のランダムな値にしてください)");
+  else if ([ss, env.TALMO_SCHEDULER_SECRET?.trim(), totpRaw, piiRaw].some((other) => other !== undefined && other === qr)) {
+    err("punch_qr_secret_reused", "TALMO_PUNCH_QR_SECRET が他の鍵(SESSION_SECRET・定時実行・暗号鍵)と同じ値です(用途ごとに別の値にしてください)");
+  }
+
   // --- DB ---
   const app = describeUrl(env.APP_DATABASE_URL);
   if (!env.APP_DATABASE_URL) err("app_db_url_missing", "APP_DATABASE_URL が未設定です(アプリ通常ロール talmo_app の接続先)");

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { verifyPartialSession } from "@/lib/auth/dal";
@@ -19,7 +20,15 @@ export default async function TwoFactorSettingsPage() {
       <header className="border-b border-border bg-card">
         <div className="mx-auto flex max-w-xl items-center justify-between px-4 py-3">
           <div>
-            <span className="text-lg font-bold tracking-wide text-primary">TALMO</span>
+            {/* 左上のTALMOは、その役割のホーム(従業員=個人ページ、店長=店長メニュー、給与担当=給与メニュー)へ戻る入口 */}
+            <Link
+              href={homePathFor(v.session.role)}
+              data-testid="account-home-link"
+              aria-label="TALMO(ホームへ戻る)"
+              className="rounded text-lg font-bold tracking-wide text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              TALMO
+            </Link>
             <span className="ml-2 text-xs text-muted-foreground">セキュリティ設定</span>
           </div>
           <LogoutButton />

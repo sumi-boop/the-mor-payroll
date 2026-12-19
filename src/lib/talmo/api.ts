@@ -9,6 +9,7 @@ import * as shift from "./services/shift";
 import * as staffing from "./services/staffing";
 import * as visibility from "./services/shiftVisibility";
 import * as punch from "./services/punch";
+import * as display from "./services/punchDisplay";
 import * as att from "./services/attendance";
 import * as pay from "./services/payroll";
 import * as out from "./services/outputs";
@@ -31,6 +32,10 @@ type Route = {
   detailedErrors?: boolean;
   /** 高感度操作: 直近の第二要素の確認(step-up。セッションの stepUpAt が有効時間内)を要求する。HTTPの入口(route.ts)で強制する */
   stepUp?: boolean;
+  /** 「端末保持」から復旧したセッション(trustedDeviceId つき)のときだけ step-up を要求する。通常のログインのセッションには要求しない */
+  stepUpWhenRestored?: boolean;
+  /** 本人の2FAが有効なときだけ step-up を要求する(2FA未設定の従業員は、確認に使う認証アプリが無いので要求しない) */
+  stepUpWhen2fa?: boolean;
   handler: (ctx: Ctx, input: never) => Promise<ApiResult | unknown> };
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -59,12 +64,37 @@ function sensitive<S extends z.ZodType>(
   return { ...route(roles, schema, handler), limit, detailedErrors: true };
 }
 
+/** 利用者ごとの1分あたりの上限つきの通常ルート(打刻のQR確認・確定、表示の開始・停止) */
+function limited<S extends z.ZodType>(
+  roles: TalmoRole[],
+  schema: S | null,
+  limit: number,
+  handler: (ctx: Ctx, input: z.infer<S>) => Promise<unknown>
+): Route {
+  return { ...route(roles, schema, handler), limit };
+}
+
 /** 高感度操作の印(給与確定・口座を含むCSV・他人のパスワード再設定リンクの発行)。 */
 const stepUp = (r: Route): Route => ({ ...r, stepUp: true });
 
-/** この操作に step-up が必要か(HTTPの入口が、セッションの step-up を確認するために使う) */
-export function requiresStepUp(method: string, path: string): boolean {
-  return ROUTES[`${method} ${path}`]?.stepUp === true;
+/** 復旧セッション(端末保持から作り直したセッション)でだけ step-up を必須にする印(給与明細・本人情報・振込口座の読取と更新) */
+const stepUpIfRestored = (r: Route): Route => ({ ...r, stepUpWhenRestored: true });
+
+/** 本人の2FAが有効なときだけ step-up を必須にする印(本人宛てのパスワード再設定メールの申請) */
+const stepUpIf2fa = (r: Route): Route => ({ ...r, stepUpWhen2fa: true });
+
+/** この操作が「2FAが有効な利用者にだけ」step-up を要求するか(HTTPの入口が、本人の2FA状態と合わせて判定する) */
+export function requiresStepUpWhen2fa(method: string, path: string): boolean {
+  return ROUTES[`${method} ${path}`]?.stepUpWhen2fa === true;
+}
+
+/**
+ * この操作に step-up が必要か(HTTPの入口が、セッションの step-up を確認するために使う)。
+ * restored: セッションが端末保持からの復旧によるものか。復旧セッションだけ、stepUpIfRestored の操作でも必要になる。
+ */
+export function requiresStepUp(method: string, path: string, restored = false): boolean {
+  const r = ROUTES[`${method} ${path}`];
+  return r?.stepUp === true || (restored && r?.stepUpWhenRestored === true);
 }
 
 const q = (ctx: Ctx, key: string) => ctx.query.get(key) ?? "";
@@ -95,22 +125,40 @@ export const ROUTES: Record<string, Route> = {
     visibility.getTeamShifts(db, actor, { from: query.get("from") ?? "", to: query.get("to") ?? "", storeId: query.get("storeId") ?? undefined })
   ),
   "GET employee/punch": route(["employee", "manager"], null, ({ db, actor }) => punch.getPunchState(db, actor)),
-  "POST employee/punch": route(
+  // QRを使わない直接打刻は停止(サーバー側で常に拒否。DBも表示セッションのない打刻を拒否する)。打刻は下の preview → confirm だけ
+  "POST employee/punch": route(["employee", "manager"], z.object({}).passthrough(), async () => {
+    throw new HttpError(403, "打刻は、店舗の画面に表示されたQRコードをスマートフォンのカメラで読み取って行ってください");
+  }),
+  // QRを読み取った直後の確認(書き込まない)。トークンは本文で受け取り、ログ・監査・DBに残さない
+  "POST employee/punch/preview": limited(
     ["employee", "manager"],
-    z.object({ type: z.string().max(20), requestKey: z.string().max(64), storeId: id.optional() }),
-    ({ db, actor }, input) => punch.punch(db, actor, input)
+    z.object({ token: z.string().max(500) }),
+    30,
+    ({ db, actor }, input) => punch.previewQrPunch(db, actor, input)
   ),
+  // 本人が確定する打刻(出勤・休憩・退勤)。時刻はサーバー時刻
+  "POST employee/punch/confirm": limited(
+    ["employee", "manager"],
+    z.object({ token: z.string().max(500), type: z.string().max(20), requestKey: z.string().max(64) }),
+    20,
+    ({ db, actor }, input) => punch.punchByQr(db, actor, input)
+  ),
+  // 個人ページのホーム: 当月(JST)の実働時間・勤務日数(本人の分だけ。時給は含めない)
+  "GET employee/month-summary": route(["employee", "manager"], null, ({ db, actor }) => att.getMyMonthSummary(db, actor)),
+  // 現在の時給(機微)。端末保持から復旧したセッションでは step-up が必要。ホームは自動では取得せず、必要なとき明示操作で取得する
+  "GET employee/current-wage": stepUpIfRestored(route(["employee", "manager"], null, ({ db, actor }) => att.getMyCurrentWage(db, actor))),
   "GET employee/corrections": route(["employee", "manager"], null, ({ db, actor }) => att.listMyCorrections(db, actor)),
   "POST employee/corrections": route(
     ["employee", "manager"],
     z.object({ storeId: id, workDate: date, reason: text, clockIn: z.string().max(16).nullish(), clockOut: z.string().max(16).nullish(), breakMinutes: z.number().int().nullish() }),
     ({ db, actor }, input) => att.submitCorrection(db, actor, input)
   ),
-  "GET employee/payslips": route(["employee", "manager"], null, ({ db, actor }) => pay.listMyPayslips(db, actor)),
-  "GET employee/payslip-pdf": route(["employee", "manager"], null, async ({ db, actor, query }) => ({
+  // 給与明細の一覧・PDF: 端末保持から復旧したセッションでは step-up が必要(通常のログインは従来どおり)
+  "GET employee/payslips": stepUpIfRestored(route(["employee", "manager"], null, ({ db, actor }) => pay.listMyPayslips(db, actor))),
+  "GET employee/payslip-pdf": stepUpIfRestored(route(["employee", "manager"], null, async ({ db, actor, query }) => ({
     kind: "binary" as const,
     ...(await out.myPayslipPdf(db, actor, query.get("id") ?? "")),
-  })),
+  }))),
 
   // ---- 店長 ----
   "GET manager/stores": route(["manager"], null, ({ db, actor }) => shift.listManagerStores(db, actor)),
@@ -138,11 +186,15 @@ export const ROUTES: Record<string, Route> = {
     z.object({ id, decision: z.enum(["approve", "reject"]), note: text.optional() }),
     ({ db, actor }, input) => att.decideCorrection(db, actor, input)
   ),
+  "POST manager/punch-reviews/confirm": route(["manager"], z.object({ id, note: text.optional() }), ({ db, actor }, input) => att.confirmPunchReview(db, actor, input)),
   "POST manager/close": route(["manager"], z.object({ storeId: id, periodStart: date, periodEnd: date }), ({ db, actor }, input) => att.closeAttendance(db, actor, input)),
 
   // ---- 本人情報・振込口座・年末調整基礎情報(本人=自分の1件 / 給与担当=自法人。店長は給与担当のルートを呼べない) ----
-  "GET employee/private-profile": sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfile(db, actor)),
-  "POST employee/private-profile": sensitive(["employee", "manager", "payroll"], saveProfileInput, 20, ({ db, actor }, input) => profile.saveMyProfile(db, actor, input)),
+  // 読取・更新は、端末保持から復旧したセッションでは step-up が必要(下の status はホームの「済/未」だけなので対象外)
+  "GET employee/private-profile": stepUpIfRestored(sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfile(db, actor))),
+  // ホームの入力状況(項目ごとの済/未だけ。住所・連絡先・口座などの値は返さない)
+  "GET employee/private-profile/status": sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfileStatus(db, actor)),
+  "POST employee/private-profile": stepUpIfRestored(sensitive(["employee", "manager", "payroll"], saveProfileInput, 20, ({ db, actor }, input) => profile.saveMyProfile(db, actor, input))),
   "GET payroll/private-profiles": sensitive(["payroll"], null, 60, ({ db, actor }) => profile.listProfiles(db, actor)),
   // 年末調整用CSV(口座情報なし)。対象の従業員IDは「選択」であり、法人IDではない(法人は常にActorで決まる)
   "POST payroll/private-profiles/export": sensitive(["payroll"], z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT) }), 10, async ({ db, actor }, input) => ({
@@ -156,6 +208,16 @@ export const ROUTES: Record<string, Route> = {
     5,
     async ({ db, actor }, input) => ({ kind: "binary" as const, ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: true })) })
   )),
+
+  // ---- 店舗の共用端末のQR表示(店長=担当店舗 / 給与担当=自法人の店舗)。開始は追加認証(step-up)つき。共用端末へは表示専用の資格だけを渡す ----
+  "GET punch-display/sessions": route(["manager", "payroll"], null, ({ db, actor, query }) => display.listDisplays(db, actor, { storeId: query.get("storeId") ?? "" })),
+  "POST punch-display/start": stepUp(limited(
+    ["manager", "payroll"],
+    z.strictObject({ storeId: id, hours: z.number().positive().max(12).optional() }),
+    10,
+    ({ db, actor }, input) => display.startDisplay(db, actor, input)
+  )),
+  "POST punch-display/stop": limited(["manager", "payroll"], z.strictObject({ id }), 30, ({ db, actor }, input) => display.stopDisplay(db, actor, input)),
 
   // ---- 従業員向けシフト公開範囲(店長=担当店舗 / 給与担当=自法人の全店舗)。法人はActorで決め、入力の法人IDは読まない ----
   "GET shift-visibility/stores": route(["manager", "payroll"], null, ({ db, actor }) => visibility.listShiftVisibility(db, actor)),
@@ -190,6 +252,14 @@ export const ROUTES: Record<string, Route> = {
     z.object({ items: z.array(z.object({ type: z.string().max(40), emailEnabled: z.boolean() })).min(1).max(20) }),
     ({ db, actor }, input) => notif.savePreferences(db, actor, input)
   ),
+
+  // ---- 本人のパスワード変更の案内(個人ページ)。送信先は本人の認証用連絡先(user_contacts)だけ。入力で宛先は指定できない(本文は空) ----
+  "POST account/password-reset-request": stepUpIf2fa(limited(
+    ["employee", "manager", "payroll"],
+    z.strictObject({}),
+    3,
+    ({ db, actor }) => accounts.requestOwnPasswordReset(db, actor)
+  )),
 
   // ---- アカウント招待・パスワード再発行(給与担当=自法人 / 店長=担当店舗の従業員)。リンクは作成した応答に1度だけ含める ----
   "GET accounts/candidates": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listCandidates(db, actor)),

@@ -10,14 +10,15 @@ import {
   isUniqueViolation,
   requireEmployeeId,
 } from "../authz";
-import { type BreakInterval, daysBetween, isValidDate, jstDateOf, parseJstLocal, workBreakdown } from "../time";
+import { type BreakInterval, daysBetween, isValidDate, jstDateOf, monthRange, parseJstLocal, workBreakdown } from "../time";
+import { termAt } from "../payCalc";
 import { tenantDb } from "../tenant";
 import { notify, userIdsOfEmployees } from "../notify";
 import { correctionDecided } from "@/lib/notify/messages";
 
-export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction";
-/** 締めを止める(確認待ち)問題 */
-export const BLOCKING_ISSUES: Issue[] = ["clock_out_missing", "break_open", "pending_correction"];
+export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction" | "punch_review";
+/** 締めを止める(確認待ち)問題。punch_review = シフトから60分を超える打刻・シフトのない打刻の店長確認待ち */
+export const BLOCKING_ISSUES: Issue[] = ["clock_out_missing", "break_open", "pending_correction", "punch_review"];
 
 export type DayRow = {
   employeeId: string;
@@ -100,6 +101,7 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
     where: { storeId, date: { gte: from, lte: to }, period: { status: "published" } },
   });
   const records = await db.attendanceRecord.findMany({ where: { storeId, workDate: { gte: from, lte: to } } });
+  const punchReviews = await db.punchReview.findMany({ where: { storeId, status: "pending", workDate: { gte: from, lte: to } }, select: { employeeId: true, workDate: true } });
   const primaryStores = await db.employeeStore.findMany({
     where: { employeeId: { in: memberIds }, kind: "primary" },
   });
@@ -111,6 +113,7 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
   for (const c of corrections) keys.add(`${c.employeeId}|${c.workDate}`);
   for (const a of assignments) keys.add(`${a.employeeId}|${a.date}`);
   for (const r of records) keys.add(`${r.employeeId}|${r.workDate}`);
+  const reviewKeys = new Set(punchReviews.map((r) => `${r.employeeId}|${r.workDate}`));
 
   const rows: DayRow[] = [];
   for (const key of [...keys].sort()) {
@@ -154,6 +157,8 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
     if (breakOpen) issues.push("break_open");
     if (!clockIn && !clockOut && shift) issues.push("no_punch");
     if (pending) issues.push("pending_correction");
+    // 店長確認待ちの打刻は、締め済みの日(確定値で表示)では問題にしない。確認するまで締めを止める
+    if (reviewKeys.has(key) && !record) issues.push("punch_review");
 
     let workMinutes = 0;
     let nightMinutes = 0;
@@ -202,7 +207,12 @@ async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: st
     where: { storeId: input.storeId, status: "pending" },
     orderBy: { createdAt: "asc" },
   });
-  const names = await tenantDb(db, actor).employees.names(pending.map((p) => p.employeeId));
+  const reviews = await db.punchReview.findMany({
+    where: { storeId: input.storeId, status: "pending" },
+    include: { timeEvent: { select: { type: true, occurredAt: true } } },
+    orderBy: { createdAt: "asc" },
+  });
+  const names = await tenantDb(db, actor).employees.names([...pending.map((p) => p.employeeId), ...reviews.map((r) => r.employeeId)]);
   const closes = await db.attendanceClose.findMany({ where: { storeId: input.storeId }, orderBy: { periodStart: "desc" }, take: 6 });
   return {
     rows,
@@ -215,6 +225,15 @@ async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: st
       proposedClockOut: c.proposedClockOut?.toISOString() ?? null,
       proposedBreakMinutes: c.proposedBreakMinutes,
       createdAt: c.createdAt.toISOString(),
+    })),
+    pendingPunchReviews: reviews.map((r) => ({
+      id: r.id,
+      employeeName: names.find((n) => n.id === r.employeeId)?.name ?? "",
+      workDate: r.workDate,
+      type: r.timeEvent.type,
+      occurredAt: r.timeEvent.occurredAt.toISOString(),
+      reason: r.reason,
+      deviationMinutes: r.deviationMinutes,
     })),
     closes: closes.map((c) => ({ id: c.id, periodStart: c.periodStart, periodEnd: c.periodEnd, closedAt: c.closedAt.toISOString() })),
     summary: {
@@ -322,6 +341,26 @@ async function decideCorrectionImpl(
   return { id: corr.id, status };
 }
 
+/**
+ * 店長による打刻の確認(公開シフトから60分を超える・シフトがない打刻を、そのまま実績として認める)。担当店舗の店長だけ。
+ * 打刻の内容は変えない。実際に働いた時刻と違う場合は、従業員が従来の修正申請で申告し、店長が承認する。
+ * 並行して同じ確認を処理しても、勝つのは1件だけ。
+ */
+async function confirmPunchReviewImpl(db: Db, actor: Actor, input: { id: string; note?: string }) {
+  const review = await db.punchReview.findFirst({ where: { id: input.id } });
+  if (!review) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  assertStoreManager(actor, review.storeId);
+  const note = input.note?.trim() || null;
+  if (note && note.length > 200) throw new HttpError(400, "メモは200文字以内で入力してください");
+  const won = await db.punchReview.updateMany({
+    where: { id: review.id, status: "pending" },
+    data: { status: "confirmed", decidedById: actor.userId, decidedAt: new Date(), decisionNote: note },
+  });
+  if (won.count !== 1) throw new HttpError(409, "この確認は既に処理されています");
+  await auditLog(db, actor, "punch_review_confirm", "PunchReview", review.id, `reason=${review.reason}`);
+  return { id: review.id, status: "confirmed" as const };
+}
+
 /** 締め済みの日の承認は、勤怠記録を更新する(給与は訂正版で反映される) */
 async function applyApprovedToClosedDay(db: Db, actor: Actor, correctionId: string) {
   const c = await db.attendanceCorrection.findUniqueOrThrow({ where: { id: correctionId } });
@@ -403,9 +442,106 @@ async function closeAttendanceImpl(db: Db, actor: Actor, input: { storeId: strin
   }
 }
 
+// ---------------- 本人の当月の勤務(個人ページのホーム) ----------------
+
+export type MonthSummaryInput = {
+  records: { storeId: string; workDate: string; startAt: Date; endAt: Date; breakMinutes: number; breaksJson: string | null }[];
+  events: { storeId: string; workDate: string; type: string; occurredAt: Date }[];
+  corrections: { storeId: string; workDate: string; status: string; proposedClockIn: Date | null; proposedClockOut: Date | null; proposedBreakMinutes: number | null; createdAt: Date }[];
+  pendingReviews: { storeId: string; workDate: string }[];
+};
+
+/**
+ * 本人の当月の実働時間と勤務日数(純粋関数)。
+ *  - 締め済み(AttendanceRecord)を優先する。同じ店舗・日の打刻は二重に数えない。
+ *  - 未締めは、店長の締めと同じ規則(打刻の組み立て・承認済みの修正申請の反映・休憩の控除)で確定できる勤務だけを「暫定」として足す。
+ *    出勤のみ・退勤なし・休憩が開いたまま・未承認の修正申請や打刻確認がある日・退勤が出勤以前の日は含めない(excludedDays に数える)。
+ *    シフト予定だけで打刻がない日は含めない。打刻が無くても、承認済みの修正申請だけで出退勤が成立する日は含める(店長の勤怠ボードと同じ)。
+ *    確認待ちの修正申請・打刻確認だけの日は excludedDays に数える。却下のみの日は何も足さない・数えない。
+ *  - 勤務日数は日付(JST)のユニーク数。同じ日に複数店舗・複数回働いても1日。実働が0分の日は数えない。
+ */
+export function computeMonthSummary(input: MonthSummaryInput) {
+  const key = (storeId: string, workDate: string) => `${storeId}|${workDate}`;
+  let confirmedMinutes = 0;
+  let provisionalMinutes = 0;
+  const days = new Set<string>();
+  const provisionalDays = new Set<string>();
+  const excluded = new Set<string>();
+
+  const closed = new Set<string>();
+  for (const r of input.records) {
+    closed.add(key(r.storeId, r.workDate));
+    const m = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson) }).workMinutes;
+    confirmedMinutes += m;
+    if (m > 0) days.add(r.workDate);
+  }
+
+  const open = new Set<string>();
+  // 未締めの対象日 = 打刻 / 承認済み・確認待ちの修正申請 / 確認待ちの打刻確認がある日(店長の getAttendanceBoard と同じ)。
+  // 打刻が無く承認済みの修正申請だけで成立する勤務も含める。却下(rejected)だけの日は対象にしない。
+  for (const e of input.events) if (!closed.has(key(e.storeId, e.workDate))) open.add(key(e.storeId, e.workDate));
+  for (const c of input.corrections) if ((c.status === "approved" || c.status === "pending") && !closed.has(key(c.storeId, c.workDate))) open.add(key(c.storeId, c.workDate));
+  for (const r of input.pendingReviews) if (!closed.has(key(r.storeId, r.workDate))) open.add(key(r.storeId, r.workDate));
+  for (const k of open) {
+    const [storeId, workDate] = k.split("|");
+    const sess = sessionOf(input.events.filter((e) => e.storeId === storeId && e.workDate === workDate));
+    const dayCorr = input.corrections.filter((c) => c.storeId === storeId && c.workDate === workDate).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    const approved = [...dayCorr].reverse().find((c) => c.status === "approved");
+    let { clockIn, clockOut, breakMinutes, breaks, breakOpen } = { ...sess, breaks: sess.breaks as BreakInterval[] | null };
+    if (approved) {
+      clockIn = approved.proposedClockIn ?? clockIn;
+      clockOut = approved.proposedClockOut ?? clockOut;
+      breakMinutes = approved.proposedBreakMinutes ?? breakMinutes;
+      if (approved.proposedBreakMinutes != null) { breakOpen = false; breaks = null; }
+    }
+    const pending = dayCorr.some((c) => c.status === "pending") || input.pendingReviews.some((r) => r.storeId === storeId && r.workDate === workDate);
+    if (!clockIn || !clockOut || clockOut <= clockIn || breakOpen || pending) {
+      excluded.add(workDate);
+      continue;
+    }
+    const m = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes, breaks }).workMinutes;
+    provisionalMinutes += m;
+    if (m > 0) { days.add(workDate); provisionalDays.add(workDate); }
+  }
+  return { confirmedMinutes, provisionalMinutes, totalMinutes: confirmedMinutes + provisionalMinutes, workDays: days.size, provisionalDays: provisionalDays.size, excludedDays: excluded.size };
+}
+
+/** 個人ページのホーム: 本人の当月(JST)の実働時間・勤務日数。本人の分だけ(従業員は actor から決まり、入力は受け取らない)。時給は含めない */
+async function getMyMonthSummaryImpl(db: Db, actor: Actor) {
+  if (!actor.employeeId) return { applicable: false as const };
+  const employeeId = actor.employeeId;
+  const month = jstDateOf(new Date()).slice(0, 7);
+  const { first, last } = monthRange(month);
+  const range = { gte: first, lte: last };
+  const where = { employeeId, companyId: actor.companyId, workDate: range };
+  // 法人コンテキストのトランザクション(=1接続)内なので、問い合わせは直列に実行する
+  const records = await db.attendanceRecord.findMany({ where });
+  const events = await db.timeEvent.findMany({ where });
+  const corrections = await db.attendanceCorrection.findMany({ where });
+  const pendingReviews = await db.punchReview.findMany({ where: { ...where, status: "pending" }, select: { storeId: true, workDate: true } });
+  return { applicable: true as const, month, ...computeMonthSummary({ records, events, corrections, pendingReviews }) };
+}
+
+/**
+ * 個人ページのホーム: 本人の現在の時給(JSTの今日に適用される条件。給与計算と同じ termAt)。
+ * 時給制で金額が設定済みのときだけ金額を返す。月給制・未設定は金額を出さない(誤表示しない)。条件は従業員単位(店舗別の時給は存在しない)。
+ */
+async function getMyCurrentWageImpl(db: Db, actor: Actor) {
+  if (!actor.employeeId) return { applicable: false as const };
+  const terms = await db.payTerm.findMany({ where: { employeeId: actor.employeeId, companyId: actor.companyId } });
+  const t = termAt(terms, jstDateOf(new Date()));
+  if (!t) return { applicable: true as const, kind: "unset" as const };
+  if (t.payType === "hourly" && t.hourlyWage != null) return { applicable: true as const, kind: "hourly" as const, hourlyWage: t.hourlyWage };
+  if (t.payType === "monthly") return { applicable: true as const, kind: "monthly" as const };
+  return { applicable: true as const, kind: "unset" as const };
+}
+
 // 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
 export const getAttendanceBoard = scoped(getAttendanceBoardImpl);
 export const submitCorrection = scoped(submitCorrectionImpl);
 export const listMyCorrections = scoped(listMyCorrectionsImpl);
 export const decideCorrection = scoped(decideCorrectionImpl);
+export const confirmPunchReview = scoped(confirmPunchReviewImpl);
 export const closeAttendance = scoped(closeAttendanceImpl);
+export const getMyMonthSummary = scoped(getMyMonthSummaryImpl);
+export const getMyCurrentWage = scoped(getMyCurrentWageImpl);

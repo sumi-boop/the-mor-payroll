@@ -10,6 +10,12 @@ import { decryptSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
 const PUBLIC_PATHS = [
   "/login", "/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/legal/commercial-transactions", "/api/health", "/api/stripe/webhook",
   "/invite", "/forgot-password", "/reset-password", "/api/auth/invitation", "/api/auth/password-reset", "/api/internal/scheduler",
+  // 従業員の「この端末でログインを保持」の復旧。資格は専用Cookie(DB関数が検証)。業務セッションが無い状態で呼ぶ
+  "/api/auth/device",
+  // 店舗の共用端末のQR表示。Cookieではなく「表示専用トークン」(URLのフラグメントで受け、本文でAPIへ渡す)だけで動く。QRの発行以外はできない
+  "/punch-display", "/api/punch-display",
+  // ホーム画面追加用のmanifestとアイコン(固定の画像だけ。個人情報・業務データは含まない)
+  "/manifest.webmanifest", "/pwa-icon",
 ];
 
 // 2FA未完了(tf=false)のセッションが使えるパス: 2FAの検証・設定の画面とAPI、ログアウトだけ。業務のページ・APIは proxy で止める(最終判定は dal.ts がDBの現在値で行う)

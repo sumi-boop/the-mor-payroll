@@ -5,6 +5,7 @@ import { credentialFingerprint, getSessionFromCookies, type SessionPayload } fro
 import { prisma } from "@/lib/db";
 import { findTenantUserById } from "@/lib/talmo/authz";
 import { requiresTwoFactor } from "./twoFactorPolicy";
+import { tdSessionValid } from "./trustedDeviceDb";
 
 /**
  * セッションの2FA状態(DBの現在値で決める。Cookieの値は「この版の2FAを完了したか」の申告にだけ使う)
@@ -37,6 +38,9 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
   if ((await credentialFingerprint(user.passwordHash)) !== session.credentialVersion) return null;
   // DBのバージョンと違えば失効(パスワード変更・無効化・役割変更・2FAの変更・break-glass)
   if (user.sessionVersion !== session.sessionVersion || user.twoFactorVersion !== session.twoFactorVersion) return null;
+  // 端末保持から復旧したセッションは、その端末がいまも有効(未失効・期限内・本人と法人が一致)であることを毎回DBで確認する。
+  // ログアウトで失効すれば、同時の復旧で発行された業務Cookieも使えない。端末を持たない従来のセッションは対象外(従来どおり)
+  if (session.trustedDeviceId !== undefined && !(await tdSessionValid(prisma, session.trustedDeviceId, user.id, user.companyId ?? "", new Date()))) return null;
   // 役割はCookie内の値ではなくDBの現在値を使う(役割変更・無効化を即時反映)
   let state: AuthState = "ok";
   if (user.twoFactorEnabled) state = session.tf ? "ok" : "verify_required";

@@ -1,18 +1,74 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
-export function LoginForm() {
+const RESTORE_GUARD_KEY = "talmo-device-restore-at";
+const RESTORE_GUARD_MS = 30_000;
+const QR_PUNCH_PATH = "/talmo/punch";
+const QR_FRAGMENT_ONLY = /^#t=[A-Za-z0-9_-]{20,400}\.[A-Za-z0-9_-]{43}$/;
+
+/**
+ * 「この端末でログインを保持」の自動復旧。成功したら元の相対URL(サーバーが検証した next)へ進む。
+ * ループ防止: 1回の表示で1度だけ試し、直近30秒に試していれば試さない(復旧後に再びここへ戻されても、通常のログインを出す)。
+ * フラグメント(#t=…。QR打刻のトークン)はサーバーへ送らず、遷移先へそのまま引き継ぐ。クエリ・ログには載せない。
+ */
+function useDeviceRestore(enabled: boolean, next: string | undefined) {
+  const router = useRouter();
+  const [restoring, setRestoring] = useState(enabled);
+  const started = useRef(false);
+  useEffect(() => {
+    if (!enabled || started.current) return;
+    started.current = true;
+    let recent = false;
+    try {
+      const at = Number(window.sessionStorage.getItem(RESTORE_GUARD_KEY) ?? "0");
+      recent = Number.isFinite(at) && Date.now() - at < RESTORE_GUARD_MS;
+      window.sessionStorage.setItem(RESTORE_GUARD_KEY, String(Date.now()));
+    } catch {
+      /* sessionStorage が使えない環境でも、1回の表示で1度しか試さない */
+    }
+    if (recent) {
+      setRestoring(false);
+      return;
+    }
+    // QR打刻のトークンは「payload.signature」(どちらもbase64url)。形式が合うものだけを持ち越す(打刻確認画面の QR_FRAGMENT と同じ形)
+    const hash = QR_FRAGMENT_ONLY.test(window.location.hash) ? window.location.hash : "";
+    (async () => {
+      try {
+        const res = await fetch("/api/auth/device/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next ? { next } : {}),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { next?: string };
+          const to = typeof data.next === "string" && data.next.startsWith("/") && !data.next.startsWith("//") ? data.next : "/";
+          // フラグメントは、遷移先が正確に /talmo/punch(クエリ・サブパスなし)のときだけ引き継ぐ。トークンの寿命は変えない(再発行・延長はしない)
+          router.replace(to === QR_PUNCH_PATH ? to + hash : to);
+          router.refresh();
+          return;
+        }
+      } catch {
+        /* 通信エラー: 通常のログインへ */
+      }
+      setRestoring(false);
+    })();
+  }, [enabled, next, router]);
+  return restoring;
+}
+
+export function LoginForm({ tryRestore = false, next }: { tryRestore?: boolean; next?: string }) {
   const router = useRouter();
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const restoring = useDeviceRestore(tryRestore, next);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -38,6 +94,10 @@ export function LoginForm() {
       setError("通信エラーが発生しました");
       setLoading(false);
     }
+  }
+
+  if (restoring) {
+    return <p role="status" className="py-6 text-center text-sm text-muted-foreground">この端末のログイン状態を確認しています…</p>;
   }
 
   return (

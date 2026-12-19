@@ -16,7 +16,7 @@ export default async function TalmoLayout({ children }: { children: React.ReactN
       <main id="main" className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 sm:px-4">
         {children}
       </main>
-      <footer className="border-t border-border bg-card px-4 py-3 text-center text-xs text-muted-foreground">
+      <footer className="border-t border-border bg-card px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] text-center text-xs text-muted-foreground">
         TALMO 先行試験版(架空データ・試験環境)
       </footer>
     </div>

@@ -13,6 +13,7 @@ const good = (): NodeJS.ProcessEnv =>
     TALMO_PII_ENCRYPTION_KEY_V1: k(),
     TALMO_TOTP_ENCRYPTION_KEY_V1: k(),
     TALMO_SCHEDULER_SECRET: secret(),
+    TALMO_PUNCH_QR_SECRET: secret(),
     TALMO_EMAIL_PROVIDER: "resend",
     APP_DATABASE_URL: "postgresql://talmo_app:pw@db.internal.example:5432/talmo?sslmode=verify-full",
   }) as unknown as NodeJS.ProcessEnv;
@@ -46,6 +47,26 @@ describe("本番の起動時検査(fail closed)", () => {
     delete e.TALMO_SCHEDULER_SECRET;
     expect(codes(e)).toContain("scheduler_unprotected");
     expect(codes({ ...good(), TALMO_SCHEDULER_SECRET: "short" })).toContain("scheduler_secret_weak");
+  });
+  it("QR打刻の署名鍵(TALMO_PUNCH_QR_SECRET)の欠落・短い・単純・他の鍵との同一値を拒否する", () => {
+    const e = good();
+    delete e.TALMO_PUNCH_QR_SECRET;
+    expect(codes(e)).toContain("punch_qr_secret_missing");
+    expect(codes({ ...good(), TALMO_PUNCH_QR_SECRET: "   " })).toContain("punch_qr_secret_missing");
+    expect(codes({ ...good(), TALMO_PUNCH_QR_SECRET: "short" })).toContain("punch_qr_secret_weak");
+    expect(codes({ ...good(), TALMO_PUNCH_QR_SECRET: "a".repeat(40) })).toContain("punch_qr_secret_weak");
+    expect(codes({ ...good(), TALMO_PUNCH_QR_SECRET: "please-change-me-please-change-me-1234" })).toContain("punch_qr_secret_weak");
+    const shared = secret();
+    expect(codes({ ...good(), SESSION_SECRET: shared, TALMO_PUNCH_QR_SECRET: shared })).toContain("punch_qr_secret_reused");
+    expect(codes({ ...good(), TALMO_SCHEDULER_SECRET: shared, TALMO_PUNCH_QR_SECRET: shared })).toContain("punch_qr_secret_reused");
+    // 本番以外では検査しない
+    const dev = good();
+    delete dev.TALMO_PUNCH_QR_SECRET;
+    expect(validateRuntimeEnv({ ...dev, NODE_ENV: "development" }).ok).toBe(true);
+    // 検査結果に鍵の値を出さない
+    const text = formatIssues(validateRuntimeEnv({ ...good(), TALMO_PUNCH_QR_SECRET: "weak-qr-value-1" }, { production: true }).issues).join("\n");
+    expect(text).toContain("punch_qr_secret_weak");
+    expect(text).not.toContain("weak-qr-value-1");
   });
   it("TLSなしDB・別ロール・管理URLの持ち込みを拒否する", () => {
     expect(codes({ ...good(), APP_DATABASE_URL: "postgresql://talmo_app:pw@db.example:5432/talmo" })).toContain("app_db_tls_required");

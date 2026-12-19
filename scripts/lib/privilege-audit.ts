@@ -10,7 +10,7 @@ const APP = "talmo_app";
 const BATCH = "talmo_batch";
 /** アプリが実際に行を削除する表(これ以外は DELETE を持たない)。migration 20261217000700 §13 */
 export const APP_DELETE_ALLOWED = new Set(["holiday_dates", "payroll_run_lines", "shift_assignments", "store_staffing_requirements"]);
-const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events"];
+const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices"];
 const q = async <T extends Record<string, unknown>>(c: Client, sql: string, params: unknown[] = []) => (await c.query(sql, params)).rows as T[];
 
 export async function auditPrivileges(c: Client): Promise<Finding[]> {

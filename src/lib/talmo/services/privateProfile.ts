@@ -9,7 +9,7 @@ import { type Actor, type Db, HttpError, atomic, auditLog, isUniqueViolation, re
 import { tenantDb } from "../tenant";
 import { PiiCryptoError, decryptPii, encryptPii } from "../pii";
 import {
-  COMPLETE_ALL, type ProfilePayload, type SaveProfileInput, buildCsv, completenessOf, last4, missingLabels, normalizeStored, toView,
+  COMPLETENESS_BITS, type ProfilePayload, type SaveProfileInput, buildCsv, completenessOf, isComplete, last4, missingLabels, normalizeStored, toView,
 } from "../privateProfile";
 
 const UNAVAILABLE = "この機能は現在ご利用いただけません。管理者へお問い合わせください";
@@ -38,13 +38,35 @@ function decrypt(row: { encryptedPayload: string; keyVersion: number; companyId:
   }
 }
 
-const summary = (completeness: number) => ({ complete: completeness === COMPLETE_ALL, missing: missingLabels(completeness) });
+const summary = (completeness: number) => ({ complete: isComplete(completeness), missing: missingLabels(completeness) });
 
 async function getMyProfileImpl(db: Db, actor: Actor) {
   const employeeId = selfEmployeeId(actor);
   const row = await db.employeePrivateProfile.findFirst({ where: { employeeId, companyId: actor.companyId } });
   if (!row) return { exists: false, version: 0, profile: null, updatedAt: null, ...summary(0) };
   return { exists: true, version: row.version, profile: toView(decrypt(row)), updatedAt: row.updatedAt.toISOString(), ...summary(row.completeness) };
+}
+
+/**
+ * ホーム用の入力状況。値(住所・連絡先・口座など)は復号せず、保存時に計算済みの完了状況(completeness)だけを返す。
+ * 従業員との紐付けが無い(店長兼用で社員リンクなし等)ときは applicable=false にし、「未登録」とは表示させない。
+ */
+async function getMyProfileStatusImpl(db: Db, actor: Actor) {
+  requireRole(actor, "employee", "manager", "payroll");
+  if (!actor.employeeId) return { applicable: false as const };
+  const row = await db.employeePrivateProfile.findFirst({
+    where: { employeeId: actor.employeeId, companyId: actor.companyId },
+    select: { completeness: true, version: true },
+  });
+  const completeness = row?.completeness ?? 0;
+  return {
+    applicable: true as const,
+    exists: row !== null,
+    version: row?.version ?? 0,
+    items: COMPLETENESS_BITS.map((b) => ({ key: b.key, label: b.label, done: (completeness & b.bit) !== 0 })),
+    bankAccountConfigured: (completeness & 16) !== 0,
+    ...summary(completeness),
+  };
 }
 
 /**
@@ -58,8 +80,10 @@ async function saveMyProfileImpl(db: Db, actor: Actor, input: SaveProfileInput) 
   const existing = await db.employeePrivateProfile.findFirst({ where: { employeeId, companyId: actor.companyId } });
   if ((existing?.version ?? 0) !== expectedVersion) throw new HttpError(409, CONFLICT);
 
-  const payload: ProfilePayload = { ...fields };
-  if (existing && payload.accountNumber === "") payload.accountNumber = decrypt(existing).accountNumber;
+  const prev = existing ? decrypt(existing) : null;
+  // 電話番号は画面から外した。送られてこなければ、保存済みの値(旧データ)を残す
+  const payload: ProfilePayload = { ...fields, phone: fields.phone ?? prev?.phone ?? "" };
+  if (prev && payload.accountNumber === "") payload.accountNumber = prev.accountNumber;
   if (payload.currentSameAsResident) {
     // 住民票と同じなら、現住所の入力は残さない
     Object.assign(payload, { currentPostalCode: "", currentPrefecture: "", currentCity: "", currentStreet: "", currentBuilding: "" });
@@ -142,6 +166,7 @@ async function exportProfilesImpl(db: Db, actor: Actor, input: { employeeIds: st
 }
 
 export const getMyProfile = scoped(getMyProfileImpl);
+export const getMyProfileStatus = scoped(getMyProfileStatusImpl);
 export const saveMyProfile = scoped(saveMyProfileImpl);
 export const listProfiles = scoped(listProfilesImpl);
 export const exportProfiles = scoped(exportProfilesImpl);

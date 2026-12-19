@@ -18,7 +18,7 @@ export default async function TwoFactorLoginPage() {
             パスワードの確認ができました。次に、認証アプリに表示されている6桁のコードを入力してください。
           </p>
         </div>
-        <TwoFactorVerifyForm />
+        <TwoFactorVerifyForm canRememberDevice={v.session.role === "employee"} />
       </div>
     </div>
   );

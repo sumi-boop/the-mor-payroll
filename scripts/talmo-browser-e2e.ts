@@ -19,6 +19,7 @@ import JSZip from "jszip";
 import { Client } from "pg";
 import { base32Decode, base32Encode, totp } from "../src/lib/auth/totp";
 import { encryptTotpSecret } from "../src/lib/auth/totpCrypto";
+import { signQrToken } from "../src/lib/talmo/punchQr";
 import { assertLocalDisposableUrl, bootstrapRoles, DEFAULT_LOCAL_APP_PASSWORD, DEFAULT_LOCAL_BATCH_PASSWORD, dropDatabase, recreateDatabase, urlWith } from "./lib/local-db";
 
 const [W, H, OUT] = [Number(process.argv[2] ?? 390), Number(process.argv[3] ?? 844), process.argv[4] ?? "evidence/browser"];
@@ -36,6 +37,8 @@ const log: { step: string; ok: boolean; detail?: string; scrollWidth?: number; i
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- 日付 ----------
+/** QR署名鍵(この実行だけの乱数。サーバーとこの試験で共有する) */
+const E2E_QR_SECRET = crypto.randomBytes(32).toString("hex");
 const jstToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
 const month = jstToday.slice(0, 7);
 const ichiroOnLegalHoliday = new Date(`${jstToday}T00:00:00Z`).getUTCDay() === 0; // 試験用の法定休日=日曜
@@ -124,6 +127,21 @@ async function clickText(text: string, scope = "document") {
   await ev(`(()=>{const b=__h.btn(${scope}, ${q(text)}); b.scrollIntoView({block:'center'}); if (b.getAttribute('role')==='tab') b.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0})); b.click(); return true;})()`);
   await sleep(250);
 }
+/** スマホ幅(<768px)では個人ページは下部ナビ。PC幅は従来の上部タブ。どちらでも同じラベルで開く */
+const MOBILE = W < 768;
+const NAV_ID: Record<string, string> = { ホーム: "home", シフト: "shifts", 打刻: "punch" };
+const MORE_ID: Record<string, string> = { 希望提出: "prefs", 修正申請: "fix", 給与明細: "slips", "個人情報・振込口座": "private" };
+async function clickTestId(id: string) {
+  await waitFor(`document.querySelector('[data-testid=${id}]')`, `[data-testid=${id}]`);
+  await ev(`(()=>{const b=document.querySelector('[data-testid=${id}]'); b.scrollIntoView({block:'center'}); b.click(); return true;})()`);
+  await sleep(250);
+}
+async function empTab(label: string) {
+  if (!MOBILE) return clickText(label);
+  if (NAV_ID[label]) return clickTestId(`bottom-nav-${NAV_ID[label]}`);
+  await clickTestId("bottom-nav-more");
+  await clickTestId(`more-${MORE_ID[label]}`);
+}
 async function setById(id: string, v: string) {
   await waitFor(`document.getElementById(${q(id)})`, `#${id}`);
   await ev(`__h.setVal(document.getElementById(${q(id)}), ${q(v)})`);
@@ -171,7 +189,7 @@ async function enrollTotp(adminUrl: string, loginIds: string[]) {
     TOTP_KEYS[id] = secret;
   }
 }
-async function login(loginId: string, landing: string) {
+async function login(loginId: string, landing: string, rememberDevice = false) {
   await cdp.send("Network.clearBrowserCookies");
   await nav("/login");
   await setById("loginId", loginId);
@@ -183,6 +201,11 @@ async function login(loginId: string, landing: string) {
     await adminDb!.query(`UPDATE user_two_factor SET "lastUsedStep" = NULL, "failedAttempts" = 0, "lockedUntil" = NULL WHERE "userId" = (SELECT id FROM users WHERE "loginId" = $1)`, [loginId]);
     await sleep(300);
     await setById("tf-code", totp(base32Decode(TOTP_KEYS[loginId]), Date.now()));
+    if (rememberDevice) {
+      const initiallyChecked = await ev<boolean>("document.querySelector('[name=remember-device]').checked");
+      if (initiallyChecked) throw new Error("端末保持が初期状態で選択されている");
+      await ev("document.querySelector('[name=remember-device]').click()");
+    }
     await clickText("確認してログイン");
   }
   try {
@@ -221,7 +244,7 @@ async function setup() {
   const { DATABASE_URL: _admin, ...serverBase } = env as Record<string, string | undefined>; // アプリ本体には管理・バッチのURLを渡さない
   void _admin;
   delete serverBase.TALMO_BATCH_DATABASE_URL;
-  const serverEnv = <NodeJS.ProcessEnv><unknown>{ ...serverBase, TALMO_SCHEDULER_SECRET: crypto.randomBytes(32).toString("hex"), TALMO_EMAIL_PROVIDER: "" };
+  const serverEnv = <NodeJS.ProcessEnv><unknown>{ ...serverBase, TALMO_SCHEDULER_SECRET: crypto.randomBytes(32).toString("hex"), TALMO_PUNCH_QR_SECRET: E2E_QR_SECRET, TALMO_EMAIL_PROVIDER: "" };
   try { await fetch(`${BASE}/login`); throw new Error(`ポート${PORT}が使用中です`); } catch (e) { if (e instanceof Error && e.message.startsWith("ポート")) throw e; }
   server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...serverEnv, NEXT_TELEMETRY_DISABLED: "1" }, stdio: process.env.E2E_SERVER_LOG ? ["ignore", fs.openSync(process.env.E2E_SERVER_LOG, "a"), fs.openSync(process.env.E2E_SERVER_LOG, "a")] : "ignore", detached: true });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(`${BASE}/login`)).ok) break; } catch {} await sleep(500); }
@@ -297,19 +320,124 @@ async function main() {
   });
   // 2. 従業員: 希望提出
   await login("emp-a1", "/talmo/employee");
+  await check("従業員: ホームが既定。今日の日付・打刻状況・QR案内・近道・未登録(状態だけ)を表示し、画面幅に合ったナビが出る", async () => {
+    await waitFor(`document.querySelector('[data-testid=employee-home]')`, "ホーム");
+    await waitFor("document.querySelector('h1')?.textContent === '個人ページ'", "個人ページの見出し");
+    await waitFor(`document.querySelector('[data-testid=home-punch-state]')`, "打刻状況");
+    if (!(await ev<boolean>(`document.querySelector('[data-testid=home-date]').innerText.includes(${q(`${Number(jstToday.slice(5, 7))}月${Number(jstToday.slice(8, 10))}日`)})`))) throw new Error("今日の日付が出ない");
+    for (const t of ["標準カメラ", "シフトを見る", "希望を出す"]) if (!(await ev<boolean>(bodyHas(t)))) throw new Error(`ホームに「${t}」がない`);
+    // 未登録の項目: 本人の保存済み完了状況(DB)と一致する項目だけが「未登録」として並ぶ
+    await waitFor(`document.querySelector('[data-testid=home-profile]')`, "個人情報の入力状況");
+    const c = (await adminDb!.query<{ completeness: number }>(`SELECT p.completeness FROM employee_private_profiles p JOIN users u ON u."employeeId" = p."employeeId" WHERE u."loginId" = 'emp-a1'`)).rows[0]?.completeness ?? 0;
+    const want = [["identity", 1], ["address", 2], ["station", 4], ["bank", 16]].filter(([, bit]) => !((c as number) & (bit as number))).map(([k]) => k as string);
+    const got = await ev<string[]>(`[...document.querySelectorAll('[data-testid^=home-missing-]')].map(e=>e.getAttribute('data-testid').slice('home-missing-'.length))`);
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`未登録の項目が保存状況と違う: 画面=${got} / 期待=${want}`);
+    if (want.length === 0 && !(await ev<boolean>(`!!document.querySelector('[data-testid=home-profile-complete]')`))) throw new Error("すべて登録済みの表示がない");
+    // 画面に値(口座番号・住所など)が出ない: 状態の語だけ
+    if (await ev<boolean>(`!!document.querySelector('[data-testid=home-profile] input')`)) throw new Error("ホームに入力欄がある");
+    if (MOBILE) {
+      if (!(await ev<boolean>(`!!document.querySelector('nav[aria-label=メインメニュー]') && document.querySelectorAll('nav[aria-label=メインメニュー] button').length === 4`))) throw new Error("下部ナビ(4項目)がない");
+      if (await ev<boolean>(`!!document.querySelector('[role=tablist]')`)) throw new Error("スマホ幅に上部タブが出ている");
+      const nav = await ev<{ pos: string; bottom: number; vh: number }>(`(()=>{const n=document.querySelector('nav[aria-label=メインメニュー]'); const r=n.getBoundingClientRect(); return {pos:getComputedStyle(n).position, bottom:Math.round(r.bottom), vh:window.innerHeight};})()`);
+      if (nav.pos !== "fixed" || nav.bottom !== nav.vh) throw new Error(`下部ナビが画面下に固定されていない: ${JSON.stringify(nav)}`);
+      if (await ev<boolean>(`document.querySelector('[data-testid=bottom-nav-home]').getAttribute('aria-current') !== 'page'`)) throw new Error("ホームが現在地になっていない");
+      // その他 → 階層: 戻る・各画面への入口・ホーム画面追加の案内
+      await clickTestId("bottom-nav-more");
+      for (const id of ["more-prefs", "more-fix", "more-slips", "more-private"]) await waitFor(`document.querySelector('[data-testid=${id}]')`, id);
+      await waitFor(`document.querySelector('[data-testid=add-to-home-guide]')`, "ホーム画面に追加の案内");
+      if (!(await ev<boolean>(bodyHas("共有ボタン")))) throw new Error("iPhoneの手順がない");
+      await shot("employee-more-mobile");
+      await clickTestId("more-private");
+      await waitFor(`location.search.includes('tab=private')`, "URLに ?tab=private");
+      await waitFor(`document.getElementById('pp-name')`, "個人情報フォーム");
+      await clickText("その他に戻る");
+      await waitFor(`document.querySelector('[data-testid=more-prefs]')`, "その他へ戻る");
+      await clickTestId("bottom-nav-home");
+    } else {
+      if (!(await ev<boolean>(`document.querySelector('[role=tablist]')?.querySelector('[role=tab]')?.textContent.trim() === 'ホーム'`))) throw new Error("PC幅の先頭タブがホームでない");
+      if (await ev<boolean>(`!!document.querySelector('nav[aria-label=メインメニュー]')`)) throw new Error("PC幅に下部ナビが出ている");
+    }
+    await shot("employee-home");
+    await waitFor("document.querySelector('[data-testid=home-month-hours]') && document.querySelector('[data-testid=home-month-days]') && document.querySelector('[data-testid=home-wage-value]')", "当月の実績と本人の時給");
+    await ev("document.querySelector('[data-testid=home-month]').scrollIntoView({ block: 'start', behavior: 'instant' })");
+    await shot("employee-month-summary");
+    await clickTestId("home-password-send");
+    await waitFor("document.querySelector('[data-testid=home-password-result]')?.textContent.includes('メールの送信設定が未完了')", "配信設定未完了の案内");
+    await shot("employee-password-request");
+    // 未登録の行をタップすると、該当フォームの入力欄へ移る(口座→金融機関コード)
+    if (want.includes("bank")) {
+      await clickTestId("home-missing-bank");
+      await waitFor(`location.search.includes('tab=private') && document.activeElement && document.activeElement.id === 'pp-bcode'`, "口座の入力欄へ移動");
+      if (await ev<boolean>("!!document.getElementById('pp-phone') || ![...document.querySelectorAll('label')].some(e => e.htmlFor === 'pp-bcode' && e.textContent.includes('※'))")) throw new Error("電話欄または必須表示が想定と異なる");
+      await shot("employee-home-to-bank-form");
+    }
+    // ?tab= の直接指定(お知らせ等のリンク)は従来どおり。未知の値はホーム
+    await nav("/talmo/employee?tab=prefs");
+    await waitFor(`document.getElementById('pref-period') || document.body.innerText.includes('提出できるシフト期間がありません')`, "?tab=prefs");
+    await nav("/talmo/employee?tab=unknown");
+    await waitFor(`document.querySelector('[data-testid=employee-home]')`, "未知のtabはホーム");
+    const stored = await ev<number>(`localStorage.length + sessionStorage.length`);
+    if (stored !== 0) throw new Error(`ブラウザーの永続・セッション保存に値がある: ${stored}`);
+    return MOBILE ? "ホーム既定 / 下部ナビ4項目 / その他の階層 / 未登録→フォーム" : "ホーム既定 / 上部タブ(ホーム先頭) / 未登録→フォーム";
+  });
+  await check("ホーム画面追加: manifest(standalone)・アイコンは未ログインでも取得でき、サービスワーカーは無い", async () => {
+    await cdp.send("Network.clearBrowserCookies"); // 未ログインの状態で確認する
+    await nav("/login");
+    const m = await fetchJson("/manifest.webmanifest");
+    if (m.status !== 200 || m.body.display !== "standalone" || m.body.start_url !== "/talmo/employee") throw new Error(`manifestが想定と違う: ${JSON.stringify(m)}`);
+    const icon = await fetchBin("/pwa-icon/192");
+    if (icon.status !== 200 || !icon.type.startsWith("image/png") || icon.buf.subarray(1, 4).toString() !== "PNG") throw new Error(`アイコンがPNGでない: ${icon.status} ${icon.type}`);
+    const apple = await fetchBin("/pwa-icon/180");
+    if (apple.status !== 200) throw new Error("apple-touch-icon が取得できない");
+    if ((await fetchBin("/pwa-icon/999")).status !== 404) throw new Error("未対応サイズが404でない");
+    const link = await ev<string>(`[...document.querySelectorAll('link[rel=manifest],link[rel=apple-touch-icon]')].map(l=>l.rel).sort().join(',')`);
+    if (link !== "apple-touch-icon,manifest") throw new Error(`head のリンクが足りない: ${link}`);
+    const sw = await ev<number>(`navigator.serviceWorker ? navigator.serviceWorker.getRegistrations().then(r=>r.length) : 0`);
+    if (sw !== 0) throw new Error("サービスワーカーが登録されている");
+    // 業務のAPI・画面は未ログインのままなので拒否される(公開は manifest とアイコンだけ)
+    if ((await fetchJson("/api/talmo/employee/private-profile/status")).status !== 401) throw new Error("状態APIが未ログインで拒否されない");
+    return "manifest 200 standalone / icon 192・180 PNG / SWなし / 状態APIは401";
+  });
+  await login("emp-a1", "/talmo/employee");
   await check("従業員: 希望シフト・休み希望を提出", async () => {
-    await clickText("希望提出");
+    await empTab("希望提出");
+    // 月カレンダーの日付をタップすると、その日の入力欄(勤務先・希望の種類・開始/終了)が開く
+    await waitFor(`document.querySelector('[data-pref-date=${q(prefWork)}]')`, "希望カレンダーの日付");
+    if (await ev<boolean>("!!document.querySelector('[data-testid=pref-submit-bar]')")) throw new Error("未編集のカレンダーに提出バーが重なっている");
+    await ev(`document.querySelector('[data-pref-date=${q(prefWork)}]').click()`);
     await waitFor(`document.querySelector('[aria-label=${q(dayLabel(prefWork) + "の希望")}]')`, "希望入力欄");
     await setByLabel(`${dayLabel(prefWork)}の希望`, "work");
     await sleep(150);
     await setByLabel(`${dayLabel(prefWork)}の開始時刻`, "10:00");
     await setByLabel(`${dayLabel(prefWork)}の終了時刻`, "18:00");
+    for (const [mode, maxDays] of [["week", 7], ["half", 16], ["month", 31]] as const) {
+      await clickTestId(`pref-view-${mode}`);
+      await waitFor(`document.querySelector('[data-testid=pref-view-${mode}]')?.getAttribute('aria-pressed') === 'true'`, `${mode} の表示`);
+      const count = await ev<number>("document.querySelectorAll('[data-pref-date]').length");
+      if (count === 0 || count > maxDays) throw new Error(`${mode} の日付数が不正`);
+      if (!(await ev<boolean>(`document.querySelector('[data-pref-date=${q(prefWork)}]')?.dataset.status === 'editing'`))) throw new Error(`${mode} 切替で編集中の希望が見つからない`);
+      if (mode === "week") {
+        await ev("document.querySelector('[data-testid=pref-view-switch]').scrollIntoView({ block: 'start', behavior: 'instant' })");
+        await shot("employee-pref-week");
+      }
+    }
+    await ev("document.querySelector('[data-testid=pref-editor]').scrollIntoView({ block: 'center', behavior: 'instant' })");
+    await shot("employee-pref-work-time");
+    await ev(`document.querySelector('[data-pref-date=${q(prefOff)}]').click()`);
+    await waitFor(`document.querySelector('[aria-label=${q(dayLabel(prefOff) + "の希望")}]')`, "休み希望の入力欄");
     await setByLabel(`${dayLabel(prefOff)}の希望`, "off");
     if (!(await ev<boolean>(bodyHas("未保存の変更があります")))) throw new Error("未保存表示が出ない");
     await shot("employee-pref-unsaved");
     await clickText("提出する");
     await waitFor(bodyHas("2日分を提出しました"), "提出完了");
+    await waitFor(
+      `[${q(prefWork)}, ${q(prefOff)}].every(date => document.querySelector('[data-pref-date="' + date + '"]')?.dataset.status === 'submitted')`,
+      "勤務希望と休み希望が提出済みになる"
+    );
+    if (await ev<boolean>("!!document.querySelector('[data-testid=pref-submit-bar]')")) throw new Error("提出後もカレンダーに提出バーが重なっている");
     await shot("employee-pref-saved");
+    await ev(`window.scrollBy({ top: document.querySelector('[role=group][aria-label$="カレンダー"]').getBoundingClientRect().top - 92, behavior: 'instant' })`);
+    await shot("employee-pref-calendar");
     return "勤務希望1日+休み希望1日";
   });
   // 3. 店長: シフト作成・公開
@@ -373,31 +501,52 @@ async function main() {
   // 4. 従業員: シフト確認・打刻・修正申請
   await login("emp-a1", "/talmo/employee");
   await check("従業員: 公開された自分のシフトを確認", async () => {
-    await clickText("シフト");
-    await waitFor(bodyHas("第2版") && bodyHas(dayLabel(jstToday)), "シフト一覧");
+    await empTab("シフト");
+    await waitFor(`(() => { const detail = document.querySelector('[data-testid=day-detail]'); return detail?.innerText.includes('第2版') && detail.innerText.includes('09:30 〜 18:00'); })()`, "公開シフトの当日詳細");
     if (await ev<boolean>(bodyHas("試験 二郎"))) throw new Error("他人のシフトが見える");
     await shot("employee-shifts");
   });
-  await check("従業員: 出勤・休憩・(同一再送)・休憩終了を打刻", async () => {
-    await clickText("打刻");
-    await selectOptionText("punch-store", "架空・本店");
+  await check("従業員: 直接打刻は停止(画面は案内のみ・APIは403)", async () => {
+    await empTab("打刻");
+    await waitFor(`document.querySelector('[data-testid=punch-qr-guide]')`, "QR打刻の案内");
+    if (await ev<boolean>(`[...document.querySelectorAll('button')].some(b=>['出勤','休憩開始','休憩終了','退勤'].includes(b.textContent.trim()))`)) throw new Error("直接打刻のボタンが残っている");
+    const r = await fetchJson("/api/talmo/employee/punch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "clock_in", requestKey: crypto.randomUUID().replace(/-/g, "") }) });
+    if (r.status !== 403) throw new Error(`直接打刻APIが拒否されない: ${r.status}`);
+    return "画面にボタンなし / API 403";
+  });
+  await check("従業員: QRを読み取って 出勤・休憩・(同一再送)・休憩終了を打刻", async () => {
+    // 店舗の表示セッションは管理ロールで作る(表示開始の追加認証UIは別の試験)。QRは同じ署名鍵でこの試験が発行する(実機のカメラ読取は対象外)
+    const sid = `e2e${crypto.randomBytes(8).toString("hex")}`;
+    await adminDb!.query(
+      `INSERT INTO punch_display_sessions (id, "companyId", "storeId", "issuedById", "tokenHash", "createdAt", "expiresAt")
+       SELECT $1, s."companyId", s.id, (SELECT id FROM users WHERE "loginId" = 'mgr-a1'), $2, now() - interval '1 minute', now() + interval '2 hours' FROM stores s WHERE s.name = '架空・本店'`,
+      [sid, crypto.createHash("sha256").update(sid).digest("hex")]
+    );
+    const store = (await adminDb!.query<{ id: string; companyId: string }>(`SELECT id, "companyId" FROM stores WHERE name = '架空・本店'`)).rows[0];
+    const qr = () => signQrToken({ companyId: store.companyId, storeId: store.id, sessionId: sid }, new Date(), E2E_QR_SECRET).token;
+    await nav(`/talmo/punch#t=${qr()}`);
+    await waitFor(`document.querySelector('[data-testid=punch-store]')?.innerText.includes('架空・本店')`, "店舗名の確認表示");
+    if ((await ev<string>(`location.hash`)) !== "") throw new Error("トークンがURLに残っている");
     await clickText("出勤");
-    await waitFor(`document.querySelector('[data-testid=punch-state]')?.innerText.includes('勤務中')`, "勤務中");
+    await waitFor(bodyHas("出勤を記録しました"), "出勤の記録");
     // 同じ requestKey の再送を2回 → サーバー側で1件のまま
     const k = crypto.randomUUID().replace(/-/g, "");
-    const send = () => fetchJson("/api/talmo/employee/punch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "break_start", requestKey: k }) });
+    const send = () => fetchJson("/api/talmo/employee/punch/confirm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: qr(), type: "break_start", requestKey: k }) });
     const a = await send(); const b = await send();
-    if (a.body.duplicate !== false || b.body.duplicate !== true) throw new Error(`再送が重複登録: ${JSON.stringify([a.body.duplicate, b.body.duplicate])}`);
-    await nav("/talmo/employee");
-    await waitFor(`document.querySelector('[data-testid=punch-state]')?.innerText.includes('休憩中')`, "休憩中");
+    if (a.body.duplicate !== false || b.body.duplicate !== true) throw new Error(`再送が重複登録: ${JSON.stringify([a.status, a.body, b.body.duplicate])}`);
+    await nav(`/talmo/punch#t=${qr()}`);
+    await waitFor(`[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='休憩終了' && !b.disabled)`, "休憩中(休憩終了が押せる)");
     await clickText("休憩終了");
-    await waitFor(`document.querySelector('[data-testid=punch-state]')?.innerText.includes('勤務中')`, "勤務中(休憩後)");
-    const n = await ev<number>(`document.querySelectorAll('ul li').length`);
+    await waitFor(bodyHas("休憩終了を記録しました"), "休憩終了の記録");
+    await nav("/talmo/employee");
+    await waitFor(`document.querySelector('[data-testid=home-punch-state]')?.innerText.includes('勤務中')`, "ホームに勤務中(休憩後)");
+    await nav("/talmo/employee?tab=punch"); // お知らせ等のリンクと同じ ?tab= で打刻画面が開く
+    await waitFor(`document.querySelector('[data-testid=punch-state]')?.innerText.includes('勤務中')`, "打刻画面にも勤務中(休憩後)");
     await shot("employee-punch");
-    return `再送は重複せず(duplicate=true) / 画面の行数${n}`;
+    return "QR確認→確定 / 再送は重複せず(duplicate=true) / URLからトークンを除去";
   });
   await check("従業員: 退勤の打刻漏れを理由付きで修正申請", async () => {
-    await clickText("修正申請");
+    await empTab("修正申請");
     await selectOptionText("fix-store", "架空・本店");
     await setById("fix-date", jstToday); await setById("fix-in", `${jstToday}T09:00`); await setById("fix-out", `${jstToday}T18:00`); await setById("fix-break", "60");
     await clickText("申請する");
@@ -406,14 +555,14 @@ async function main() {
     await setById("fix-reason", "退勤の押し忘れ(試験データ)");
     await clickText("申請する");
     await waitFor(bodyHas("申請しました(確認待ち)"), "申請完了");
-    await waitFor(bodyHas("確認待ち") && bodyHas("退勤の押し忘れ(試験データ)"), "履歴");
+    await waitFor(`${bodyHas("確認待ち")} && ${bodyHas("退勤の押し忘れ(試験データ)")}`, "履歴");
     await shot("employee-correction");
   });
   // 5. 店長: 差分確認・承認・締め
   await login("mgr-a1", "/talmo/manager");
   await check("店長: 打刻漏れ・修正申請を確認待ちとして確認", async () => {
     await clickText("勤怠確認");
-    await waitFor(bodyHas("退勤の打刻漏れ") && bodyHas("修正申請の確認待ち"), "確認待ちバッジ");
+    await waitFor(`${bodyHas("退勤の打刻漏れ")} && ${bodyHas("修正申請の確認待ち")}`, "確認待ちバッジ");
     await shot("manager-attendance-review");
     await clickText("勤怠締め");
     await waitFor(bodyHas("要確認 1件"), "締め不可");
@@ -428,6 +577,16 @@ async function main() {
     await clickText("承認");
     await waitFor(bodyHas("承認しました"), "承認");
   });
+  await check("店長: シフトから離れた打刻があれば確認(確認するまで締められない)", async () => {
+    await clickText("修正申請");
+    await waitFor(bodyHas("打刻の確認"), "打刻の確認欄");
+    const has = await ev<boolean>(`!!document.querySelector('[data-testid=punch-review]')`);
+    if (has) {
+      await clickText("この打刻でよい");
+      await waitFor(bodyHas("打刻を確認しました"), "確認済み");
+    }
+    return has ? "確認待ちの打刻を確認済みにした" : "確認待ちの打刻なし(シフトの範囲内)";
+  });
   await check("店長: 対象期間の勤怠を締める", async () => {
     await clickText("勤怠締め");
     await waitFor(bodyHas("締められます"), "締め可能");
@@ -438,7 +597,7 @@ async function main() {
     } else {
       await clickText("この期間の勤怠を締める");
     }
-    await waitFor(bodyHas("勤怠を締めました") || bodyHas("締め済み"), "締め完了");
+    await waitFor(`${bodyHas("勤怠を締めました")} || ${bodyHas("締め済み")}`, "締め完了");
     await shot("manager-closed");
   });
   if (KEYBOARD) {
@@ -566,10 +725,13 @@ async function main() {
   // 7. 従業員: 確定済み明細
   await login("emp-a1", "/talmo/employee");
   await check("従業員: 本人の確定済み明細だけを参照", async () => {
-    await clickText("給与明細");
-    await waitFor(bodyHas("確定") && bodyHas(ICHIRO_TOTAL), "明細");
+    await empTab("給与明細");
+    await waitFor(`${bodyHas("確定")} && ${bodyHas(ICHIRO_TOTAL)}`, "明細");
     if (await ev<boolean>(bodyHas("試験 二郎"))) throw new Error("他人の明細が見える");
-    const link = await ev<string>(`document.querySelector('a[href*=payslip-pdf]').getAttribute('href')`);
+    await clickText("PDFをダウンロード");
+    const pdfResource = "performance.getEntriesByType('resource').filter(e => new URL(e.name).pathname === '/api/talmo/employee/payslip-pdf').at(-1)?.name";
+    await waitFor(pdfResource, "PDFダウンロード要求");
+    const link = await ev<string>(`new URL(${pdfResource}).pathname + new URL(${pdfResource}).search`);
     const pdf = await fetchBin(link);
     if (pdf.status !== 200 || pdf.buf.subarray(0, 5).toString() !== "%PDF-") throw new Error("PDFが取得できない");
     fs.writeFileSync(path.join(OUT, "output-employee-payslip.pdf"), pdf.buf);
@@ -614,17 +776,40 @@ async function main() {
     const m = await ev<{ s: number; i: number }>("({s: document.documentElement.scrollWidth, i: window.innerWidth})");
     if (m.s > m.i) throw new Error(`横スクロール ${m.s}>${m.i}`);
     TOTP_KEYS["emp-a1"] = secret;
+    await clickTestId("account-home-link");
+    await waitFor("location.pathname === '/talmo/employee' && document.querySelector('[data-testid=employee-home]')", "セキュリティ設定のTALMOロゴから個人ページへ戻る");
     return "QRは画面内で生成・外部リソースなし / 回復コード10個 / 横スクロールなし";
   });
   await login("emp-a1", "/talmo/employee"); // 有効化後は、パスワードの後に確認画面を経由してログインできる
   await check("従業員: 2FA有効後のログインは確認画面を経由する", async () => "TOTP確認後に従業員画面へ");
 
+  await check("従業員: 自分の端末でログイン保持・復旧・解除", async () => {
+    await login("emp-a1", "/talmo/employee", true);
+    const { cookies } = await cdp.send<{ cookies: { name: string; secure: boolean; httpOnly: boolean }[] }>("Network.getCookies", { urls: [BASE] });
+    if (!cookies.some(c => c.name === "__Host-mor_device" && c.secure && c.httpOnly)) throw new Error("保持用Cookieがない");
+    await cdp.send("Network.deleteCookies", { name: "mor_session", url: BASE });
+    await nav("/talmo/employee?tab=prefs");
+    await waitFor("location.pathname === '/talmo/employee' && location.search === '?tab=prefs'", "ログインの自動復旧");
+    await waitFor("document.querySelector('[data-testid=pref-panel]')", "希望提出画面に戻る");
+    const profile = await fetchJson("/api/talmo/employee/private-profile");
+    const slips = await fetchJson("/api/talmo/employee/payslips");
+    if (profile.body.code !== "step_up_required" || slips.body.code !== "step_up_required") throw new Error("個人情報・給与明細の追加確認がない");
+    const logout = await fetchJson("/api/auth/logout", { method: "POST" });
+    if (logout.status !== 200) throw new Error("ログアウトできない");
+    await nav("/talmo/employee");
+    await waitFor("location.pathname === '/login' && document.getElementById('loginId')", "保持解除後のログイン画面");
+    return "自動復旧で希望提出へ / 給与明細と振込先に追加認証 / ログアウト後は再ログイン";
+  });
+
   // 画面幅の最終確認(主要ページを開いて横スクロール判定)
   for (const [who, id, landing] of [["employee", "emp-a1", "/talmo/employee"], ["manager", "mgr-a1", "/talmo/manager"], ["payroll", "pay-a", "/talmo/payroll"]] as const) {
     await login(id, landing);
     await check(`画面幅確認: ${who}`, async () => {
-      for (const t of await ev<string[]>(`[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent.trim())`)) {
-        await clickText(t);
+      const labels = who === "employee" && MOBILE
+        ? ["ホーム", "シフト", "打刻", "希望提出", "修正申請", "給与明細", "個人情報・振込口座"] // スマホ幅は下部ナビ(その他の下を含む)
+        : await ev<string[]>(`[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent.trim())`);
+      for (const t of labels) {
+        if (who === "employee") await empTab(t); else await clickText(t);
         await sleep(400);
         const m = await ev<{ s: number; i: number }>("({s: document.documentElement.scrollWidth, i: window.innerWidth})");
         if (m.s > m.i) throw new Error(`${t}タブで横スクロール ${m.s}>${m.i}`);
