@@ -8,15 +8,16 @@
  * - 通信できないときに打刻・保存はしない(この画面は読み取り専用)。
  */
 import { useEffect, useState } from "react";
-import { ChevronRight, QrCode } from "lucide-react";
+import { ArrowUpRight, CalendarDays, ChevronRight, ClipboardList, QrCode } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { StateBadge, api, hhmm, todayJst, wd } from "../kit";
+import { StateBadge, api, hhmm, jstDay, todayJst, wd } from "../kit";
 
 type PunchStateRes = {
   state: "off" | "working" | "break";
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
 type PeriodRes = { id: string; storeName: string; status: string; submitDeadline: string | null; preferences: unknown[] }[];
+type TodayShift = { id: string; startAt: string; endAt: string; storeName: string };
 type ProfileStatus =
   | { applicable: false }
   | { applicable: true; exists: boolean; complete: boolean; items: { key: string; label: string; done: boolean }[]; bankAccountConfigured: boolean };
@@ -57,8 +58,8 @@ function dateLabel(date: string) {
   return `${Number(date.slice(0, 4))}年${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日(${wd(date)})`;
 }
 
-const card = "rounded-lg border border-border bg-card p-4";
-const cardTitle = "mb-2 text-base font-bold text-primary";
+const card = "border-t border-talmo-divider pt-4 sm:pt-5";
+const cardTitle = "mb-3 text-base font-bold";
 
 function Retry({ what, onRetry }: { what: string; onRetry: () => void }) {
   return (
@@ -104,26 +105,33 @@ function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }
 
   if (month.s.status === "ok" && !month.s.data.applicable) return null;
   const d = month.s.status === "ok" && month.s.data.applicable ? month.s.data : null;
+  const hourlyWage = wage.status === "ok" && wage.data.applicable && wage.data.kind === "hourly" ? wage.data.hourlyWage : null;
   return (
     <section className={card} aria-labelledby="home-month-title" data-testid="home-month">
       <h2 id="home-month-title" className={cardTitle}>今月の勤務{d ? `(${Number(d.month.slice(5, 7))}月)` : ""}</h2>
       {month.s.status === "loading" && <p className="text-sm text-muted-foreground">読み込み中…</p>}
       {month.s.status === "error" && <Retry what="今月の勤務" onRetry={month.reload} />}
       {d && (
-        <dl className="grid grid-cols-2 gap-3 text-sm">
+        <dl className={`grid gap-x-2 gap-y-3 text-sm ${hourlyWage === null ? "grid-cols-2" : "grid-cols-3"}`}>
           <div className="min-w-0">
             <dt className="text-muted-foreground">実働時間</dt>
-            <dd className="text-lg font-bold tabular-nums" data-testid="home-month-hours">{hoursLabel(d.totalMinutes)}</dd>
+            <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-month-hours">{hoursLabel(d.totalMinutes)}</dd>
           </div>
           <div className="min-w-0">
             <dt className="text-muted-foreground">勤務日数</dt>
-            <dd className="text-lg font-bold tabular-nums" data-testid="home-month-days">{d.workDays}日</dd>
+            <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-month-days">{d.workDays}日</dd>
           </div>
+          {hourlyWage !== null && (
+            <div className="min-w-0" data-testid="home-wage">
+              <dt className="text-muted-foreground">現在の時給</dt>
+              <dd className="mt-1 text-[clamp(0.875rem,3.8vw,1.4rem)] leading-tight font-bold tabular-nums" data-testid="home-wage-value">{hourlyWage.toLocaleString("ja-JP")}円</dd>
+            </div>
+          )}
         </dl>
       )}
       {d && d.provisionalMinutes > 0 && (
         <p className="mt-2 text-xs text-muted-foreground" data-testid="home-month-provisional">
-          うち{hoursLabel(d.provisionalMinutes)}は、店長の締め前の打刻から計算した暫定値です(締めで確定します)。
+          うち{hoursLabel(d.provisionalMinutes)}は締め前の暫定値です。
         </p>
       )}
       {d && d.excludedDays > 0 && (
@@ -131,9 +139,9 @@ function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }
           退勤の打刻漏れ・確認待ちの申請がある日が{d.excludedDays}日あり、含めていません。
         </p>
       )}
-      {d && <p className="mt-1 text-xs text-muted-foreground">シフトの予定ではなく、打刻した実績です。休憩は除いています。</p>}
+      {d && <p className="mt-2 text-xs text-muted-foreground">打刻実績から休憩を差し引いた時間です。</p>}
 
-      <div className="mt-3 border-t border-border pt-3 text-sm" data-testid="home-wage">
+      {(!d || hourlyWage === null) && <div className="mt-3 text-sm" data-testid="home-wage">
         {wage.status === "loading" && <span className="text-muted-foreground">時給を確認中…</span>}
         {wage.status === "error" && <span role="status">時給を表示できませんでした。</span>}
         {wage.status === "locked" && (
@@ -150,7 +158,7 @@ function MonthCard({ month }: { month: ReturnType<typeof useApi<MonthSummary>> }
             {wage.data.kind === "unset" && <span data-testid="home-wage-value">未設定(給与担当にご確認ください)</span>}
           </p>
         )}
-      </div>
+      </div>}
     </section>
   );
 }
@@ -173,7 +181,7 @@ function PasswordCard() {
   return (
     <section className={card} aria-labelledby="home-password-title" data-testid="home-password">
       <h2 id="home-password-title" className={cardTitle}>パスワード変更</h2>
-      <p className="mb-3 text-sm">登録済みの認証用メールアドレスに、パスワード再設定のリンクを送ります。メールの宛先はここでは変更できません。</p>
+      <p className="mb-3 text-sm text-muted-foreground">登録済みの認証用メールに再設定リンクを送ります。</p>
       <Button type="button" variant="outline" className="h-12 w-full sm:w-auto" disabled={busy} data-testid="home-password-send" onClick={() => void send()}>
         {busy ? "送信を依頼中…" : "パスワード変更のメールを送る"}
       </Button>
@@ -199,6 +207,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
   const periods = useApi<PeriodRes>("employee/periods");
   const profile = useApi<ProfileStatus>("employee/private-profile/status");
   const month = useApi<MonthSummary>("employee/month-summary");
+  const todayShifts = useApi<TodayShift[]>(`employee/shifts?from=${today}&to=${today}`);
 
   // 締切前で、まだ1日も出していない受付中の期間だけを「未提出」として出す(締切が無い・過ぎている・取得できない場合は出さない)
   const pendingPrefs = periods.s.status === "ok"
@@ -209,15 +218,26 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
   const lastEvent = punch.s.status === "ok" ? punch.s.data.events.filter((e) => e.workDate === today).at(-1) : undefined;
 
   return (
-    <div className="flex flex-col gap-4" data-testid="employee-home">
-      <div>
-        <p className="text-sm text-muted-foreground">今日</p>
-        <p className="text-2xl font-bold" data-testid="home-date">{dateLabel(today)}</p>
-      </div>
-
-      <section className={card} aria-labelledby="home-punch-title">
-        <h2 id="home-punch-title" className={cardTitle}>打刻</h2>
-        {punch.s.status === "loading" && <p className="text-sm text-muted-foreground">読み込み中…</p>}
+    <div className="flex flex-col gap-5 sm:gap-6" data-testid="employee-home">
+      <section className="rounded-lg bg-talmo-paper px-4 py-4 sm:px-6 sm:py-5" aria-labelledby="home-punch-title">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <h2 id="home-punch-title" className="text-base font-bold">今日の勤務</h2>
+          <p className="text-sm tabular-nums text-muted-foreground" data-testid="home-date">{dateLabel(today)}</p>
+        </div>
+        <div className="mt-3" data-testid="home-today-shifts">
+          {todayShifts.s.status === "loading" && <p className="text-sm text-muted-foreground">今日のシフトを確認中…</p>}
+          {todayShifts.s.status === "error" && <Retry what="今日のシフト" onRetry={todayShifts.reload} />}
+          {todayShifts.s.status === "ok" && (todayShifts.s.data.length === 0
+            ? <p className="text-lg font-semibold">今日の公開シフトはありません</p>
+            : <ul className="space-y-2">{todayShifts.s.data.map((shift) => (
+              <li key={shift.id} className="min-w-0">
+                <p className="text-2xl leading-tight font-bold tabular-nums">{hhmm(shift.startAt)} <span aria-hidden="true">–</span><span className="sr-only">から</span> {jstDay(shift.endAt) > today && <span className="text-base">翌 </span>}{hhmm(shift.endAt)}</p>
+                <p className="mt-0.5 break-words text-sm text-muted-foreground">{shift.storeName}</p>
+              </li>
+            ))}</ul>)}
+        </div>
+        <div className="mt-4 border-t border-talmo-divider pt-3">
+        {punch.s.status === "loading" && <p className="text-sm text-muted-foreground">打刻状況を確認中…</p>}
         {punch.s.status === "error" && (
           <div className="flex flex-col gap-2">
             <p className="text-sm" role="status">打刻の状況を表示できません。{punch.s.error}</p>
@@ -225,30 +245,38 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
           </div>
         )}
         {punch.s.status === "ok" && (
-          <p className="flex flex-wrap items-center gap-2 text-base" data-testid="home-punch-state">
-            いまは
+          <p className="flex flex-wrap items-center gap-2 text-sm" data-testid="home-punch-state">
+            <span className="sr-only">現在の勤務状態</span>
             <StateBadge kind={punch.s.data.state === "off" ? "info" : punch.s.data.state === "working" ? "ok" : "warn"}>{STATE_LABEL[punch.s.data.state]}</StateBadge>
             {lastEvent && <span className="text-sm text-muted-foreground">最後の打刻: {PUNCH_LABEL[lastEvent.type] ?? lastEvent.type} {hhmm(lastEvent.occurredAt)}</span>}
           </p>
         )}
-        <div className="mt-3 flex items-start gap-3 text-sm">
-          <QrCode className="mt-0.5 size-6 shrink-0 text-primary" aria-hidden="true" />
-          <p>店に着いたら、店の画面に出ているQRコードをスマートフォンの標準カメラで読み取ってください。</p>
-        </div>
-        <div className="mt-3">
-          <Button type="button" variant="outline" className="h-11 w-full sm:w-auto" onClick={() => go("punch")}>打刻のしかたを見る</Button>
+        <Button type="button" className="mt-3 h-12 w-full justify-between px-3 text-base sm:max-w-64" onClick={() => go("punch")}>
+          <span className="flex items-center gap-2"><QrCode className="size-5" aria-hidden="true" />QR打刻の案内</span>
+          <ArrowUpRight className="size-4" aria-hidden="true" />
+        </Button>
+        <p className="mt-2 text-xs text-muted-foreground">店舗のQRをスマホの標準カメラで読み取ります。</p>
         </div>
       </section>
 
-      <MonthCard month={month} />
+      <section aria-label="シフトの操作" className="divide-y divide-talmo-divider">
+        <button type="button" className="flex min-h-12 w-full items-center gap-3 text-left text-sm font-semibold" onClick={() => go("shifts")}>
+          <CalendarDays className="size-5 shrink-0 text-primary" aria-hidden="true" />シフトを見る
+          <ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" />
+        </button>
+        <button type="button" className="flex min-h-12 w-full items-center gap-3 text-left text-sm font-semibold" onClick={() => go("prefs")}>
+          <ClipboardList className="size-5 shrink-0 text-primary" aria-hidden="true" />希望を出す
+          {pendingPrefs.length > 0 && <span className="ml-auto text-xs text-warn-text">未提出 {pendingPrefs.length}件</span>}
+          <ChevronRight className={`size-4 text-muted-foreground ${pendingPrefs.length === 0 ? "ml-auto" : ""}`} aria-hidden="true" />
+        </button>
+      </section>
 
       {periods.s.status === "ok" && pendingPrefs.length > 0 && (
-        <section className={card} aria-labelledby="home-pref-title" data-testid="home-pref-pending">
-          <h2 id="home-pref-title" className={cardTitle}>希望シフト</h2>
+        <section className="-mt-4 bg-talmo-paper px-3 py-2" aria-label="希望シフトの締切" data-testid="home-pref-pending">
           <ul className="flex flex-col gap-1 text-sm">
             {pendingPrefs.map((p) => (
               <li key={p.id}>
-                {p.storeName}の希望がまだ出ていません。
+                <span className="mr-2">{p.storeName}</span>
                 <span className="font-semibold">
                   締切 {new Date(p.submitDeadline as string).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}
                 </span>
@@ -258,10 +286,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
         </section>
       )}
 
-      <section aria-label="よく使う操作" className="grid grid-cols-2 gap-3">
-        <Button type="button" variant="outline" className="h-12" onClick={() => go("shifts")}>シフトを見る</Button>
-        <Button type="button" variant={pendingPrefs.length > 0 ? "default" : "outline"} className="h-12" onClick={() => go("prefs")}>希望を出す</Button>
-      </section>
+      <MonthCard month={month} />
 
       {profile.s.status === "loading" && <p className="text-sm text-muted-foreground">個人情報の入力状況を確認中…</p>}
       {profile.s.status === "error" && (
@@ -277,14 +302,13 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
             <p className="text-sm" data-testid="home-profile-complete">すべて登録済みです。</p>
           ) : (
             <>
-              <p className="mb-2 text-sm">未登録の項目があります。タップして入力してください。</p>
-              <ul className="divide-y divide-border rounded-md border border-border">
+              <ul className="divide-y divide-talmo-divider">
                 {profile.s.data.items.filter((i) => !i.done).map((i) => (
                   <li key={i.key}>
                     <button
                       type="button"
                       data-testid={`home-missing-${i.key}`}
-                      className="flex min-h-12 w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-h-12 w-full items-center justify-between gap-2 py-2 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => go("private", PROFILE_FOCUS[i.key])}
                     >
                       <span className="font-medium">{i.label}</span>

@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { StateBadge, api } from "../kit";
@@ -137,15 +138,18 @@ export function PunchConfirm() {
 
   if (done) {
     return (
-      <div className="flex flex-col gap-3" data-testid="punch-done">
-        <p role="status" className="text-lg font-semibold">{LABEL[done.type] ?? done.type}を記録しました{done.duplicate ? "(すでに記録済みです)" : ""}</p>
-        <p className="text-sm text-muted-foreground">記録した時刻: {new Date(done.occurredAt).toLocaleTimeString("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false })}</p>
+      <div className="flex flex-col gap-4" data-testid="punch-done">
+        <div className="rounded-lg bg-talmo-leaf p-4">
+          <CheckCircle2 className="mb-2 size-6 text-primary" aria-hidden="true" />
+          <p role="status" className="text-lg font-bold">{LABEL[done.type] ?? done.type}を記録しました{done.duplicate ? "(すでに記録済みです)" : ""}</p>
+          <p className="mt-1 text-sm tabular-nums text-muted-foreground">記録した時刻: {new Date(done.occurredAt).toLocaleTimeString("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false })}</p>
+        </div>
         {done.needsReview && (
           <Alert>
             <AlertDescription>公開シフトの時刻と離れている(またはシフトがない)ため、店長の確認に回りました。実際に働いた時刻と違う場合は「修正申請」から申告してください。</AlertDescription>
           </Alert>
         )}
-        <Link href="/talmo/employee" className="text-sm underline">個人ページへ戻る</Link>
+        <Link href="/talmo/employee" className="inline-flex min-h-11 items-center self-start text-sm font-semibold text-primary underline">個人ページへ戻る</Link>
       </div>
     );
   }
@@ -166,21 +170,21 @@ export function PunchConfirm() {
       {!preview && !error && <p className="text-sm text-muted-foreground">確認しています…</p>}
       {preview && (
         <div className="flex flex-col gap-3">
-          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-base">
-            <dt className="text-muted-foreground">店舗</dt><dd className="font-semibold" data-testid="punch-store">{preview.store.name}</dd>
-            <dt className="text-muted-foreground">本人</dt><dd className="font-semibold" data-testid="punch-employee">{preview.employeeName}</dd>
-            <dt className="text-muted-foreground">現在</dt><dd><StateBadge kind={preview.state === "off" ? "info" : preview.state === "working" ? "ok" : "warn"}>{STATE_LABEL[preview.state]}</StateBadge></dd>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-2 rounded-lg bg-talmo-paper p-4 text-sm">
+            <dt className="text-muted-foreground">店舗</dt><dd className="break-words text-lg font-bold" data-testid="punch-store">{preview.store.name}</dd>
+            <dt className="text-muted-foreground">本人</dt><dd className="break-words font-semibold" data-testid="punch-employee">{preview.employeeName}</dd>
+            <dt className="text-muted-foreground">勤務状態</dt><dd><StateBadge kind={preview.state === "off" ? "info" : preview.state === "working" ? "ok" : "warn"}>{STATE_LABEL[preview.state]}</StateBadge></dd>
           </dl>
           {preview.otherStoreInProgress && (
             <Alert><AlertDescription>別の店舗で勤務中です。休憩・退勤は、勤務中の店舗のQRで行ってください。</AlertDescription></Alert>
           )}
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:gap-3">
             {(["clock_in", "break_start", "break_end", "clock_out"] as const).map((t) => (
               <Button
                 key={t}
                 size="lg"
                 className="h-14 text-base"
-                variant={t === "clock_out" ? "destructive" : "default"}
+                variant={t === "clock_out" || !preview.allowed.includes(t) ? "outline" : "default"}
                 disabled={!preview.allowed.includes(t) || busy || remaining === 0}
                 onClick={() => confirm(t)}
               >

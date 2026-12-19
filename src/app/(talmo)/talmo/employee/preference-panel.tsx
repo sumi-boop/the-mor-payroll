@@ -191,9 +191,9 @@ export function PreferencePanel() {
 
   return (
     <Section title="希望シフトの提出">
-      <div className="flex flex-col gap-3" data-testid="pref-panel">
-        <div className="rounded-xl border border-border bg-card p-3 shadow-sm">
-          <label htmlFor="pref-period" className="text-sm font-semibold text-primary">勤務先・期間</label>
+      <div className="flex flex-col gap-4" data-testid="pref-panel">
+        <div>
+          <label htmlFor="pref-period" className="text-sm font-semibold">勤務先・期間</label>
           <select id="pref-period" className={cn(selectCls, "mt-1 h-12 min-w-0 truncate text-base")} value={periodId} onChange={(e) => choosePeriod(e.target.value)}>
             {periods.map((p) => {
               const n = Object.keys(pruneEdits(savedMap(p.preferences), edits[p.id] ?? {})).length;
@@ -207,10 +207,8 @@ export function PreferencePanel() {
           {period && (
             <div className="mt-2 min-w-0 text-sm" data-testid="pref-period-detail">
               <p>
-                <span className="rounded border border-border px-1.5 py-0.5 text-xs font-semibold" data-testid="pref-period-status">{locked ? "公開済み" : "受付中"}</span>
-                <span className="ml-2 tabular-nums text-muted-foreground">{ymd(period.startDate)}〜{ymd(period.endDate)}</span>
+                <span className="text-xs font-semibold text-primary" data-testid="pref-period-status">{locked ? "公開済み" : "受付中"}</span>
               </p>
-              <p className="mt-1 break-words font-medium [overflow-wrap:anywhere]">{period.storeName}</p>
             </div>
           )}
           {period?.submitDeadline && !locked && (
@@ -230,8 +228,8 @@ export function PreferencePanel() {
         )}
 
         {period && block && (
-          <div className="min-w-0 rounded-xl border border-border bg-card p-3 shadow-sm">
-            <div role="group" aria-label="表示の期間" className="mb-2 grid grid-cols-3 gap-1" data-testid="pref-view-switch">
+          <div className="min-w-0 border-y border-talmo-divider py-3">
+            <div role="group" aria-label="表示の期間" className="mb-3 grid grid-cols-3 gap-1 rounded-lg bg-talmo-paper p-1" data-testid="pref-view-switch">
               {VIEW_MODES.map((m) => (
                 <button
                   key={m}
@@ -240,8 +238,8 @@ export function PreferencePanel() {
                   data-testid={`pref-view-${m}`}
                   onClick={() => changeMode(m)}
                   className={cn(
-                    "min-h-11 min-w-0 rounded-lg border px-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    mode === m ? "border-primary bg-primary/10 font-bold text-primary" : "border-border"
+                    "min-h-11 min-w-0 rounded-md px-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    mode === m ? "bg-primary font-bold text-primary-foreground" : "font-medium text-muted-foreground"
                   )}
                 >
                   {VIEW_LABEL[m]}
@@ -249,18 +247,18 @@ export function PreferencePanel() {
               ))}
             </div>
             <div className="mb-2 flex items-center justify-between gap-2">
-              <Button type="button" variant="outline" className="h-11 min-w-11 px-2" aria-label={`前の${VIEW_LABEL[mode]}へ`} disabled={block.start <= period.startDate} onClick={() => moveBlock(-1)}>
+              <Button type="button" variant="ghost" className="h-11 min-w-11 px-2 text-primary" aria-label={`前の${VIEW_LABEL[mode]}へ`} disabled={block.start <= period.startDate} onClick={() => moveBlock(-1)}>
                 <ChevronLeft className="size-5" aria-hidden="true" />
               </Button>
-              <h3 className="min-w-0 text-center text-base font-bold text-primary" aria-live="polite" data-testid="pref-block-title">{blockTitle(mode, block)}</h3>
-              <Button type="button" variant="outline" className="h-11 min-w-11 px-2" aria-label={`次の${VIEW_LABEL[mode]}へ`} disabled={block.end >= period.endDate} onClick={() => moveBlock(1)}>
+              <h3 className="min-w-0 text-center text-base font-bold" aria-live="polite" data-testid="pref-block-title">{blockTitle(mode, block)}</h3>
+              <Button type="button" variant="ghost" className="h-11 min-w-11 px-2 text-primary" aria-label={`次の${VIEW_LABEL[mode]}へ`} disabled={block.end >= period.endDate} onClick={() => moveBlock(1)}>
                 <ChevronRight className="size-5" aria-hidden="true" />
               </Button>
             </div>
             <div className="grid grid-cols-7 gap-px text-center text-xs font-semibold text-muted-foreground" aria-hidden="true">
               {weekHeader(mode).map((w) => <span key={w} className="py-1">{w}</span>)}
             </div>
-            <div className="grid grid-cols-7 gap-1" role="group" aria-label={`${blockTitle(mode, block)}のカレンダー`}>
+            <div className="grid grid-cols-7 gap-px" role="group" aria-label={`${blockTitle(mode, block)}のカレンダー`}>
               {blockCells(mode, block).map((date, i) => {
                 if (!date) return <span key={`b${i}`} aria-hidden="true" />;
                 const inside = inPeriod(date, period.startDate, period.endDate);
@@ -278,28 +276,21 @@ export function PreferencePanel() {
                     aria-label={inside ? `${longDay(date)}、${entryLabel(e)}、${STATUS_LABEL[st]}${isSel ? "、編集中の日" : ""}` : `${longDay(date)}、期間外`}
                     onClick={() => pick(date)}
                     className={cn(
-                      "flex min-h-14 min-w-0 flex-col items-center justify-start gap-0.5 rounded-lg border px-0.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      !inside && "border-transparent text-muted-foreground/40",
-                      inside && st === "empty" && "border-border bg-card",
-                      inside && st === "submitted" && "border-primary bg-primary/10",
-                      inside && st === "editing" && "border-dashed border-warn-field-border bg-warn-field",
-                      isSel && "ring-2 ring-primary",
+                      "flex min-h-14 min-w-0 flex-col items-center justify-start gap-0.5 rounded-md px-0.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      !inside && "text-muted-foreground/50",
+                      inside && st === "submitted" && "bg-talmo-leaf",
+                      inside && st === "editing" && "bg-talmo-paper text-warn-text",
+                      isSel && "font-bold ring-1 ring-inset ring-primary",
                       date === today && "font-bold underline"
                     )}
                   >
-                    <span className="tabular-nums">{Number(date.slice(8, 10))}</span>
+                    <span className="text-sm tabular-nums">{Number(date.slice(8, 10))}</span>
                     {inside && e && <span className="text-[10px] font-semibold leading-3" aria-hidden="true">{e.kind === "work" ? "勤務" : "休み"}</span>}
                     {inside && st !== "empty" && <span className="text-[9px] leading-3" aria-hidden="true">{st === "submitted" ? "提出済" : "編集中"}</span>}
                   </button>
                 );
               })}
             </div>
-            <ul className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground" aria-label="表示の見方">
-              <li><span className="rounded border border-primary bg-primary/10 px-1">提出済</span> 提出済み</li>
-              <li><span className="rounded border border-dashed border-warn-field-border bg-warn-field px-1">編集中</span> 未提出の編集</li>
-              <li><span className="rounded border border-border px-1">&nbsp;&nbsp;</span> 未入力</li>
-              <li>勤務=勤務希望 / 休み=休み希望</li>
-            </ul>
             {!locked && !selected && <p className="mt-2 text-sm text-muted-foreground">日付をタップして、希望を入力してください。</p>}
           </div>
         )}
@@ -309,14 +300,14 @@ export function PreferencePanel() {
             ref={editorRef}
             aria-label={`${longDay(selected)}の希望入力`}
             data-testid="pref-editor"
-            className="flex flex-col gap-3 rounded-xl border-2 border-primary bg-card p-3 shadow-sm"
+            className="flex flex-col gap-3 rounded-lg bg-talmo-paper p-3 sm:p-4"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-base font-bold text-primary">{longDay(selected)}</h3>
-                <p className="break-words text-sm [overflow-wrap:anywhere]">勤務先: <span className="font-semibold">{period.storeName}</span></p>
+                <h3 className="font-bold">{longDay(selected)}</h3>
+                <p className="break-words text-sm text-muted-foreground [overflow-wrap:anywhere]">{period.storeName}</p>
               </div>
-              <span className="shrink-0 rounded border border-border px-2 py-0.5 text-xs" data-testid="pref-editor-status">{STATUS_LABEL[dayStatus(saved, periodEdits, selected)]}</span>
+              <span className="shrink-0 text-xs font-semibold text-primary" data-testid="pref-editor-status">{STATUS_LABEL[dayStatus(saved, periodEdits, selected)]}</span>
             </div>
 
             <div className="flex flex-col gap-1">
@@ -341,22 +332,20 @@ export function PreferencePanel() {
             </div>
 
             {selEntry?.kind === "work" && (
-              <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-start" className="text-sm font-medium">開始時刻</label>
-                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 text-base" disabled={locked} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
+                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
                 </div>
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-end" className="text-sm font-medium">終了時刻</label>
-                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 text-base" disabled={locked} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
+                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
                 </div>
                 {validateEntry(selEntry) ? (
-                  <p role="alert" className="text-sm text-error-text">{validateEntry(selEntry)}</p>
+                  <p role="alert" className="col-span-2 text-sm text-error-text">{validateEntry(selEntry)}</p>
                 ) : crossesMidnight(selEntry) ? (
-                  <p className="text-sm text-muted-foreground" data-testid="pref-overnight">終了は翌日の {selEntry.endTime} として提出します(日またぎ)。</p>
-                ) : (
-                  <p className="text-xs text-muted-foreground">終了が開始より前の時刻なら、翌日の終了(日またぎ)として扱います。</p>
-                )}
+                  <p className="col-span-2 text-sm text-muted-foreground" data-testid="pref-overnight">終了は翌日の {selEntry.endTime} として提出します。</p>
+                ) : null}
               </div>
             )}
             {selEntry?.kind === "off" && <p className="text-sm text-muted-foreground">この日は休み希望として提出します。</p>}
@@ -371,8 +360,7 @@ export function PreferencePanel() {
         )}
 
         {(changedCount > 0 || act.phase === "saving") && !locked ? (
-          // 未提出の編集があるとき(と送信中)だけ、下に貼り付く強い枠。下のナビの上に載せて隠さない
-          <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-10 -mx-1 rounded-xl border-2 border-primary bg-card/95 p-2 shadow-md backdrop-blur md:bottom-0" data-testid="pref-submit-bar">
+          <div className="sticky bottom-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom))] z-10 border-t border-talmo-divider bg-card py-2 md:bottom-0" data-testid="pref-submit-bar">
             <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1 text-sm [overflow-wrap:anywhere]" data-testid="pref-summary">
               <span data-testid="pref-unsubmitted-total">
                 未提出の編集 <strong className="tabular-nums">{changedCount}</strong>日分
@@ -383,7 +371,7 @@ export function PreferencePanel() {
             <Button className="h-12 w-full text-base" disabled={act.phase === "saving"} onClick={() => void submit()}>
               {act.phase === "saving" ? "提出中…" : "提出する"}
             </Button>
-            <StatusLine phase={act.phase} message={act.message} />
+            {act.phase !== "unsaved" && <StatusLine phase={act.phase} message={act.message} />}
           </div>
         ) : (
           // 変更0件: 貼り付かない短い表示。提出ボタンは出さない。成功/エラーは直近の結果だけ残す

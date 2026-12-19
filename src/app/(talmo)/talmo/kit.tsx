@@ -125,22 +125,24 @@ export function Field({ label, htmlFor, children, className }: { label: string; 
 
 export function Section({ title, children, className }: { title: string; children: React.ReactNode; className?: string }) {
   return (
-    <section className={cn("border-t border-border bg-card pt-4 first:border-t-0 first:pt-0", className)}>
-      <h2 className="mb-3 text-base font-bold text-primary">{title}</h2>
+    <section className={cn("border-t border-talmo-divider pt-5 first:border-t-0 first:pt-0", className)}>
+      <h2 className="mb-4 text-lg leading-snug font-bold">{title}</h2>
       {children}
     </section>
   );
 }
 
+export const tabTriggerClass = "-mb-px min-h-11 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
 export function TabShell({ tabs, defaultValue }: { tabs: { value: string; label: string; content: React.ReactNode }[]; defaultValue?: string }) {
   return (
     <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex flex-col gap-6">
-      <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-border">
+      <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-talmo-divider">
         {tabs.map((t) => (
           <Tabs.Trigger
             key={t.value}
             value={t.value}
-            className="-mb-px min-h-10 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={tabTriggerClass}
           >
             {t.label}
           </Tabs.Trigger>

@@ -15,11 +15,11 @@ export default async function LoginPage({
   const tryRestore = sp.passwordChanged !== "1" && sp.registered !== "1" && (await hasTrustedDeviceCookie());
   const next = safeRelativeNext(sp.next) ?? undefined;
   return (
-    <div className="flex flex-1 items-center justify-center bg-background p-6">
-      <div className="w-full max-w-sm rounded-lg border border-border bg-card p-8">
-        <div className="mb-6 text-center">
-          <h1 className="text-xl font-bold text-primary">TALMO</h1>
-          <p className="mt-1 text-sm text-muted-foreground">給与明細自動作成システム</p>
+    <div className="flex flex-1 justify-center bg-background px-5 pt-[calc(3rem+env(safe-area-inset-top))] pb-8 sm:items-center sm:py-8">
+      <div className="w-full max-w-sm">
+        <div className="mb-7">
+          <h1 className="text-3xl font-bold tracking-wide text-primary">TALMO</h1>
+          <p className="mt-1 text-sm text-muted-foreground">シフト・勤怠・給与</p>
         </div>
         {sp.passwordChanged === "1" && (
           <Alert variant="success" className="mb-4">
@@ -32,8 +32,8 @@ export default async function LoginPage({
           </Alert>
         )}
         <LoginForm tryRestore={tryRestore} next={next} />
-        <p className="mt-4 text-center text-sm">
-          <Link href="/forgot-password" className="text-primary underline">パスワードをお忘れの方</Link>
+        <p className="mt-3 text-center text-sm">
+          <Link href="/forgot-password" className="inline-flex min-h-11 items-center text-primary underline">パスワードをお忘れの方</Link>
         </p>
       </div>
     </div>

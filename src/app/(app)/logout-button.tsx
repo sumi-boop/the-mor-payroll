@@ -26,7 +26,7 @@ export function LogoutButton() {
   }
   return (
     <>
-      <Button variant="outline" size="sm" onClick={handleLogout}>
+      <Button variant="outline" size="sm" className="min-h-11" onClick={handleLogout}>
         ログアウト
       </Button>
       {error && <span role="alert" className="text-xs text-error-text">{error}</span>}

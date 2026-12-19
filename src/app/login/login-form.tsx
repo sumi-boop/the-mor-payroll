@@ -113,6 +113,7 @@ export function LoginForm({ tryRestore = false, next }: { tryRestore?: boolean; 
           id="loginId"
           name="loginId"
           autoComplete="username"
+          className="h-12 text-base"
           value={loginId}
           onChange={(e) => setLoginId(e.target.value)}
           required
@@ -125,12 +126,13 @@ export function LoginForm({ tryRestore = false, next }: { tryRestore?: boolean; 
           name="password"
           type="password"
           autoComplete="current-password"
+          className="h-12 text-base"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           required
         />
       </div>
-      <Button type="submit" disabled={loading} className="mt-2">
+      <Button type="submit" disabled={loading} className="mt-2 h-12 text-base">
         {loading ? "ログイン中..." : "ログイン"}
       </Button>
     </form>

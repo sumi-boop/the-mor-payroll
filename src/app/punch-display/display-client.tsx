@@ -82,8 +82,8 @@ export function DisplayClient() {
 
   const valid = shown !== null && left !== null && left > 0;
   return (
-    <main className="mx-auto flex w-full max-w-xl flex-1 flex-col items-center justify-center gap-4 px-4 py-6 text-center">
-      <p className="text-lg font-bold text-primary">TALMO 打刻</p>
+    <main className="mx-auto flex w-full max-w-xl flex-1 flex-col items-center justify-center gap-5 px-5 py-8 text-center">
+      <h1 className="text-sm font-semibold text-primary">TALMO 打刻</h1>
       {view.kind === "loading" && <p>読み込み中…</p>}
       {view.kind === "unpaired" && (
         <p role="alert">この端末は表示につながっていません。店長または給与担当が「打刻QR表示」で開始したリンクを、この端末で開いてください。</p>
@@ -91,19 +91,21 @@ export function DisplayClient() {
       {view.kind === "stopped" && <p role="alert" className="text-lg">{view.message}</p>}
       {shown && (
         <>
-          <p className="text-xl font-semibold" data-testid="display-store">{shown.storeName}</p>
-          {valid ? (
-            <div className="w-full max-w-sm" data-testid="display-qr">
-              <QrCode value={shown.url} label={`${shown.storeName}の打刻用QR`} />
-            </div>
-          ) : (
-            <p role="status" className="text-lg">QRを更新しています…</p>
-          )}
-          <p className="text-base">スマートフォンの標準カメラでQRを読み取り、出勤・休憩・退勤を選んでください</p>
+          <p className="max-w-full break-words text-2xl font-bold" data-testid="display-store">{shown.storeName}</p>
+          <div className="grid aspect-square w-full max-w-64 place-items-center">
+            {valid ? (
+              <div className="grid w-full place-items-center" data-testid="display-qr">
+                <QrCode value={shown.url} label={`${shown.storeName}の打刻用QR`} />
+              </div>
+            ) : (
+              <p role="status" className="text-sm text-muted-foreground">QRを更新しています…</p>
+            )}
+          </div>
+          <p className="text-base">スマートフォンの標準カメラで読み取って打刻</p>
           <p className="text-xs text-muted-foreground">QRは30秒ごとに自動で更新されます{view.kind === "retry" && "(通信を再試行しています)"}</p>
         </>
       )}
-      <p className="text-xs text-muted-foreground">この画面にはログイン情報も個人情報も保存されません。閉じる・再読込すると、再度つなぎ直しが必要です。</p>
+      <p className="text-xs text-muted-foreground">表示を終了した後は、店長画面からつなぎ直してください。</p>
     </main>
   );
 }

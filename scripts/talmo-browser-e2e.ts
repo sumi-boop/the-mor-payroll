@@ -244,7 +244,13 @@ async function setup() {
   const { DATABASE_URL: _admin, ...serverBase } = env as Record<string, string | undefined>; // アプリ本体には管理・バッチのURLを渡さない
   void _admin;
   delete serverBase.TALMO_BATCH_DATABASE_URL;
-  const serverEnv = <NodeJS.ProcessEnv><unknown>{ ...serverBase, TALMO_SCHEDULER_SECRET: crypto.randomBytes(32).toString("hex"), TALMO_PUNCH_QR_SECRET: E2E_QR_SECRET, TALMO_EMAIL_PROVIDER: "" };
+  const serverEnv = <NodeJS.ProcessEnv><unknown>{
+    ...serverBase,
+    TALMO_SCHEDULER_SECRET: crypto.randomBytes(32).toString("hex"),
+    TALMO_PUNCH_QR_SECRET: E2E_QR_SECRET,
+    TALMO_PUBLIC_BASE_URL: "https://talmo.example.test",
+    TALMO_EMAIL_PROVIDER: "",
+  };
   try { await fetch(`${BASE}/login`); throw new Error(`ポート${PORT}が使用中です`); } catch (e) { if (e instanceof Error && e.message.startsWith("ポート")) throw e; }
   server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...serverEnv, NEXT_TELEMETRY_DISABLED: "1" }, stdio: process.env.E2E_SERVER_LOG ? ["ignore", fs.openSync(process.env.E2E_SERVER_LOG, "a"), fs.openSync(process.env.E2E_SERVER_LOG, "a")] : "ignore", detached: true });
   for (let i = 0; i < 80; i++) { try { if ((await fetch(`${BASE}/login`)).ok) break; } catch {} await sleep(500); }
@@ -362,7 +368,7 @@ async function main() {
     await ev("document.querySelector('[data-testid=home-month]').scrollIntoView({ block: 'start', behavior: 'instant' })");
     await shot("employee-month-summary");
     await clickTestId("home-password-send");
-    await waitFor("document.querySelector('[data-testid=home-password-result]')?.textContent.includes('メールの送信設定が未完了')", "配信設定未完了の案内");
+    await waitFor("document.querySelector('[data-testid=home-password-result]')?.textContent.includes('認証用のメールアドレスが登録されていない')", "認証用メールが未登録の案内");
     await shot("employee-password-request");
     // 未登録の行をタップすると、該当フォームの入力欄へ移る(口座→金融機関コード)
     if (want.includes("bank")) {
@@ -426,7 +432,7 @@ async function main() {
     await ev(`document.querySelector('[data-pref-date=${q(prefOff)}]').click()`);
     await waitFor(`document.querySelector('[aria-label=${q(dayLabel(prefOff) + "の希望")}]')`, "休み希望の入力欄");
     await setByLabel(`${dayLabel(prefOff)}の希望`, "off");
-    if (!(await ev<boolean>(bodyHas("未保存の変更があります")))) throw new Error("未保存表示が出ない");
+    await waitFor(`document.querySelector('[data-testid=pref-unsubmitted-total]')?.innerText.includes('2日分')`, "未提出の編集2日分の表示");
     await shot("employee-pref-unsaved");
     await clickText("提出する");
     await waitFor(bodyHas("2日分を提出しました"), "提出完了");
@@ -505,6 +511,9 @@ async function main() {
     await waitFor(`(() => { const detail = document.querySelector('[data-testid=day-detail]'); return detail?.innerText.includes('第2版') && detail.innerText.includes('09:30 〜 18:00'); })()`, "公開シフトの当日詳細");
     if (await ev<boolean>(bodyHas("試験 二郎"))) throw new Error("他人のシフトが見える");
     await shot("employee-shifts");
+    await empTab("ホーム");
+    await waitFor(`(() => { const detail = document.querySelector('[data-testid=home-today-shifts]')?.textContent; return detail?.includes('09:30') && detail.includes('18:00'); })()`, "ホームの今日の公開シフト");
+    await shot("employee-today-shift");
   });
   await check("従業員: 直接打刻は停止(画面は案内のみ・APIは403)", async () => {
     await empTab("打刻");
@@ -515,13 +524,30 @@ async function main() {
     return "画面にボタンなし / API 403";
   });
   await check("従業員: QRを読み取って 出勤・休憩・(同一再送)・休憩終了を打刻", async () => {
-    // 店舗の表示セッションは管理ロールで作る(表示開始の追加認証UIは別の試験)。QRは同じ署名鍵でこの試験が発行する(実機のカメラ読取は対象外)
+    // 架空の表示セッションで実際の共用端末画面を検証する。実機のカメラ読取は対象外。
     const sid = `e2e${crypto.randomBytes(8).toString("hex")}`;
+    const displayToken = crypto.randomBytes(32).toString("base64url");
     await adminDb!.query(
       `INSERT INTO punch_display_sessions (id, "companyId", "storeId", "issuedById", "tokenHash", "createdAt", "expiresAt")
        SELECT $1, s."companyId", s.id, (SELECT id FROM users WHERE "loginId" = 'mgr-a1'), $2, now() - interval '1 minute', now() + interval '2 hours' FROM stores s WHERE s.name = '架空・本店'`,
-      [sid, crypto.createHash("sha256").update(sid).digest("hex")]
+      [sid, crypto.createHash("sha256").update(displayToken).digest("hex")]
     );
+    await nav(`/punch-display#t=${displayToken}`);
+    await waitFor(`document.querySelector('[data-testid=display-qr] svg')`, "店舗端末のQRが描画される");
+    const alignment = await ev<{ pageDelta: number; storeDelta: number; sizeDelta: number }>(`(() => {
+      const qr = document.querySelector('[data-testid=display-qr] svg').getBoundingClientRect();
+      const label = document.querySelector('[data-testid=display-store]').getBoundingClientRect();
+      const center = qr.left + qr.width / 2;
+      return {
+        pageDelta: Math.abs(center - document.documentElement.clientWidth / 2),
+        storeDelta: Math.abs(center - label.left - label.width / 2),
+        sizeDelta: Math.abs(qr.width - qr.height),
+      };
+    })()`);
+    if (Math.max(alignment.pageDelta, alignment.storeDelta, alignment.sizeDelta) >= 1) {
+      throw new Error(`店舗QRの中央位置または縦横比がずれている: ${JSON.stringify(alignment)}`);
+    }
+    await shot("punch-display-centered");
     const store = (await adminDb!.query<{ id: string; companyId: string }>(`SELECT id, "companyId" FROM stores WHERE name = '架空・本店'`)).rows[0];
     const qr = () => signQrToken({ companyId: store.companyId, storeId: store.id, sessionId: sid }, new Date(), E2E_QR_SECRET).token;
     await nav(`/talmo/punch#t=${qr()}`);

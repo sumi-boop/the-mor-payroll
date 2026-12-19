@@ -3,8 +3,10 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { Bell } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { LogoutButton } from "@/app/(app)/logout-button";
+import { homePathFor } from "@/lib/talmo/home";
 
 const LINKS: Record<string, { href: string; label: string }[]> = {
   employee: [{ href: "/talmo/employee", label: "個人ページ" }],
@@ -39,43 +41,50 @@ function useUnreadCount(pathname: string) {
 export function TalmoHeader({ userName, role, roleLabel }: { userName: string; role: string; roleLabel: string }) {
   const pathname = usePathname();
   const unread = useUnreadCount(pathname);
+  const employeeHome = role === "employee" && pathname === "/talmo/employee";
   return (
-    <header className="border-b border-border bg-card pt-[env(safe-area-inset-top)] text-foreground">
+    <header className="border-b border-talmo-divider bg-card pt-[env(safe-area-inset-top)] text-foreground">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2 focus:text-primary">
         本文へ移動
       </a>
-      <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4">
-        <div className="min-w-0">
-          <span className="text-lg font-bold tracking-wide text-primary">TALMO</span>
-          <span className="ml-2 text-xs text-muted-foreground">{roleLabel}</span>
+      <div className="mx-auto flex min-h-14 max-w-5xl items-center justify-between gap-2 px-4 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2">
+          <Link href={homePathFor(role)} className="inline-flex min-h-11 shrink-0 items-center text-xl font-bold tracking-wide text-primary">TALMO</Link>
+          <span className={cn("shrink-0 text-xs text-muted-foreground", employeeHome && "hidden md:inline")}>{roleLabel}</span>
         </div>
-        <div className="flex items-center gap-2 text-sm">
-          <span className="max-w-[9rem] truncate" title={userName}>{userName}</span>
-          <LogoutButton />
+        <div className="flex min-w-0 items-center justify-end gap-2 text-sm">
+          <span className="min-w-0 max-w-[9rem] truncate" title={userName}>{userName}</span>
+          {employeeHome && (
+            <Link href="/talmo/notifications" aria-label={unread > 0 ? `お知らせ、未読${unread}件` : "お知らせ"} className="relative grid min-h-11 min-w-11 shrink-0 place-items-center text-primary md:hidden">
+              <Bell className="size-5" strokeWidth={1.75} aria-hidden="true" />
+              {unread > 0 && <span className="absolute top-2.5 right-2.5 size-2 rounded-full bg-accent" aria-hidden="true" />}
+            </Link>
+          )}
+          <div className={cn("shrink-0", employeeHome && "hidden md:block")}><LogoutButton /></div>
         </div>
       </div>
-      <nav aria-label="メニュー">
-        <div className="mx-auto flex max-w-5xl flex-wrap gap-1 px-2 py-1">
+      <nav aria-label="メニュー" className={employeeHome ? "hidden md:block" : undefined}>
+        <div className="mx-auto flex max-w-5xl flex-wrap gap-1 px-3 sm:px-5">
           {(LINKS[role] ?? []).map((l) => (
             <Link
               key={l.href}
               href={l.href}
               aria-current={pathname === l.href ? "page" : undefined}
-              className={cn("border-b-2 px-3 py-2 text-sm", pathname === l.href ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
+              className={cn("inline-flex min-h-11 items-center border-b-2 px-3 py-2 text-sm", pathname === l.href ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
             >
               {l.label}
             </Link>
           ))}
           <Link
             href="/account/two-factor"
-            className="ml-auto border-b-2 border-transparent px-3 py-2 text-sm hover:text-primary"
+            className="ml-auto inline-flex min-h-11 items-center border-b-2 border-transparent px-3 py-2 text-sm hover:text-primary"
           >
             セキュリティ設定
           </Link>
           <Link
             href="/talmo/notifications"
             aria-current={pathname === "/talmo/notifications" ? "page" : undefined}
-            className={cn("flex items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
+            className={cn("flex min-h-11 items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
           >
             お知らせ
             {unread > 0 && <span className="rounded-sm bg-accent px-1.5 text-xs font-bold text-accent-foreground" aria-label={`未読${unread}件`}>{unread > 99 ? "99+" : unread}</span>}

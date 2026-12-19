@@ -2,17 +2,18 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import * as Tabs from "@radix-ui/react-tabs";
-import { CalendarDays, ChevronLeft, ChevronRight, Ellipsis, House, QrCode } from "lucide-react";
+import { Banknote, Bell, CalendarDays, CalendarPlus, ChevronLeft, ChevronRight, ClipboardPenLine, Ellipsis, House, QrCode, ShieldCheck, UserRound } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { LogoutButton } from "@/app/(app)/logout-button";
 import { PrivateProfilePanel } from "./private-profile-panel";
 import { ShiftCalendar } from "./shift-calendar";
 import { EmployeeHome } from "./employee-home";
 import { PreferencePanel } from "./preference-panel";
-import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, selectCls, textareaCls, todayJst, useAction, yen } from "../kit";
+import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, selectCls, tabTriggerClass, textareaCls, todayJst, useAction, yen } from "../kit";
 
 type PunchStateRes = {
   state: "off" | "working" | "break";
@@ -31,10 +32,10 @@ const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中"
 const TAB_KEYS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private", "more"];
 /** スマホの「その他」の下に置く画面 */
 const MORE_ITEMS = [
-  { value: "prefs", label: "希望提出", hint: "出勤したい日・休みたい日を出します" },
-  { value: "fix", label: "修正申請", hint: "打刻の漏れや間違いを申し出ます" },
-  { value: "slips", label: "給与明細", hint: "確定した明細を見ます" },
-  { value: "private", label: "個人情報・振込口座", hint: "住所・連絡先・口座を登録します" },
+  { value: "prefs", label: "希望提出", Icon: CalendarPlus },
+  { value: "fix", label: "修正申請", Icon: ClipboardPenLine },
+  { value: "slips", label: "給与明細", Icon: Banknote },
+  { value: "private", label: "個人情報・振込口座", Icon: UserRound },
 ] as const;
 const TITLES: Record<string, string> = {
   home: "ホーム", punch: "打刻", prefs: "希望提出", shifts: "シフト", fix: "修正申請", slips: "給与明細", private: "個人情報・振込口座", more: "その他",
@@ -68,9 +69,10 @@ function useOnline() {
   return useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
 }
 
-/** defaultTab: お知らせのリンク(?tab=...)から開く画面。未知の値は無視してホームを開く */
-export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
-  const [tab, setTab] = useState(defaultTab && TAB_KEYS.includes(defaultTab) ? defaultTab : "home");
+/** タブはURLと揃える。お知らせやTALMOロゴからの画面移動も同じ状態を使う。 */
+export function EmployeeApp() {
+  const requestedTab = useSearchParams().get("tab");
+  const tab = requestedTab && TAB_KEYS.includes(requestedTab) ? requestedTab : "home";
   const pendingFocus = useRef<string | null>(null);
   const mobile = useIsMobile();
   const online = useOnline();
@@ -78,12 +80,11 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
 
   const go = useCallback((next: string, focusId?: string) => {
     pendingFocus.current = focusId ?? null;
-    setTab(next);
     // URL(?tab=)を画面に合わせる。再読み込み・共有・お知らせのリンクと同じ形のまま
     const url = new URL(window.location.href);
     if (next === "home") url.searchParams.delete("tab");
     else url.searchParams.set("tab", next);
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}`);
+    window.history.replaceState(null, "", `${url.pathname}${url.search}`);
     if (!focusId) window.scrollTo({ top: 0 });
   }, []);
 
@@ -108,7 +109,7 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
 
   const contents: Record<string, React.ReactNode> = {
     home: <EmployeeHome go={go} />,
-    punch: <PunchPanel />,
+    punch: <PunchPanel go={go} />,
     prefs: <PreferencePanel />,
     shifts: <ShiftCalendar />,
     fix: <CorrectionPanel />,
@@ -120,19 +121,19 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
   const activeNav = inMore ? "more" : current;
 
   return (
-    <Tabs.Root value={current} onValueChange={(v) => go(v)} className={cn("flex flex-col gap-4", mobile && "pb-24")}>
+    <Tabs.Root value={current} onValueChange={(v) => go(v)} className={cn("flex flex-col gap-4", mobile && "pb-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom)+1rem)]")}>
       {!online && (
         <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
           オフラインです。打刻や保存はできません。電波の良い場所で開き直してください。
         </p>
       )}
       {!mobile && (
-        <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-border">
+        <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-talmo-divider">
           {DESKTOP_TABS.map((v) => (
             <Tabs.Trigger
               key={v}
               value={v}
-              className="-mb-px min-h-10 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={tabTriggerClass}
             >
               {TITLES[v]}
             </Tabs.Trigger>
@@ -141,7 +142,7 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
       )}
       {mobile && inMore && (
         <div>
-          <Button type="button" variant="outline" size="sm" className="min-h-10" onClick={() => go("more")}>
+          <Button type="button" variant="ghost" size="sm" className="min-h-11 text-primary" onClick={() => go("more")}>
             <ChevronLeft className="size-4" aria-hidden="true" />
             その他に戻る
           </Button>
@@ -160,7 +161,7 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
       {mobile && (
         <nav
           aria-label="メインメニュー"
-          className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-card pb-[env(safe-area-inset-bottom)]"
+          className="fixed inset-x-0 bottom-0 z-40 border-t border-talmo-divider bg-card pb-[env(safe-area-inset-bottom)]"
         >
           <ul className="mx-auto grid max-w-md grid-cols-4">
             {BOTTOM_NAV.map(({ value, label, Icon }) => (
@@ -171,11 +172,13 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
                   data-testid={`bottom-nav-${value}`}
                   onClick={() => go(value)}
                   className={cn(
-                    "flex min-h-16 w-full flex-col items-center justify-center gap-1 border-t-2 px-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                    activeNav === value ? "border-primary font-bold text-primary" : "border-transparent text-muted-foreground"
+                    "flex min-h-[var(--talmo-nav-height)] w-full flex-col items-center justify-center gap-1 px-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    activeNav === value ? "font-bold text-primary" : "font-medium text-muted-foreground"
                   )}
                 >
-                  <Icon className="size-6" aria-hidden="true" />
+                  <span className={cn("grid h-7 w-12 place-items-center rounded-md", activeNav === value && "bg-talmo-leaf")}>
+                    <Icon className="size-5" strokeWidth={activeNav === value ? 2 : 1.65} aria-hidden="true" />
+                  </span>
                   {label}
                 </button>
               </li>
@@ -189,28 +192,27 @@ export function EmployeeApp({ defaultTab }: { defaultTab?: string }) {
 
 /** スマホの「その他」: 使用頻度の低い画面への入口と、お知らせ・セキュリティ設定 */
 function MorePanel({ go }: { go: (tab: string) => void }) {
-  const row = "flex min-h-14 w-full items-center justify-between gap-3 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  const row = "flex min-h-14 w-full items-center gap-3 py-2 text-left text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
   return (
     <div className="flex flex-col gap-4">
-      <h2 className="text-lg font-bold text-primary">その他</h2>
-      <ul className="divide-y divide-border rounded-lg border border-border">
+      <h2 className="text-lg font-bold">その他</h2>
+      <ul className="divide-y divide-talmo-divider">
         {MORE_ITEMS.map((m) => (
           <li key={m.value}>
             <button type="button" className={row} data-testid={`more-${m.value}`} onClick={() => go(m.value)}>
-              <span className="min-w-0">
-                <span className="block text-sm font-semibold">{m.label}</span>
-                <span className="block text-xs text-muted-foreground">{m.hint}</span>
-              </span>
-              <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <m.Icon className="size-5 shrink-0 text-primary" strokeWidth={1.75} aria-hidden="true" />
+              <span className="min-w-0">{m.label}</span>
+              <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             </button>
           </li>
         ))}
       </ul>
-      <ul className="divide-y divide-border rounded-lg border border-border">
-        <li><Link href="/talmo/notifications" className={row}><span className="text-sm font-semibold">お知らせ</span><ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" /></Link></li>
-        <li><Link href="/account/two-factor" className={row}><span className="text-sm font-semibold">セキュリティ設定</span><ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" /></Link></li>
+      <ul className="divide-y divide-talmo-divider border-t border-talmo-divider">
+        <li><Link href="/talmo/notifications" className={row}><Bell className="size-5 text-primary" strokeWidth={1.75} aria-hidden="true" />お知らせ<ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" /></Link></li>
+        <li><Link href="/account/two-factor" className={row}><ShieldCheck className="size-5 text-primary" strokeWidth={1.75} aria-hidden="true" />セキュリティ設定<ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" /></Link></li>
       </ul>
       <AddToHomeGuide />
+      <div className="flex flex-wrap items-center gap-2"><LogoutButton /></div>
     </div>
   );
 }
@@ -226,15 +228,14 @@ function AddToHomeGuide() {
   );
   if (standalone) return null;
   return (
-    <section className="rounded-lg border border-border p-4 text-sm" aria-labelledby="a2hs-title" data-testid="add-to-home-guide">
-      <h3 id="a2hs-title" className="mb-2 text-base font-bold text-primary">ホーム画面に追加する</h3>
-      <p>iPhoneでは、Safariで開いて、共有ボタンから「ホーム画面に追加」を選びます。アイコンから、アプリのようにすぐ開けます。</p>
-      <p className="mt-2 text-muted-foreground">Androidなどは、ブラウザーのメニューから「ホーム画面に追加」を選びます。追加しなくても、ブラウザーでそのまま使えます。</p>
+    <section className="bg-talmo-paper px-3 py-3 text-sm" aria-labelledby="a2hs-title" data-testid="add-to-home-guide">
+      <h3 id="a2hs-title" className="mb-1 font-semibold">ホーム画面に追加</h3>
+      <p className="text-muted-foreground">iPhoneはSafariの共有ボタン、Androidはブラウザーのメニューから「ホーム画面に追加」を選びます。</p>
     </section>
   );
 }
 
-function PunchPanel() {
+function PunchPanel({ go }: { go: (tab: string) => void }) {
   const [st, setSt] = useState<PunchStateRes | null>(null);
   const act = useAction();
 
@@ -258,26 +259,24 @@ function PunchPanel() {
       {!st ? (
         <p className="text-sm text-muted-foreground">読み込み中…</p>
       ) : (
-        <div className="flex flex-col gap-3">
-          <p className="flex items-center gap-2 text-lg font-semibold" data-testid="punch-state">
-            現在の状態: <StateBadge kind={st.state === "off" ? "info" : st.state === "working" ? "ok" : "warn"}>{STATE_LABEL[st.state]}</StateBadge>
-          </p>
-          <Alert data-testid="punch-qr-guide">
-            <AlertDescription>
-              打刻は、店舗の画面に表示されたQRコードを<strong>スマートフォンの標準カメラ</strong>で読み取って行います。
-              読み取ると本人の確認画面が開き、出勤・休憩・退勤を選んで確定できます(応援勤務の店舗も、その店舗のQRを読み取ります)。
-              QRが読み取れない・打刻を忘れたときは、「修正申請」から申告してください。
-            </AlertDescription>
-          </Alert>
+        <div className="flex flex-col gap-5">
+          <div className="rounded-lg bg-talmo-paper p-4" data-testid="punch-qr-guide">
+            <p className="flex flex-wrap items-center gap-2 text-sm" data-testid="punch-state">
+              <span className="text-muted-foreground">勤務状態</span>
+              <StateBadge kind={st.state === "off" ? "info" : st.state === "working" ? "ok" : "warn"}>{STATE_LABEL[st.state]}</StateBadge>
+            </p>
+            <h3 className="mt-3 flex items-center gap-2 font-bold"><QrCode className="size-5 shrink-0 text-primary" aria-hidden="true" />店舗のQRで打刻</h3>
+            <p className="mt-1 text-sm text-muted-foreground">勤務先のQRを標準カメラで読み取り、出勤・休憩・退勤を選びます。</p>
+          </div>
           <StatusLine phase={act.phase} message={act.message} />
           <div>
             <h3 className="mb-1 text-sm font-semibold">直近の打刻</h3>
             {st.events.length === 0 ? (
               <p className="text-sm text-muted-foreground">打刻はまだありません</p>
             ) : (
-              <ul className="divide-y divide-border rounded-md border border-border text-sm">
-                {st.events.map((e) => (
-                  <li key={e.id} className="flex justify-between px-3 py-2">
+              <ul className="divide-y divide-talmo-divider text-sm">
+                {[...st.events].reverse().map((e) => (
+                  <li key={e.id} className="flex min-h-11 items-center justify-between gap-2 py-2">
                     <span>{dayLabel(e.workDate)} {PUNCH_LABEL[e.type]}</span>
                     <span className="tabular-nums">{hhmm(e.occurredAt)}</span>
                   </li>
@@ -285,6 +284,7 @@ function PunchPanel() {
               </ul>
             )}
           </div>
+          <Button type="button" variant="outline" className="min-h-11 self-start" onClick={() => go("fix")}>打刻の修正を申請</Button>
         </div>
       )}
     </Section>

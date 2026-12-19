@@ -33,6 +33,10 @@
   --warn-field: #ffffff;
   --warn-field-border: #c85a32;
   --warn-text: #a94a27;
+  --talmo-paper: #faf8f2;
+  --talmo-leaf: #edf4ed;
+  --talmo-divider: #dedfd5;
+  --talmo-nav-height: 4.25rem;
 
   --radius: 0.375rem;
 }
@@ -66,6 +70,9 @@
   --color-warn-field: var(--warn-field);
   --color-warn-field-border: var(--warn-field-border);
   --color-warn-text: var(--warn-text);
+  --color-talmo-paper: var(--talmo-paper);
+  --color-talmo-leaf: var(--talmo-leaf);
+  --color-talmo-divider: var(--talmo-divider);
 
   --font-sans: var(--font-noto-sans-jp), "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
   --radius-lg: var(--radius);
@@ -91,4 +98,12 @@ body {
 /* 金額の表示に等幅数字を使い桁が揃うようにする */
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* スマホの入力欄はフォーカス時に表示倍率が変わらない文字サイズにする。 */
+@media (width < 768px) {
+  .talmo-employee :is(input, select, textarea) {
+    min-height: 2.75rem;
+    font-size: 1rem;
+  }
 }

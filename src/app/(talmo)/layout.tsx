@@ -9,16 +9,19 @@ const ROLE_LABEL: Record<string, string> = { employee: "従業員", manager: "�
 export default async function TalmoLayout({ children }: { children: React.ReactNode }) {
   const session = await verifySession();
   if (!ROLE_LABEL[session.role]) redirect(homePathFor(session.role));
+  const preview = process.env.TALMO_ENV !== "production" && process.env.NODE_ENV !== "production";
   return (
     <div className="flex min-h-full flex-1 flex-col">
       <TalmoHeader userName={session.name} role={session.role} roleLabel={ROLE_LABEL[session.role]} />
       <StepUpHost />
-      <main id="main" className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 sm:px-4">
+      <main id="main" className="mx-auto w-full max-w-5xl flex-1 px-4 py-5 sm:px-6 sm:py-7">
         {children}
       </main>
-      <footer className="border-t border-border bg-card px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] text-center text-xs text-muted-foreground">
-        TALMO 先行試験版(架空データ・試験環境)
-      </footer>
+      {preview && (
+        <footer className="px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] text-center text-xs text-muted-foreground">
+          TALMO 試験環境
+        </footer>
+      )}
     </div>
   );
 }
