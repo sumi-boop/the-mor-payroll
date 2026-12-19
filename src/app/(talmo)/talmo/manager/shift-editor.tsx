@@ -9,15 +9,15 @@ import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
 import { Field, StatusLine, api, dayLabel, hhmm, minutesLabel, selectCls, useAction } from "../kit";
 import type { BoardView } from "./shift-views";
 
-type Target = { employeeId: string; date: string };
+export type ShiftTarget = { employeeId: string; date: string; suggestedStart?: string };
 
-function shiftFields(board: BoardView, target: Target, usePreference: boolean) {
+function shiftFields(board: BoardView, target: ShiftTarget) {
   const existing = board.assignments.find((a) => a.employeeId === target.employeeId && a.date === target.date);
   const preference = board.preferences.find((p) => p.employeeId === target.employeeId && p.date === target.date && p.kind === "work");
   return {
     ...target,
-    startTime: existing ? hhmm(existing.startAt) : usePreference ? preference?.startTime ?? "" : "",
-    endTime: existing ? hhmm(existing.endAt) : usePreference ? preference?.endTime ?? "" : "",
+    startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? preference?.startTime ?? "",
+    endTime: existing ? hhmm(existing.endAt) : target.suggestedStart ? "" : preference?.endTime ?? "",
     breakMinutes: existing?.plannedBreakMinutes?.toString() ?? "",
     breakStart: existing?.plannedBreakStartTime ?? "",
     reason: "",
@@ -27,11 +27,11 @@ function shiftFields(board: BoardView, target: Target, usePreference: boolean) {
 export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   board: BoardView;
   periodId: string;
-  target: Target;
+  target: ShiftTarget;
   onClose: () => void;
   onSaved: (message: string) => Promise<void>;
 }) {
-  const [f, setF] = useState(() => shiftFields(board, target, true));
+  const [f, setF] = useState(() => shiftFields(board, target));
   const [deleting, setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const act = useAction();
@@ -43,8 +43,8 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   const work = interval ? plannedWork(interval.startAt, interval.endAt, plan) : null;
   const shortage = work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (plan.plannedBreakMinutes ?? 0)) : 0;
 
-  function selectShift(next: Target) {
-    setF(shiftFields(board, next, true));
+  function selectShift(next: ShiftTarget) {
+    setF(shiftFields(board, next));
     setDeleting(false);
     act.setPhase("idle");
   }

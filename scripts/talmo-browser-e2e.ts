@@ -51,6 +51,11 @@ const dayLabel = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10
 const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * 86400000).toISOString().slice(0, 10);
 const prefWork = addDays(jstToday, jstToday === lastDay ? -1 : 1);
 const prefOff = addDays(prefWork, jstToday === lastDay ? -1 : 1);
+const upcomingOpens = `${addDays(jstToday, 1)}T09:00`;
+const upcomingDeadline = `${addDays(jstToday, 1)}T18:00`;
+const openSince = `${addDays(jstToday, -1)}T09:00`;
+const pastDeadline = `${addDays(jstToday, -1)}T18:00`;
+let submissionPeriodId = "";
 
 // ---------- Chrome DevTools Protocol(最小実装) ----------
 class Cdp {
@@ -319,10 +324,44 @@ async function main() {
   });
   await check("店長: シフト期間を作成", async () => {
     await setById("np-start", first); await setById("np-end", lastDay);
+    await setById("np-opens", upcomingOpens); await setById("np-deadline", upcomingDeadline);
     await clickText("期間を作成");
     await waitFor(bodyHas("期間を作成しました"), "作成完了");
     await waitFor(bodyHas("シフト表"), "シフト作成画面");
+    await waitFor("document.querySelector('[data-testid=manager-submission-window]')?.textContent.includes('09:00')", "受付時間");
+    submissionPeriodId = await ev("document.getElementById('mgr-period').value");
     return `${first}〜${lastDay}`;
+  });
+  const setSubmissionWindow = async (opensAt: string, deadline: string) => {
+    await clickText("受付時間を設定");
+    await setById("sw-opens", opensAt);
+    await setById("sw-deadline", deadline);
+    await clickText("受付時間を保存");
+    await waitFor(`!document.getElementById('sw-opens') && ${bodyHas("受付時間を保存しました")}`, "変更した受付時間");
+  };
+  const submitOff = () => fetchJson("/api/talmo/employee/preferences", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ periodId: submissionPeriodId, items: [{ date: prefWork, kind: "off" }] }),
+  });
+  await check("シフト希望の受付開始前と終了後は、画面とAPIの両方で提出を止める", async () => {
+    await login("emp-a1", "/talmo/employee");
+    await nav("/talmo/employee?tab=prefs");
+    await waitFor("document.querySelector('[data-testid=pref-period-status]')?.textContent === '受付開始前'", "受付開始前の表示");
+    await ev(`document.querySelector('[data-pref-date=${q(prefWork)}]').click()`);
+    await waitFor("document.getElementById('pref-kind')?.disabled", "受付開始前の入力停止");
+    const early = await submitOff();
+    if (early.status !== 409 || !String(early.body.error).includes("受付開始前")) throw new Error("受付開始前の提出を拒否できない");
+    await shot("employee-submission-upcoming");
+    await login("mgr-a1", "/talmo/manager");
+    await setSubmissionWindow(openSince, pastDeadline);
+    await login("emp-a1", "/talmo/employee");
+    await nav("/talmo/employee?tab=prefs");
+    await waitFor("document.querySelector('[data-testid=pref-period-status]')?.textContent === '受付終了'", "受付終了の表示");
+    const late = await submitOff();
+    if (late.status !== 409 || !String(late.body.error).includes("受付は終了")) throw new Error("締切後の提出を拒否できない");
+    await login("mgr-a1", "/talmo/manager");
+    await setSubmissionWindow(openSince, upcomingDeadline);
+    return "開始前・締切後 409 / 店長が受付時間を再設定";
   });
   // 2. 従業員: 希望提出
   await login("emp-a1", "/talmo/employee");
@@ -451,7 +490,7 @@ async function main() {
   const dayCell = (date: string) => `document.querySelector('[data-date=${q(date)}]')`;
   const shiftEditor = "document.querySelector('[data-testid=shift-editor]')";
   const staffShiftAction = async (kind: "add" | "edit", name: string) => {
-    const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
+    const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getClientRects().length && b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
     await waitFor(button, `${name}の勤務`);
     await ev(`(${button}).click()`);
     await waitFor(shiftEditor, "勤務の入力画面");
@@ -474,7 +513,23 @@ async function main() {
     await savedShift("勤務を削除しました");
     await clickText("月間");
     await ev(`${dayCell(jstToday)}.click()`);
-    await staffShiftAction("add", "試験 二郎");
+    if (MOBILE) {
+      await staffShiftAction("add", "試験 二郎");
+    } else {
+      const slot = `[...document.querySelectorAll('[data-testid=shift-timeline-slot]')].find(b => b.getAttribute('aria-label')?.startsWith('試験 二郎 '))`;
+      const point = await ev<{ x: number; y: number }>(`(() => {
+        const b = ${slot};
+        b.scrollIntoView({ block: 'center' });
+        const r = b.getBoundingClientRect();
+        const hours = getComputedStyle(b.parentElement).backgroundSize;
+        const hour = parseFloat(hours) / 100 * b.parentElement.getBoundingClientRect().width;
+        const firstHour = parseInt(document.querySelector('[data-testid=shift-timeline] [aria-hidden=true].grid').textContent.slice(0, 2), 10);
+        return { x: Math.round(r.left + (11 - firstHour + 0.25) * hour), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+      await waitFor("document.getElementById('sh-start')?.value === '11:00'", "時間軸で選んだ開始時刻");
+    }
     await setById("sh-start", "11:00"); await setById("sh-end", "15:00");
     await setById("sh-break", "0");
     await clickText("下書きを保存", shiftEditor);

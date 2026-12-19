@@ -280,6 +280,7 @@ model ShiftPeriod {
   publishedVersion Int      @default(0)
   // 希望の提出締切(UTCで保持。画面はJSTで入力・表示)。null=締切なし。締切前・締切後の通知は定時実行(app_notify.scan_shift_deadlines)が作る
   submitDeadline   DateTime?
+  submitOpensAt    DateTime? // 指定すると開始・締切の間だけ希望を受け付ける
   createdAt        DateTime @default(now())
 
   preferences  ShiftPreference[]

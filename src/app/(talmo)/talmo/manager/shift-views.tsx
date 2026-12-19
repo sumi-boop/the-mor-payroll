@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
 import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { dayLabel, hhmm, jstDay } from "../kit";
+import { ShiftTimeline } from "./shift-timeline";
 
 export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
 export type BoardView = {
@@ -60,7 +61,7 @@ export function ShiftViews({
   board: BoardView;
   date: string;
   onDateChange: (date: string) => void;
-  onEdit: (employeeId: string, date: string) => void;
+  onEdit: (employeeId: string, date: string, suggestedStart?: string) => void;
 }) {
   const { startDate, endDate } = board.period;
   const [view, setView] = useState<ViewKind>("month");
@@ -203,7 +204,7 @@ function DayBlock({ date, day, board, onEdit, headingRef }: {
   date: string;
   day: BoardDay | undefined;
   board: BoardView;
-  onEdit: (employeeId: string, date: string) => void;
+  onEdit: (employeeId: string, date: string, suggestedStart?: string) => void;
   headingRef: React.Ref<HTMLHeadingElement>;
 }) {
   const assignments = new Map(board.assignments.filter((a) => a.date === date).map((a) => [a.employeeId, a]));
@@ -224,7 +225,9 @@ function DayBlock({ date, day, board, onEdit, headingRef }: {
         )}
       </div>
       {members.length === 0 && <p className="py-4 text-sm text-muted-foreground">この店舗にスタッフが登録されていません。</p>}
-      <ul className="divide-y divide-talmo-divider" aria-label={`${dayLabel(date)}のスタッフ`}>
+      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit}
+        rows={members.map((member) => ({ member, shift: assignments.get(member.employeeId), preference: preferences.get(member.employeeId) }))} />}
+      <ul className="divide-y divide-talmo-divider md:hidden" aria-label={`${dayLabel(date)}のスタッフ`}>
         {members.map((m) => {
           const shift = assignments.get(m.employeeId);
           const preference = preferences.get(m.employeeId);

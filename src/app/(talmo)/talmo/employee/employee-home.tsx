@@ -9,6 +9,7 @@
  */
 import { useEffect, useState } from "react";
 import { ArrowUpRight, CalendarDays, ChevronRight, ClipboardList, QrCode } from "lucide-react";
+import { submissionState } from "@/lib/talmo/submissionWindow";
 import { Button } from "@/components/ui/button";
 import { StateBadge, api, hhmm, jstDay, todayJst, wd } from "../kit";
 import { PayPreviewDetails } from "../pay-preview-details";
@@ -17,7 +18,7 @@ type PunchStateRes = {
   state: "off" | "working" | "break";
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
-type PeriodRes = { id: string; storeName: string; status: string; submitDeadline: string | null; preferences: unknown[] }[];
+type PeriodRes = { id: string; storeName: string; status: string; submitDeadline: string | null; submitOpensAt: string | null; preferences: unknown[] }[];
 type TodayShift = { id: string; startAt: string; endAt: string; storeName: string };
 type ProfileStatus =
   | { applicable: false }
@@ -220,7 +221,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
 
   // 締切前で、まだ1日も出していない受付中の期間だけを「未提出」として出す(締切が無い・過ぎている・取得できない場合は出さない)
   const pendingPrefs = periods.s.status === "ok"
-    ? periods.s.data.filter((p) => p.status === "draft" && p.submitDeadline && new Date(p.submitDeadline).getTime() > openedAt && p.preferences.length === 0)
+    ? periods.s.data.filter((p) => p.status === "draft" && p.submitDeadline && new Date(p.submitDeadline).getTime() > openedAt && submissionState(p, openedAt) === "open" && p.preferences.length === 0)
     : [];
 
   // APIのeventsは昇順(古い順)。該当日の最後(=最新)のイベントを出す

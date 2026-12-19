@@ -165,10 +165,10 @@ export const ROUTES: Record<string, Route> = {
   "GET manager/stores": route(["manager"], null, ({ db, actor }) => shift.listManagerStores(db, actor)),
   "POST manager/periods": route(
     ["manager"],
-    z.object({ storeId: id, startDate: date, endDate: date, submitDeadline: datetime.nullish() }),
+    z.object({ storeId: id, startDate: date, endDate: date, submitDeadline: datetime.nullish(), submitOpensAt: datetime.nullish() }),
     ({ db, actor }, input) => shift.createPeriod(db, actor, input)
   ),
-  "POST manager/period-deadline": route(["manager"], z.object({ periodId: id, submitDeadline: datetime.nullable() }), ({ db, actor }, input) => shift.setSubmitDeadline(db, actor, input)),
+  "POST manager/period-deadline": route(["manager"], z.object({ periodId: id, submitDeadline: datetime.nullable(), submitOpensAt: datetime.nullable().optional() }), ({ db, actor }, input) => shift.setSubmitDeadline(db, actor, input)),
   "GET manager/board": route(["manager"], null, ({ db, actor, query }) => shift.getStoreBoard(db, actor, query.get("periodId") ?? "")),
   "POST manager/assignments": route(
     ["manager"],
