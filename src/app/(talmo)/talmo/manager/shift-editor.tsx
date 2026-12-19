@@ -9,13 +9,20 @@ import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
 import { Field, StatusLine, api, dayLabel, hhmm, minutesLabel, selectCls, useAction } from "../kit";
 import type { BoardView } from "./shift-views";
 
-export type ShiftTarget = { employeeId: string; date: string; suggestedStart?: string };
+export type ProposedTimes = { startTime: string; endTime: string; breakOffsetMinutes: number; source: "drag" | "preference" };
+export type ShiftTarget = {
+  employeeId: string;
+  date: string;
+  suggestedStart?: string;
+  proposedTimes?: ProposedTimes;
+};
 
 function shiftFields(board: BoardView, target: ShiftTarget) {
   const existing = board.assignments.find((a) => a.employeeId === target.employeeId && a.date === target.date);
   const preference = board.preferences.find((p) => p.employeeId === target.employeeId && p.date === target.date && p.kind === "work");
   return {
-    ...target,
+    employeeId: target.employeeId,
+    date: target.date,
     startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? preference?.startTime ?? "",
     endTime: existing ? hhmm(existing.endAt) : target.suggestedStart ? "" : preference?.endTime ?? "",
     breakMinutes: existing?.plannedBreakMinutes?.toString() ?? "",

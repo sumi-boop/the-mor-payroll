@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { submissionState, submissionTimeLabel } from "@/lib/talmo/submissionWindow";
+import { preferenceHoursError, preferenceHoursLabel, type PreferenceHours } from "@/lib/talmo/preference-hours";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,8 +23,9 @@ import {
 import { Section, StatusLine, api, dayLabel, selectCls, todayJst, useAction } from "../kit";
 
 type Period = {
-  id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null; submitOpensAt: string | null;
+  id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null;
   preferences: SavedPref[];
+  preferenceHours: PreferenceHours | null;
 };
 type Edits = Record<string, Record<string, PrefEntry>>; // 期間ID → 日付 → 入力(保存済みと違う分)
 
@@ -39,6 +40,8 @@ const rangeLabel = (start: string, end: string, thisYear: string) => {
   if (start.slice(0, 4) !== thisYear) return `${start.slice(0, 4)}/${md(start)}〜${md(end)}`;
   return `${md(start)}〜${md(end)}`;
 };
+const fmtDeadline = (iso: string) =>
+  new Date(iso).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 
 export function PreferencePanel() {
   const [periods, setPeriods] = useState<Period[] | null>(null);
@@ -59,10 +62,7 @@ export function PreferencePanel() {
     if (r.ok) {
       setLoadError(null);
       setPeriods(r.data);
-      const now = Date.now();
-      const drafts = r.data.filter((p) => p.status === "draft");
-      const initial = drafts.find((p) => submissionState(p, now) === "open") ?? drafts[0] ?? r.data[0];
-      setPeriodId((cur) => r.data.some((p) => p.id === cur) ? cur : initial?.id ?? "");
+      setPeriodId((cur) => (r.data.some((p) => p.id === cur) ? cur : r.data.find((p) => p.status === "draft")?.id || r.data[0]?.id || ""));
       return true;
     }
     setLoadError(r.error);
@@ -73,32 +73,21 @@ export function PreferencePanel() {
     void load();
   }, [load]);
 
-  const period = periods?.find((p) => p.id === periodId);
-  const opensAt = period?.submitOpensAt;
-  const deadline = period?.submitDeadline;
+  // 締切の判定に使う現在時刻。描画中に Date.now() を呼ばず、定期更新するstateで持つ(0=未取得)
   const [nowMs, setNowMs] = useState(0);
   useEffect(() => {
-    const boundaries = [opensAt, deadline].flatMap((time) => time ? [Date.parse(time)] : []);
-    let timer: ReturnType<typeof setTimeout>;
-    function tick() {
-      clearTimeout(timer);
-      const now = Date.now();
-      setNowMs(now);
-      const next = Math.min(30_000, ...boundaries.filter((at) => at > now).map((at) => at - now));
-      timer = setTimeout(tick, next);
-    }
-    timer = setTimeout(tick, 0);
-    document.addEventListener("visibilitychange", tick);
-    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", tick); };
-  }, [opensAt, deadline]);
+    const tick = () => setNowMs(Date.now());
+    const first = setTimeout(tick, 0);
+    const timer = setInterval(tick, 30_000);
+    return () => { clearTimeout(first); clearInterval(timer); };
+  }, []);
 
+  const period = periods?.find((p) => p.id === periodId);
   const saved = useMemo(() => savedMap(period?.preferences ?? []), [period]);
   const periodEdits = useMemo(() => (period ? pruneEdits(saved, edits[period.id] ?? {}) : {}), [period, saved, edits]);
   const anchor = period ? (anchorOf[period.id] ?? initialAnchor(period.startDate, period.endDate, today)) : "";
   const block = period ? blockOf(mode, anchor) : null;
   const locked = period?.status === "published";
-  const submission = period ? submissionState(period, nowMs) : "open";
-  const canSubmit = !locked && submission === "open";
   const changedCount = Object.keys(periodEdits).length;
   const pendingElsewhere = Object.entries(edits).filter(([id, e]) => id !== period?.id && Object.keys(e).length > 0).length;
 
@@ -112,7 +101,7 @@ export function PreferencePanel() {
   }, [hasEdits]);
 
   function setEntry(date: string, next: PrefEntry | null) {
-    if (!period || locked || (next !== null && !canSubmit)) return;
+    if (!period || locked) return;
     setEdits((cur) => {
       const mine = { ...(cur[period.id] ?? {}) };
       if (next) mine[date] = next;
@@ -152,11 +141,6 @@ export function PreferencePanel() {
 
   async function submit() {
     if (!period || locked) return;
-    const now = Date.now();
-    if (submissionState(period, now) !== "open") {
-      setNowMs(now);
-      return;
-    }
     const { items, invalid } = buildSubmit(saved, periodEdits, period.startDate, period.endDate);
     if (invalid) {
       setSelected(invalid.date);
@@ -167,6 +151,15 @@ export function PreferencePanel() {
     if (items.length === 0) {
       act.setPhase("error");
       act.setMessage("失敗: 提出する変更がありません。日付をタップして、勤務希望か休み希望を入力してください");
+      return;
+    }
+    for (const item of items) {
+      if (item.kind !== "work") continue;
+      const message = preferenceHoursError(period.preferenceHours, item.startTime, item.endTime);
+      if (!message) continue;
+      setSelected(item.date);
+      act.setPhase("error");
+      act.setMessage(`失敗: ${dayLabel(item.date)} ${message}`);
       return;
     }
     const periodKey = period.id;
@@ -186,7 +179,7 @@ export function PreferencePanel() {
       if (!(await load())) {
         act.setMessage(`${items.length}日分を提出しました(保存済み)。最新の状態の読み込みには失敗しました。表示は提出した内容のままです`);
       }
-    } else if (r.status === 409) {
+    } else if (r.status === 400 || r.status === 409) {
       await load();
     } else if (r.status === 0) {
       act.setMessage(`失敗: ${r.error}(入力内容は残っています。通信が戻ったら、もう一度「提出する」を押してください)`);
@@ -205,10 +198,13 @@ export function PreferencePanel() {
   if (periods.length === 0) return <Section title="希望シフトの提出"><p className="text-sm text-muted-foreground">提出できるシフト期間がありません。店長が期間を作成するまでお待ちください。</p></Section>;
 
   const thisYear = today.slice(0, 4);
-  const legacyPassed = !!period && !period.submitOpensAt && !locked && nowMs > 0 && isDeadlinePassed(period.submitDeadline, nowMs);
-  const stateLabel = locked ? "公開済み" : { open: "受付中", upcoming: "受付開始前", ended: "受付終了" }[submission];
+  const passed = !!period && !locked && nowMs > 0 && isDeadlinePassed(period.submitDeadline, nowMs);
   const counts = block ? splitEditCount(periodEdits, block) : { inside: 0, outside: 0 };
   const selEntry = period && selected ? effectiveEntry(saved, periodEdits, selected) : undefined;
+  const hours = period?.preferenceHours ?? null;
+  const fixedHours = hours?.mode === "fixed";
+  const hoursError = selEntry?.kind === "work" ? preferenceHoursError(hours, selEntry.startTime, selEntry.endTime) : null;
+  const timeError = selEntry ? validateEntry(selEntry) ?? hoursError : null;
 
   return (
     <Section title="希望シフトの提出">
@@ -228,20 +224,22 @@ export function PreferencePanel() {
           {period && (
             <div className="mt-2 min-w-0 text-sm" data-testid="pref-period-detail">
               <p>
-                <span className="text-xs font-semibold text-primary" data-testid="pref-period-status">{stateLabel}</span>
+                <span className="text-xs font-semibold text-primary" data-testid="pref-period-status">{locked ? "公開済み" : "受付中"}</span>
               </p>
             </div>
           )}
+          {hours && <p className="mt-2 text-sm" data-testid="employee-preference-hours">
+            {fixedHours ? "勤務希望の固定時刻" : "勤務希望を出せる時間"} <strong>{preferenceHoursLabel(hours)}</strong>
+          </p>}
           {period?.submitDeadline && !locked && (
-            <p className="mt-2 text-sm" data-testid="pref-submission-window">
-              {period.submitOpensAt ? <>受付時間 <span className="font-semibold">{submissionTimeLabel(period.submitOpensAt)} 〜 {submissionTimeLabel(period.submitDeadline)}</span></>
-                : <>提出目安 <span className="font-semibold">{submissionTimeLabel(period.submitDeadline)}</span></>}
+            <p className="mt-2 text-sm">
+              提出締切: <span className="font-semibold">{fmtDeadline(period.submitDeadline)}</span>
+              {passed && <span className="ml-2 rounded border border-warn-field-border bg-warn-field px-1.5 py-0.5 text-xs text-warn-text">締切を過ぎています</span>}
             </p>
           )}
-          {legacyPassed && <p className="mt-1 text-xs text-muted-foreground">提出目安を過ぎています。提出したら店長へ連絡してください。</p>}
+          {passed && <p className="mt-1 text-xs text-muted-foreground">締切後も提出はできますが、店長へ連絡しておくと確実です。</p>}
         </div>
 
-        {!locked && submission !== "open" && <Alert variant="warn"><AlertDescription>{submission === "upcoming" ? "受付開始時刻から提出できます。" : "受付時間を過ぎたため、提出や変更はできません。"}</AlertDescription></Alert>}
         {locked && <Alert variant="warn"><AlertDescription>公開済みのため、希望の変更はできません。変更は店長へ連絡してください。</AlertDescription></Alert>}
         {pendingElsewhere > 0 && (
           <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
@@ -313,7 +311,7 @@ export function PreferencePanel() {
                 );
               })}
             </div>
-            {canSubmit && !selected && <p className="mt-2 text-sm text-muted-foreground">日付をタップして、希望を入力してください。</p>}
+            {!locked && !selected && <p className="mt-2 text-sm text-muted-foreground">日付をタップして、希望を入力してください。</p>}
           </div>
         )}
 
@@ -338,11 +336,18 @@ export function PreferencePanel() {
                 id="pref-kind"
                 aria-label={`${dayLabel(selected)}の希望`}
                 className={cn(selectCls, "h-12 text-base")}
-                disabled={!canSubmit}
+                disabled={locked}
                 value={selEntry?.kind ?? ""}
                 onChange={(ev) => {
                   const v = ev.target.value;
-                  if (v === "work") setEntry(selected, { kind: "work", startTime: selEntry?.startTime ?? DEFAULT_START, endTime: selEntry?.endTime ?? DEFAULT_END });
+                  if (v === "work") {
+                    const useStoreHours = hours && (fixedHours || !selEntry || preferenceHoursError(hours, selEntry.startTime, selEntry.endTime));
+                    setEntry(selected, {
+                      kind: "work",
+                      startTime: useStoreHours ? hours.open : selEntry?.startTime ?? DEFAULT_START,
+                      endTime: useStoreHours ? hours.close : selEntry?.endTime ?? DEFAULT_END,
+                    });
+                  }
                   else if (v === "off") setEntry(selected, { kind: "off", startTime: selEntry?.startTime ?? DEFAULT_START, endTime: selEntry?.endTime ?? DEFAULT_END });
                   else setEntry(selected, null);
                 }}
@@ -357,14 +362,14 @@ export function PreferencePanel() {
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-start" className="text-sm font-medium">開始時刻</label>
-                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 min-w-0 text-base" disabled={!canSubmit} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
+                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} readOnly={fixedHours} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
                 </div>
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-end" className="text-sm font-medium">終了時刻</label>
-                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 min-w-0 text-base" disabled={!canSubmit} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
+                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} readOnly={fixedHours} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
                 </div>
-                {validateEntry(selEntry) ? (
-                  <p role="alert" className="col-span-2 text-sm text-error-text">{validateEntry(selEntry)}</p>
+                {timeError ? (
+                  <p role="alert" className="col-span-2 text-sm text-error-text">{timeError}</p>
                 ) : crossesMidnight(selEntry) ? (
                   <p className="col-span-2 text-sm text-muted-foreground" data-testid="pref-overnight">終了は翌日の {selEntry.endTime} として提出します。</p>
                 ) : null}
@@ -373,6 +378,9 @@ export function PreferencePanel() {
             {selEntry?.kind === "off" && <p className="text-sm text-muted-foreground">この日は休み希望として提出します。</p>}
 
             <div className="flex flex-wrap gap-2">
+              {!locked && hours && hoursError && selEntry?.kind === "work" && (
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, { kind: "work", startTime: hours.open, endTime: hours.close })}>店舗の時刻を使う</Button>
+              )}
               {!locked && periodEdits[selected] && (
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, null)}>この日の編集を元に戻す</Button>
               )}
@@ -381,7 +389,7 @@ export function PreferencePanel() {
           </section>
         )}
 
-        {(changedCount > 0 || act.phase === "saving") && canSubmit ? (
+        {(changedCount > 0 || act.phase === "saving") && !locked ? (
           <div className="sticky bottom-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom))] z-10 border-t border-talmo-divider bg-card py-2 md:bottom-0" data-testid="pref-submit-bar">
             <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1 text-sm [overflow-wrap:anywhere]" data-testid="pref-summary">
               <span data-testid="pref-unsubmitted-total">
@@ -398,7 +406,6 @@ export function PreferencePanel() {
         ) : (
           // 変更0件: 貼り付かない短い表示。提出ボタンは出さない。成功/エラーは直近の結果だけ残す
           <div data-testid="pref-summary">
-            {!canSubmit && changedCount > 0 && <p className="px-1 text-sm text-warn-text">未提出の編集が{changedCount}日分あります。</p>}
             <p className="px-1 text-sm text-muted-foreground">提出済み <strong className="tabular-nums text-foreground">{Object.keys(saved).length}</strong>日</p>
             {act.phase !== "unsaved" && <StatusLine phase={act.phase} message={act.message} />}
           </div>

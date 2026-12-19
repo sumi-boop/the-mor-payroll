@@ -19,14 +19,13 @@ import {
   isValidDate,
   isValidTime,
   parseJst,
-  parseJstLocal,
   shiftInstants,
   weekdayOf,
 } from "../time";
 import { type StaffingSlot, evaluateDay } from "../staffing";
 import { type PlannedBreak, plannedWork } from "../shiftWork";
 import { tenantDb } from "../tenant";
-import { submissionState } from "../submissionWindow";
+import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
 import * as msg from "@/lib/notify/messages";
 
@@ -48,29 +47,21 @@ async function managerPeriod(db: Db, actor: Actor, periodId: string) {
   return period;
 }
 
-/** 画面の日時は日本時間。DBにはUTCで保持する。 */
-function parseSubmissionTime(local: string | null | undefined, label: string) {
-  if (!local) return null;
-  const time = parseJstLocal(local);
-  if (!time) throw new HttpError(400, `${label}の日時が正しくありません`);
-  return time;
-}
-
-function validateSubmissionWindow(opensAt: Date | null, deadline: Date | null) {
-  if (opensAt && (!deadline || opensAt >= deadline)) {
-    throw new HttpError(400, "受付開始より後の提出締切を指定してください");
-  }
+/** 画面・APIの締切は JST の "YYYY-MM-DDTHH:mm"。DBにはUTCの時刻で保持する */
+function parseDeadline(local: string | null | undefined): Date | null {
+  if (local === null || local === undefined || local === "") return null;
+  const m = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d)$/.exec(local);
+  if (!m || !isValidDate(m[1])) throw new HttpError(400, "提出締切の日時が正しくありません");
+  return parseJst(m[1], `${m[2]}:${m[3]}`);
 }
 
 async function createPeriodImpl(
   db: Db,
   actor: Actor,
-  input: { storeId: string; startDate: string; endDate: string; submitDeadline?: string | null; submitOpensAt?: string | null }
+  input: { storeId: string; startDate: string; endDate: string; submitDeadline?: string | null }
 ) {
   assertStoreManager(actor, input.storeId);
-  const deadline = parseSubmissionTime(input.submitDeadline, "提出締切");
-  const opensAt = parseSubmissionTime(input.submitOpensAt, "受付開始");
-  validateSubmissionWindow(opensAt, deadline);
+  const deadline = parseDeadline(input.submitDeadline);
   const base = { storeId: input.storeId, startDate: input.startDate, endDate: input.endDate };
   if (!isValidDate(input.startDate) || !isValidDate(input.endDate) || input.startDate > input.endDate) {
     throw new HttpError(400, "対象期間が正しくありません");
@@ -86,13 +77,13 @@ async function createPeriodImpl(
     return existing;
   }
   try {
-    const created = await atomic(db, (t) => t.shiftPeriod.create({ data: { ...base, submitDeadline: deadline, submitOpensAt: opensAt, companyId: actor.companyId } }));
+    const created = await atomic(db, (t) => t.shiftPeriod.create({ data: { ...base, submitDeadline: deadline, companyId: actor.companyId } }));
     await auditLog(db, actor, "shift_period_create", "ShiftPeriod", created.id);
     // 募集開始の通知(店舗の所属・応援の従業員へ。作成と同じトランザクション。一意キー = 期間)
     const store = await tenantDb(db, actor).stores.get(input.storeId);
     await notify(
       db,
-      msg.recruitOpen({ storeName: store?.name ?? "店舗", startDate: input.startDate, endDate: input.endDate, deadlineLocal: input.submitDeadline, opensLocal: opensAt && opensAt.getTime() > Date.now() ? input.submitOpensAt : null }),
+      msg.recruitOpen({ storeName: store?.name ?? "店舗", startDate: input.startDate, endDate: input.endDate, deadlineLocal: input.submitDeadline || null }),
       `shift_recruit_open:${created.id}`,
       await userIdsOfStoreMembers(db, actor.companyId, input.storeId)
     );
@@ -109,7 +100,7 @@ async function listMyPeriodsImpl(db: Db, actor: Actor) {
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   const periods = await db.shiftPeriod.findMany({
     where: { storeId: { in: storeIds } },
-    include: { store: { select: { name: true } } },
+    include: { store: { select: { name: true, preferenceHoursMode: true, preferenceHoursOpen: true, preferenceHoursClose: true } } },
     orderBy: { startDate: "desc" },
     take: 12,
   });
@@ -121,12 +112,12 @@ async function listMyPeriodsImpl(db: Db, actor: Actor) {
     id: p.id,
     storeId: p.storeId,
     storeName: p.store.name,
+    preferenceHours: preferenceHoursFromStore(p.store),
     startDate: p.startDate,
     endDate: p.endDate,
     status: p.status,
     publishedVersion: p.publishedVersion,
     submitDeadline: p.submitDeadline?.toISOString() ?? null,
-    submitOpensAt: p.submitOpensAt?.toISOString() ?? null,
     preferences: prefs
       .filter((x) => x.periodId === p.id)
       .map((x) => ({ date: x.date, kind: x.kind, startTime: x.startTime, endTime: x.endTime, note: x.note })),
@@ -171,17 +162,24 @@ async function submitPreferencesImpl(
       throw new HttpError(400, "希望の種類が正しくありません");
     }
   }
-  // 同じ行を更新する締切変更・公開と競合しても、最新の受付状態で判定する。
-  const [current] = await db.$queryRaw<{ status: string; submitOpensAt: Date | null; submitDeadline: Date | null }[]>`
-    SELECT status, "submitOpensAt", "submitDeadline" FROM public.shift_periods
-    WHERE id = ${period.id} AND "companyId" = ${actor.companyId}
-    FOR SHARE
+  // 公開や営業時間の変更と同時でも、書き込みは現在の店舗ルールで判定する。
+  const [current] = await db.$queryRaw<{
+    status: string; preferenceHoursMode: string | null; preferenceHoursOpen: string | null; preferenceHoursClose: string | null;
+  }[]>`
+    SELECT p.status, s."preferenceHoursMode", s."preferenceHoursOpen", s."preferenceHoursClose"
+    FROM public.shift_periods p
+    JOIN public.stores s ON s.id = p."storeId" AND s."companyId" = p."companyId"
+    WHERE p.id = ${period.id} AND p."companyId" = ${actor.companyId}
+    FOR SHARE OF p, s
   `;
   if (!current) throw new HttpError(404, "シフト期間が見つかりません");
   if (current.status === "published") throw new HttpError(409, "公開済みのため希望を変更できません。店長へ連絡してください");
-  const state = submissionState(current, Date.now());
-  if (state === "upcoming") throw new HttpError(409, "シフト希望の受付開始前です");
-  if (state === "ended") throw new HttpError(409, "シフト希望の受付は終了しました");
+  const hours = preferenceHoursFromStore(current);
+  for (const it of input.items) {
+    if (it.kind !== "work") continue;
+    const error = preferenceHoursError(hours, it.startTime!, it.endTime!);
+    if (error) throw new HttpError(400, error);
+  }
 
   await atomic(db, async (t) => {
     for (const it of input.items) {
@@ -467,18 +465,12 @@ async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string
   return { version };
 }
 
-/** 担当店舗の受付日時を変更する。開始日時の指定がない旧APIは、保存済みの開始日時を維持する。 */
-async function setSubmitDeadlineImpl(db: Db, actor: Actor, input: { periodId: string; submitDeadline: string | null; submitOpensAt?: string | null }) {
+/** 提出締切の設定・変更・解除(店長・担当店舗)。締切の時刻が変わると、締切前/締切後の通知は新しい時刻で改めて対象になる(一意キーに時刻を含む) */
+async function setSubmitDeadlineImpl(db: Db, actor: Actor, input: { periodId: string; submitDeadline: string | null }) {
   const period = await managerPeriod(db, actor, input.periodId);
-  const deadline = parseSubmissionTime(input.submitDeadline, "提出締切");
-  const opensAt = input.submitOpensAt === undefined ? period.submitOpensAt : parseSubmissionTime(input.submitOpensAt, "受付開始");
-  if (period.status === "published") throw new HttpError(409, "公開済みのシフトの受付時間は変更できません");
-  validateSubmissionWindow(opensAt, deadline);
-  const updated = await db.shiftPeriod.updateMany({
-    where: { id: period.id, companyId: actor.companyId, status: "draft", submitOpensAt: period.submitOpensAt, submitDeadline: period.submitDeadline },
-    data: { submitOpensAt: opensAt, submitDeadline: deadline },
-  });
-  if (!updated.count) throw new HttpError(409, "受付時間または公開状況が変更されました。再読み込みしてください");
+  const deadline = parseDeadline(input.submitDeadline);
+  if (period.status === "published") throw new HttpError(409, "公開済みのシフトの提出締切は変更できません");
+  await db.shiftPeriod.update({ where: { id: period.id }, data: { submitDeadline: deadline } });
   await auditLog(db, actor, "shift_deadline_set", "ShiftPeriod", period.id, deadline ? "set" : "cleared");
   return { periodId: period.id, submitDeadline: input.submitDeadline || null };
 }
@@ -513,14 +505,31 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
     id: s.id,
     name: s.name,
     requiredHeadcount: s.requiredHeadcount,
+    preferenceHours: preferenceHoursFromStore(s),
     staffingSlotCount: slotCounts.get(s.id) ?? 0,
     periods: periods
       .filter((p) => p.storeId === s.id)
-      .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion, submitDeadline: p.submitDeadline?.toISOString() ?? null, submitOpensAt: p.submitOpensAt?.toISOString() ?? null })),
+      .map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate, status: p.status, publishedVersion: p.publishedVersion, submitDeadline: p.submitDeadline?.toISOString() ?? null })),
   }));
 }
 
 // 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
+async function setPreferenceHoursImpl(db: Db, actor: Actor, input: { storeId: string; hours: PreferenceHours | null }) {
+  assertStoreManager(actor, input.storeId);
+  const { hours } = input;
+  if (hours && (!isValidTime(hours.open) || !isValidTime(hours.close) || hours.open === hours.close)) {
+    throw new HttpError(400, "開店時刻と閉店時刻は異なる時刻を入力してください");
+  }
+  const updated = await db.store.updateMany({
+    where: { id: input.storeId, companyId: actor.companyId },
+    data: { preferenceHoursMode: hours?.mode ?? null, preferenceHoursOpen: hours?.open ?? null, preferenceHoursClose: hours?.close ?? null },
+  });
+  if (!updated.count) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  await auditLog(db, actor, "store_preference_hours_set", "Store", input.storeId, hours?.mode ?? "cleared");
+  return { hours };
+}
+
+export const setPreferenceHours = scoped(setPreferenceHoursImpl);
 export const createPeriod = scoped(createPeriodImpl);
 export const listMyPeriods = scoped(listMyPeriodsImpl);
 export const submitPreferences = scoped(submitPreferencesImpl);

@@ -1,6 +1,6 @@
 "use client";
 
-import type { CSSProperties, MouseEvent } from "react";
+import { useState, type CSSProperties, type MouseEvent } from "react";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DAY_MINUTES, fromMinutes, minutesRangeLabel } from "@/lib/talmo/staffing";
@@ -8,6 +8,8 @@ import { parseJst, shiftInstants } from "@/lib/talmo/time";
 import { plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { dayLabel, minutesLabel } from "../kit";
 import type { BoardDay, BoardView } from "./shift-views";
+import type { ShiftTarget } from "./shift-editor";
+import { DraggableShift, timelineTime } from "./draggable-shift";
 
 export type TimelineRow = {
   member: BoardView["members"][number];
@@ -15,22 +17,24 @@ export type TimelineRow = {
   preference?: BoardView["preferences"][number];
 };
 
-type EditShift = (employeeId: string, date: string, suggestedStart?: string) => void;
-
 const MINUTE_MS = 60_000;
 const HOUR = 60;
-const hourName = (min: number) => min >= DAY_MINUTES ? `翌${fromMinutes(min)}` : fromMinutes(min);
 
-export function ShiftTimeline({ date, day, rows, onEdit }: {
+export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
   date: string;
   day: BoardDay | undefined;
   rows: TimelineRow[];
-  onEdit: EditShift;
+  onEdit: (target: ShiftTarget) => void;
+  drag: ShiftTarget | null;
+  published: boolean;
 }) {
+  const [fullDay, setFullDay] = useState(false);
   const midnight = parseJst(date, "00:00").getTime();
   const minutes = (iso: string | Date) => (new Date(iso).getTime() - midnight) / MINUTE_MS;
   const entries = rows.map(({ member, shift, preference }) => {
-    const scheduled = shift && { start: minutes(shift.startAt), end: minutes(shift.endAt) };
+    const proposed = drag?.employeeId === member.employeeId && drag.date === date ? drag.proposedTimes : undefined;
+    const interval = proposed ? shiftInstants(date, proposed.startTime, proposed.endTime) : shift;
+    const scheduled = interval && { start: minutes(interval.startAt), end: minutes(interval.endAt) };
     const wish = preference?.kind === "work" && preference.startTime && preference.endTime
       ? shiftInstants(date, preference.startTime, preference.endTime) : null;
     return { member, shift, preference, scheduled, wish };
@@ -42,8 +46,8 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
       ...(wish ? [{ start: minutes(wish.startAt), end: minutes(wish.endAt) }] : []),
     ]),
   ];
-  const start = Math.min(8 * HOUR, ...intervals.map((it) => Math.floor(it.start / HOUR) * HOUR));
-  const end = Math.max(DAY_MINUTES, ...intervals.map((it) => Math.ceil(it.end / HOUR) * HOUR));
+  const start = Math.min(fullDay ? 0 : 8 * HOUR, ...intervals.map((it) => Math.floor(it.start / HOUR) * HOUR));
+  const end = Math.max(fullDay ? DAY_MINUTES + 8 * HOUR : DAY_MINUTES, ...intervals.map((it) => Math.ceil(it.end / HOUR) * HOUR));
   const span = end - start;
   const columns = span / HOUR;
   const hourWidth = 100 / columns;
@@ -61,14 +65,17 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
     const pointerMinute = start + ((e.clientX - rect.left) / rect.width) * (DAY_MINUTES - start);
     const time = e.detail && pointerMinute >= 0 && pointerMinute < DAY_MINUTES
       ? fromMinutes(Math.floor(pointerMinute / 30) * 30) : undefined;
-    onEdit(employeeId, date, time);
+    onEdit({ employeeId, date, suggestedStart: time });
   }
 
   return (
     <div className="mt-3 hidden min-w-0 md:block" data-testid="shift-timeline">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>勤務バーを選んで編集。空欄を選ぶと、その時間から勤務を追加できます。</span>
-        <span className="flex items-center gap-4">
+        <span>{published ? "バーをドラッグして時刻を変更できます。" : "バーをドラッグして時刻を変更。点線の希望バーを押すと下書きに反映します。"}</span>
+        <span className="flex flex-wrap items-center gap-x-4">
+          <button type="button" className="min-h-9 text-xs text-primary underline-offset-4 hover:underline" aria-pressed={fullDay} onClick={() => setFullDay((cur) => !cur)}>
+            {fullDay ? "表示時間を戻す" : "深夜・早朝を表示"}
+          </button>
           <span className="flex items-center gap-1.5"><span className="h-2 w-4 rounded-sm bg-primary" aria-hidden="true" />勤務</span>
           <span className="flex items-center gap-1.5"><span className="h-2 w-4 rounded-sm border border-dashed border-primary" aria-hidden="true" />希望</span>
         </span>
@@ -78,7 +85,7 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
           <div className="grid grid-cols-[11rem_minmax(0,1fr)] border-b border-talmo-divider bg-talmo-paper">
             <p className="sticky left-0 z-10 bg-talmo-paper px-3 py-2 text-xs font-semibold">スタッフ</p>
             <div className="grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }} aria-hidden="true">
-              {Array.from({ length: columns }, (_, i) => start + i * HOUR).map((min) => <span key={min} className="border-l border-talmo-divider px-1.5 py-2 text-xs tabular-nums">{hourName(min)}</span>)}
+              {Array.from({ length: columns }, (_, i) => start + i * HOUR).map((min) => <span key={min} className="border-l border-talmo-divider px-1.5 py-2 text-xs tabular-nums">{timelineTime(min)}</span>)}
             </div>
           </div>
           {!!day?.segments.length && (
@@ -103,7 +110,6 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
             {entries.map(({ member, shift, preference, scheduled, wish }) => {
               const work = shift ? plannedWork(new Date(shift.startAt), new Date(shift.endAt), shift) : null;
               const shortage = shift && work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (shift.plannedBreakMinutes ?? 0)) : 0;
-              const shiftTime = scheduled ? `${hourName(scheduled.start)}〜${hourName(scheduled.end)}` : "";
               return (
                 <li key={member.employeeId} className="grid min-h-[4.5rem] grid-cols-[11rem_minmax(0,1fr)]">
                   <div className="sticky left-0 z-10 flex min-w-0 flex-col justify-center bg-card px-3 py-2">
@@ -111,16 +117,26 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
                     {shift && <p className="text-xs text-muted-foreground">{work ? `予定実働 ${minutesLabel(work.workMinutes)}` : "休憩未設定"}</p>}
                     {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
                     {preference?.kind === "off" && <p className="text-xs text-muted-foreground">休み希望</p>}
-                    {wish && <p className="text-xs text-muted-foreground">希望 {hourName(minutes(wish.startAt))}〜{hourName(minutes(wish.endAt))}</p>}
+                    {wish && <p className="text-xs text-muted-foreground">希望 {timelineTime(minutes(wish.startAt))}〜{timelineTime(minutes(wish.endAt))}</p>}
                   </div>
                   <div className="relative" style={lineStyle}>
                     {scheduled ? (
-                      <button type="button" style={position(scheduled.start, scheduled.end)}
-                        className="absolute top-2.5 grid h-9 min-w-2 place-items-center overflow-hidden rounded-md bg-primary px-px text-xs font-semibold whitespace-nowrap text-primary-foreground hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-                        aria-label={`${member.name} ${dayLabel(date)}の勤務を編集 ${shiftTime}`}
-                        title={shiftTime} data-testid="shift-edit" onClick={() => onEdit(member.employeeId, date)}>
-                        <span aria-hidden="true">{shiftTime}</span>
-                      </button>
+                      <DraggableShift
+                        range={scheduled}
+                        disabled={drag !== null}
+                        axis={{ start, end }}
+                        label={`${member.name} ${dayLabel(date)}の勤務を編集`}
+                        onEdit={(times, mode) => onEdit({
+                          employeeId: member.employeeId,
+                          date,
+                          proposedTimes: times && {
+                            startTime: fromMinutes(times.start),
+                            endTime: fromMinutes(times.end),
+                            breakOffsetMinutes: mode === "move" ? times.start - scheduled.start : 0,
+                            source: "drag",
+                          },
+                        })}
+                      />
                     ) : (
                       <button type="button" aria-label={`${member.name} ${dayLabel(date)}の勤務を追加`}
                         onClick={(e) => pickTime(e, member.employeeId)}
@@ -128,14 +144,28 @@ export function ShiftTimeline({ date, day, rows, onEdit }: {
                         className="absolute inset-y-0 h-full hover:bg-talmo-leaf/30 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                         data-testid="shift-timeline-slot" />
                     )}
-                    {wish && (
+                    {wish && (published ? (
                       <span aria-hidden="true" style={position(minutes(wish.startAt), minutes(wish.endAt))}
                         className="pointer-events-none absolute bottom-1.5 h-4 rounded-sm border border-dashed border-primary bg-talmo-leaf/25" />
-                    )}
+                    ) : (
+                      <button type="button" style={position(minutes(wish.startAt), minutes(wish.endAt))}
+                        className="absolute bottom-0 h-6 min-w-2 rounded-sm px-0.5 focus-visible:outline-2 focus-visible:outline-primary"
+                        disabled={drag !== null} data-testid="shift-apply-preference"
+                        aria-label={`${member.name}の希望 ${timelineTime(minutes(wish.startAt))}〜${timelineTime(minutes(wish.endAt))} を下書きに反映`}
+                        onClick={() => onEdit({
+                          employeeId: member.employeeId, date,
+                          proposedTimes: {
+                            startTime: fromMinutes(minutes(wish.startAt)), endTime: fromMinutes(minutes(wish.endAt)),
+                            breakOffsetMinutes: 0, source: "preference",
+                          },
+                        })}>
+                        <span aria-hidden="true" className="block h-4 w-full rounded-sm border border-dashed border-primary bg-talmo-leaf/35 hover:bg-talmo-leaf" />
+                      </button>
+                    ))}
                     {!scheduled && (
                       <Button type="button" size="sm" variant="outline" className="absolute top-2.5 left-2 min-h-9 bg-card"
                         aria-label={`${member.name} ${dayLabel(date)}の勤務を追加`} data-testid="shift-add"
-                        onClick={() => onEdit(member.employeeId, date)}>
+                        onClick={() => onEdit({ employeeId: member.employeeId, date })}>
                         <Plus aria-hidden="true" />追加
                       </Button>
                     )}

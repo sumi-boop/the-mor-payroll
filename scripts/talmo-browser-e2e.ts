@@ -51,10 +51,6 @@ const dayLabel = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10
 const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * 86400000).toISOString().slice(0, 10);
 const prefWork = addDays(jstToday, jstToday === lastDay ? -1 : 1);
 const prefOff = addDays(prefWork, jstToday === lastDay ? -1 : 1);
-const upcomingOpens = `${addDays(jstToday, 1)}T09:00`;
-const upcomingDeadline = `${addDays(jstToday, 1)}T18:00`;
-const openSince = `${addDays(jstToday, -1)}T09:00`;
-const pastDeadline = `${addDays(jstToday, -1)}T18:00`;
 let submissionPeriodId = "";
 
 // ---------- Chrome DevTools Protocol(最小実装) ----------
@@ -141,6 +137,14 @@ async function clickTestId(id: string) {
   await ev(`(()=>{const b=document.querySelector('[data-testid=${id}]'); b.scrollIntoView({block:'center'}); b.click(); return true;})()`);
   await sleep(250);
 }
+async function managerTab(label: string) {
+  await clickTestId("manager-menu-toggle");
+  const list = `document.querySelector('[aria-label="管理メニュー"]')`;
+  await waitFor(`${list} && !${list}.hidden`, "管理メニューが開く");
+  await clickText(label, list);
+  await waitFor(`${list}.hidden && document.querySelector('[data-testid=manager-active-menu]').textContent.trim() === ${q(label)}`, "メニューが閉じて機能が切り替わる");
+}
+
 async function empTab(label: string) {
   if (!MOBILE) return clickText(label);
   if (NAV_ID[label]) return clickTestId(`bottom-nav-${NAV_ID[label]}`);
@@ -324,47 +328,48 @@ async function main() {
   });
   await check("店長: シフト期間を作成", async () => {
     await setById("np-start", first); await setById("np-end", lastDay);
-    await setById("np-opens", upcomingOpens); await setById("np-deadline", upcomingDeadline);
     await clickText("期間を作成");
     await waitFor(bodyHas("期間を作成しました"), "作成完了");
     await waitFor(bodyHas("シフト表"), "シフト作成画面");
-    await waitFor("document.querySelector('[data-testid=manager-submission-window]')?.textContent.includes('09:00')", "受付時間");
     submissionPeriodId = await ev("document.getElementById('mgr-period').value");
     return `${first}〜${lastDay}`;
   });
-  const setSubmissionWindow = async (opensAt: string, deadline: string) => {
-    await clickText("受付時間を設定");
-    await setById("sw-opens", opensAt);
-    await setById("sw-deadline", deadline);
-    await clickText("受付時間を保存");
-    await waitFor(`!document.getElementById('sw-opens') && ${bodyHas("受付時間を保存しました")}`, "変更した受付時間");
+  const configureHours = async (mode: "within" | "fixed", opening: string, closing: string) => {
+    await clickText("営業時間と提出ルールを設定");
+    await setById("ph-mode", mode);
+    await setById("ph-open", opening);
+    await setById("ph-close", closing);
+    await clickText("店舗のルールを保存");
+    await waitFor(`!document.getElementById('ph-mode') && ${bodyHas("店舗の勤務希望ルールを保存しました")}`, "店舗ルールの保存");
   };
-  const submitOff = () => fetchJson("/api/talmo/employee/preferences", {
+  const submitWork = (startTime: string, endTime: string) => fetchJson("/api/talmo/employee/preferences", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ periodId: submissionPeriodId, items: [{ date: prefWork, kind: "off" }] }),
+    body: JSON.stringify({ periodId: submissionPeriodId, items: [{ date: prefWork, kind: "work", startTime, endTime }] }),
   });
-  await check("シフト希望の受付開始前と終了後は、画面とAPIの両方で提出を止める", async () => {
+  await check("勤務希望時間を店舗ごとに固定・範囲指定できる", async () => {
+    await configureHours("fixed", "08:00", "22:00");
     await login("emp-a1", "/talmo/employee");
     await nav("/talmo/employee?tab=prefs");
-    await waitFor("document.querySelector('[data-testid=pref-period-status]')?.textContent === '受付開始前'", "受付開始前の表示");
+    await waitFor("document.querySelector('[data-testid=employee-preference-hours]')?.textContent.includes('08:00〜22:00')", "固定時刻の表示");
     await ev(`document.querySelector('[data-pref-date=${q(prefWork)}]').click()`);
-    await waitFor("document.getElementById('pref-kind')?.disabled", "受付開始前の入力停止");
-    const early = await submitOff();
-    if (early.status !== 409 || !String(early.body.error).includes("受付開始前")) throw new Error("受付開始前の提出を拒否できない");
-    await shot("employee-submission-upcoming");
+    await setById("pref-kind", "work");
+    await waitFor("document.getElementById('pref-start')?.readOnly && document.getElementById('pref-start').value === '08:00' && document.getElementById('pref-end')?.value === '22:00'", "開始・終了の固定");
+    const fixed = await submitWork("09:00", "22:00");
+    if (fixed.status !== 400 || !String(fixed.body.error).includes("固定されています")) throw new Error("固定時刻から外れた希望を拒否できない");
+    const exact = await submitWork("08:00", "22:00");
+    if (exact.status !== 200) throw new Error("固定時刻の希望を保存できない");
+    await clickText("提出する");
+    await waitFor(bodyHas("提出しました"), "固定時刻で画面から提出");
+    await shot("employee-fixed-hours");
     await login("mgr-a1", "/talmo/manager");
-    await setSubmissionWindow(openSince, pastDeadline);
+    await configureHours("within", "10:00", "22:00");
     await login("emp-a1", "/talmo/employee");
-    await nav("/talmo/employee?tab=prefs");
-    await waitFor("document.querySelector('[data-testid=pref-period-status]')?.textContent === '受付終了'", "受付終了の表示");
-    const late = await submitOff();
-    if (late.status !== 409 || !String(late.body.error).includes("受付は終了")) throw new Error("締切後の提出を拒否できない");
-    await login("mgr-a1", "/talmo/manager");
-    await setSubmissionWindow(openSince, upcomingDeadline);
-    return "開始前・締切後 409 / 店長が受付時間を再設定";
+    const outside = await submitWork("08:00", "22:00");
+    if (outside.status !== 400 || !String(outside.body.error).includes("範囲")) throw new Error("営業時間外の希望を拒否できない");
+    return "固定時刻のみ受理 / 営業時間外は拒否";
   });
   // 2. 従業員: 希望提出
-  await login("emp-a1", "/talmo/employee");
+  await nav("/talmo/employee");
   await check("従業員: ホームが既定。今日の日付・打刻状況・QR案内・近道・未登録(状態だけ)を表示し、画面幅に合ったナビが出る", async () => {
     await waitFor(`document.querySelector('[data-testid=employee-home]')`, "ホーム");
     await waitFor("document.querySelector('h1')?.textContent === '個人ページ'", "個人ページの見出し");
@@ -495,6 +500,24 @@ async function main() {
     await ev(`(${button}).click()`);
     await waitFor(shiftEditor, "勤務の入力画面");
   };
+  const dragShift = async (name: string, edge: "start" | "end" | "middle", minutes: number) => {
+    const selector = `[...document.querySelectorAll('[data-testid=shift-edit]')].find(b => b.getClientRects().length && b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
+    await waitFor(`(${selector}) && !(${selector}).disabled`, `${name}のドラッグ可能なバー`);
+    const point = await ev<{ x: number; y: number; dx: number }>(`(() => {
+      const bar = ${selector};
+      bar.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const handle = ${q(edge)} === 'middle' ? bar : bar.querySelector('[data-shift-edge=' + ${q(edge)} + ']');
+      const r = handle.getBoundingClientRect();
+      const band = bar.parentElement;
+      const hour = parseFloat(getComputedStyle(band).backgroundSize) / 100 * band.getBoundingClientRect().width;
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), dx: Math.round(hour * ${minutes} / 60) };
+    })()`);
+    const to = { x: point.x + point.dx, y: point.y };
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...to, button: "left", buttons: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...to, button: "left", clickCount: 1 });
+  };
   const savedShift = async (message: string) => {
     await waitFor(`!${shiftEditor} && ${bodyHas(message)}`, message);
   };
@@ -502,10 +525,17 @@ async function main() {
     await waitFor(dayCell(prefWork), "月間表示の日付");
     await ev(`${dayCell(prefWork)}.click()`);
     await waitFor(bodyHas("希望 10:00"), "従業員の希望");
-    await staffShiftAction("add", "試験 一郎");
-    await waitFor(`document.getElementById('sh-date')?.value === ${q(prefWork)} && document.getElementById('sh-start')?.value === '10:00' && document.getElementById('sh-end')?.value === '18:00'`, "日付と希望時間が入力済み");
-    await clickText("下書きを保存", shiftEditor);
-    await savedShift("下書きを保存しました");
+    const preferenceButton = `[...document.querySelectorAll('[data-testid=shift-apply-preference]')].find(b => b.getClientRects().length && !b.disabled)`;
+    await waitFor(preferenceButton, "希望バーから下書きへ反映できる");
+    const preferencePoint = await ev<{ x: number; y: number }>(`(() => {
+      const b = ${preferenceButton};
+      b.scrollIntoView({ block: 'center' });
+      const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await cdp.send("Input.dispatchMouseEvent", { type, ...preferencePoint, button: "left", clickCount: 1 });
+    await savedShift("希望を下書きに反映しました");
+    await waitFor(`[...document.querySelectorAll('[data-testid=shift-edit]')].some(b => b.getClientRects().length && !b.disabled && b.textContent.includes('10:00') && b.textContent.includes('18:00'))`, "詳細画面を開かずに希望が割当済み");
     await staffShiftAction("edit", "試験 一郎");
     await clickText("削除", shiftEditor);
     await waitFor(`${shiftEditor}.querySelector('h2')?.textContent === '勤務を削除'`, "削除の確認");
@@ -543,6 +573,22 @@ async function main() {
     await shot("manager-shift-editor");
     await clickText("下書きを保存", shiftEditor);
     await savedShift("下書きを保存しました");
+    if (!MOBILE) {
+      const dragSave = async (edge: "start" | "end" | "middle", minutes: number, time: string) => {
+        await dragShift("試験 一郎", edge, minutes);
+        await waitFor(`!${shiftEditor} && [...document.querySelectorAll('[data-testid=shift-edit]')].some(b => b.getClientRects().length && !b.disabled && b.getAttribute('aria-label').includes(${q(time)}))`, `${time}が詳細画面を開かず保存済み`);
+        await waitFor(bodyHas("勤務時間を保存しました"), "ドラッグ後の保存");
+      };
+      await dragSave("middle", 30, "09:30〜18:30");
+      const breakTimes = await adminDb!.query<{ breakStart: string }>(`SELECT a."plannedBreakStartTime" AS "breakStart" FROM shift_assignments a JOIN users u ON a."employeeId" = u."employeeId" WHERE u."loginId" = 'emp-a1' AND a.date = $1`, [jstToday]);
+      if (breakTimes.rows[0]?.breakStart !== "13:30") throw new Error("全体の移動に休憩時刻が追従しない");
+      await dragSave("start", -30, "09:00〜18:30");
+      await dragSave("end", -30, "09:00〜18:00");
+      await staffShiftAction("edit", "試験 一郎");
+      await setById("sh-break-start", "13:00");
+      await clickText("下書きを保存", shiftEditor);
+      await savedShift("下書きを保存しました");
+    }
     await clickText("固定勤務を反映");
     await waitFor(bodyHas("固定勤務を反映しました"), "固定勤務");
     await shot("manager-shift-draft");
@@ -552,12 +598,21 @@ async function main() {
     return "第1版";
   });
   await check("店長: 公開後の変更は理由必須で履歴に残る", async () => {
-    await staffShiftAction("edit", "試験 一郎");
-    await setById("sh-start", "09:30");
-    await clickText("保存して通知", shiftEditor);
-    await waitFor(bodyHas("公開後の変更には理由が必要です"), "理由必須エラー");
-    await setById("sh-reason", "試験: 開始時刻の調整");
-    await clickText("保存して通知", shiftEditor);
+    if (MOBILE) {
+      await staffShiftAction("edit", "試験 一郎");
+      await setById("sh-start", "09:30");
+      await clickText("保存して通知", shiftEditor);
+      await waitFor(bodyHas("公開後の変更には理由が必要です"), "理由必須エラー");
+      await setById("sh-reason", "試験: 開始時刻の調整");
+      await clickText("保存して通知", shiftEditor);
+    } else {
+      await dragShift("試験 一郎", "start", 30);
+      await waitFor(`!${shiftEditor} && document.getElementById('sh-drag-reason')`, "公開後のドラッグは表内で理由を入力");
+      const reason = "document.getElementById('sh-drag-reason').form";
+      await waitFor(`${reason}.querySelector('button[type=submit]').disabled`, "理由の入力を求める");
+      await setById("sh-drag-reason", "試験: 開始時刻の調整");
+      await clickText("保存して通知", reason);
+    }
     await savedShift("変更を保存し、従業員に通知しました");
     await ev(`[...document.querySelectorAll('summary')].find(s => s.textContent.trim() === '変更履歴').click()`);
     await waitFor(bodyHas("変更理由　試験: 開始時刻の調整"), "履歴");
@@ -569,7 +624,7 @@ async function main() {
   });
   // 3b. 店長: 曜日・時間帯別の必要人数(重複の拒否・日またぎ・保存・月間表示の不足)
   await check("店長: 必要人数を曜日・時間帯で設定。重複は理由つきで保存できず、直すと保存でき、月間表示に不足が出る", async () => {
-    await clickText("必要人数");
+    await managerTab("必要人数");
     await waitFor(`document.querySelector('[data-testid="stf-day-1"]')`, "必要人数の設定画面");
     // 月曜に時間帯を追加(既定の22:00〜翌18:00は火曜の設定と重なる → 保存前に理由が出て保存できない)
     await clickText("時間帯を追加");
@@ -585,7 +640,7 @@ async function main() {
     await waitFor(bodyHas("必要人数を保存しました"), "必要人数の保存");
     await shot("manager-staffing-saved");
     // シフト作成タブへ戻り、月間表示で不足の日が示される(必要人数 > 配置人数)
-    await clickText("シフト作成");
+    await managerTab("シフト作成");
     await waitFor(`document.querySelector('[data-testid="shift-view-heading"]')`, "シフト表示");
     await clickText("月間");
     await waitFor(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]')`, "月間表示の不足");
@@ -698,24 +753,24 @@ async function main() {
   // 5. 店長: 差分確認・承認・締め
   await login("mgr-a1", "/talmo/manager");
   await check("店長: 打刻漏れ・修正申請を確認待ちとして確認", async () => {
-    await clickText("勤怠確認");
+    await managerTab("勤怠確認");
     await waitFor(`${bodyHas("退勤の打刻漏れ")} && ${bodyHas("修正申請の確認待ち")}`, "確認待ちバッジ");
     await shot("manager-attendance-review");
-    await clickText("勤怠締め");
+    await managerTab("勤怠締め");
     await waitFor(bodyHas("要確認 1件"), "締め不可");
     const disabled = await ev<boolean>(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes('この期間の勤怠を締める')).disabled`);
     if (!disabled) throw new Error("確認待ちがあるのに締められる");
     return "確認待ちの間は締め不可";
   });
   await check("店長: 修正申請を承認", async () => {
-    await clickText("修正申請");
+    await managerTab("修正申請");
     await waitFor(bodyHas("退勤の押し忘れ(試験データ)"), "申請カード");
     await shot("manager-corrections");
     await clickText("承認");
     await waitFor(bodyHas("承認しました"), "承認");
   });
   await check("店長: シフトから離れた打刻があれば確認(確認するまで締められない)", async () => {
-    await clickText("修正申請");
+    await managerTab("修正申請");
     await waitFor(bodyHas("打刻の確認"), "打刻の確認欄");
     const has = await ev<boolean>(`!!document.querySelector('[data-testid=punch-review]')`);
     if (has) {
@@ -725,7 +780,7 @@ async function main() {
     return has ? "確認待ちの打刻を確認済みにした" : "確認待ちの打刻なし(シフトの範囲内)";
   });
   await check("店長: 対象期間の勤怠を締める", async () => {
-    await clickText("勤怠締め");
+    await managerTab("勤怠締め");
     await waitFor(bodyHas("締められます"), "締め可能");
     if (KEYBOARD) {
       // キーボードだけで操作: ボタンへフォーカス→Enter
@@ -748,7 +803,7 @@ async function main() {
         seen.add(d);
       }
       // WAI-ARIAのタブは「選択中のタブだけがTab順に入り、他のタブは矢印キーで移動」する
-      const need = ["mgr-store", "mgr-period", "期間を追加", "trigger-shift", "shift-add-button"];
+      const need = ["mgr-store", "mgr-period", "期間を追加", "メニュー", "shift-add-button"];
       const miss = need.filter((n) => ![...seen].some((s) => s.includes(n)));
       if (miss.length) throw new Error(`Tab順で到達できない: ${miss.join(",")} / 到達:${[...seen].join("|")}`);
       const add = `document.getElementById("shift-add-button")`;
@@ -757,15 +812,26 @@ async function main() {
       await waitFor(`${shiftEditor}?.contains(document.activeElement)`, "勤務入力にフォーカス");
       for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await waitFor(`!${shiftEditor} && document.activeElement === (${add})`, "元のボタンにフォーカスが戻る");
-      await ev(`[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent.includes('シフト作成')).focus()`);
-      for (const [key, label] of [["ArrowRight", "勤怠確認"], ["ArrowRight", "修正申請"], ["ArrowRight", "勤怠締め"], ["ArrowLeft", "修正申請"]] as const) {
-        for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: key === "ArrowRight" ? 39 : 37 });
-        await sleep(200);
-        const active = await ev<string>(`document.activeElement.textContent.trim()`);
-        const selected = await ev<string>(`document.activeElement.getAttribute('aria-selected')`);
-        if (!active.includes(label) || selected !== "true") throw new Error(`矢印キーでタブが移動しない: ${key} → ${active}`);
-      }
-      return `Tab到達${seen.size}要素 / 矢印キーで4タブ間を移動・切替`;
+      const menuToggle = "document.querySelector('[data-testid=manager-menu-toggle]')";
+      const menuShown = `${menuToggle}.getAttribute('aria-expanded') === 'true'`;
+      const key = async (key: string, windowsVirtualKeyCode: number) => {
+        for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", {
+          type, key, code: key, windowsVirtualKeyCode, text: type === "keyDown" && key === "Enter" ? "\r" : undefined,
+        });
+      };
+      if (await ev<boolean>(menuShown)) throw new Error("メニューが初期状態から表示されている");
+      await ev(`${menuToggle}.focus()`);
+      await key("Enter", 13);
+      await waitFor(`${menuShown} && document.activeElement.textContent.trim() === 'シフト作成'`, "メニューを開くと現在の機能にフォーカス");
+      await key("ArrowDown", 40);
+      await waitFor("document.activeElement.textContent.trim() === '勤怠確認'", "矢印キーで別機能へ");
+      await key("Enter", 13);
+      await waitFor(`!(${menuShown}) && document.querySelector('[data-testid=manager-active-menu]').textContent.trim() === '勤怠確認'`, "Enterで選ぶとメニューが閉じる");
+      await key("Enter", 13);
+      await waitFor(menuShown, "メニューを再度開く");
+      await key("Escape", 27);
+      await waitFor(`!(${menuShown}) && document.activeElement === ${menuToggle}`, "Escapeで閉じてボタンに戻る");
+      return `Tab到達${seen.size}要素 / メニューの開閉とキーボード操作`;
     });
   }
   // 6. 給与担当
@@ -899,7 +965,6 @@ async function main() {
   });
 
   // 2段階認証(従業員は任意): 画面から設定 → QR(画面内で生成)→ TOTP確認 → 回復コード(一度だけ表示)→ 次のログインでは確認が必要
-  await login("emp-a1", "/talmo/employee");
   await check("従業員: 2段階認証を画面から有効化(パスワード再確認→QR→TOTP確認→回復コード)し、次回ログインで確認を求められる", async () => {
     await nav("/account/two-factor");
     await waitFor(bodyHas("2段階認証を設定する"), "設定ページ");
@@ -957,7 +1022,7 @@ async function main() {
         ? ["ホーム", "シフト", "打刻", "希望提出", "修正申請", "給与明細", "個人情報・振込口座"] // スマホ幅は下部ナビ(その他の下を含む)
         : await ev<string[]>(`[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent.trim())`);
       for (const t of labels) {
-        if (who === "employee") await empTab(t); else await clickText(t);
+        if (who === "employee") await empTab(t); else if (who === "manager") await managerTab(t); else await clickText(t);
         await sleep(400);
         const m = await ev<{ s: number; i: number }>("({s: document.documentElement.scrollWidth, i: window.innerWidth})");
         if (m.s > m.i) throw new Error(`${t}タブで横スクロール ${m.s}>${m.i}`);

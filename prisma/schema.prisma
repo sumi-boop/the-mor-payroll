@@ -177,6 +177,9 @@ model Store {
   requiredHeadcount Int      @default(1) // 旧・店舗単位の必要人数(1日あたり)。曜日・時間帯の設定(staffingRequirements)が1件でもあればそちらを優先する。移行互換用
   // 従業員向けの公開済みシフトの見せ方: own_only(自分だけ・既定) | counts_only(日ごとの人数だけ) | team_names(氏名と勤務時刻)。DBのCHECK制約と変更権限のトリガーで強制
   employeeShiftVisibility String @default("own_only")
+  preferenceHoursMode     String? // null=制限なし、within=範囲内、fixed=開始と終了を固定
+  preferenceHoursOpen     String?
+  preferenceHoursClose    String?
   createdAt         DateTime @default(now())
 
   staffingRequirements StoreStaffingRequirement[]
@@ -280,7 +283,7 @@ model ShiftPeriod {
   publishedVersion Int      @default(0)
   // 希望の提出締切(UTCで保持。画面はJSTで入力・表示)。null=締切なし。締切前・締切後の通知は定時実行(app_notify.scan_shift_deadlines)が作る
   submitDeadline   DateTime?
-  submitOpensAt    DateTime? // 指定すると開始・締切の間だけ希望を受け付ける
+  submitOpensAt    DateTime? // 旧試験環境とのスキーマ互換用
   createdAt        DateTime @default(now())
 
   preferences  ShiftPreference[]

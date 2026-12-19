@@ -4,20 +4,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { submissionTimeLabel } from "@/lib/talmo/submissionWindow";
-import { formatJstLocal } from "@/lib/talmo/time";
+import { fromMinutes, toMinutes } from "@/lib/talmo/staffing";
+import type { PreferenceHours } from "@/lib/talmo/preference-hours";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog";
-import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, todayJst, useAction } from "../kit";
+import { Field, Section, StateBadge, StatusLine, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, todayJst, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardView } from "./shift-views";
-import { ShiftEditor, type ShiftTarget } from "./shift-editor";
+import { ShiftEditor, type ProposedTimes, type ShiftTarget } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
+import { ManagerMenu } from "./manager-menu";
+import { PreferenceHoursEditor } from "./preference-hours-editor";
 
-type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null; submitOpensAt: string | null };
-type StoreInfo = { id: string; name: string; periods: PeriodInfo[] };
-type SubmissionTimes = { submitOpensAt: string; submitDeadline: string };
+type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null };
+type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
+type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null };
 type Board = BoardView & {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
 };
@@ -76,11 +78,12 @@ export function ManagerApp() {
           </Field>
           {period && <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={() => { setNewPeriod((open) => !open); setCreated(false); }}><Plus aria-hidden="true" />期間を追加</Button>}
         </div>
-        {period && <SubmissionWindow key={period.id} period={period} onChanged={loadStores} />}
+        {store && <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} />}
+        {period?.submitDeadline && <p className="mt-2 text-xs text-muted-foreground">希望提出の目安 {new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
         {created && <p role="status" className="mt-2 text-sm text-primary">期間を作成しました</p>}
         {(!period || newPeriod) && <NewPeriod key={storeId} storeId={storeId} onCreated={async (id) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); }} />}
       </section>
-      <TabShell
+      <ManagerMenu
         key={period ? "with-period" : "no-period"}
         tabs={[
           ...(period
@@ -101,98 +104,21 @@ export function ManagerApp() {
   );
 }
 
-function SubmissionFields({ prefix, times, onChange, disabled }: {
-  prefix: string;
-  times: SubmissionTimes;
-  onChange: (times: SubmissionTimes) => void;
-  disabled: boolean;
-}) {
-  return (
-    <>
-      <Field label="受付開始（日本時間）" htmlFor={`${prefix}-opens`}>
-        <Input id={`${prefix}-opens`} type="datetime-local" disabled={disabled} value={times.submitOpensAt}
-          onChange={(e) => onChange({ ...times, submitOpensAt: e.target.value })} />
-      </Field>
-      <Field label="提出締切（日本時間）" htmlFor={`${prefix}-deadline`}>
-        <Input id={`${prefix}-deadline`} type="datetime-local" required={times.submitOpensAt !== ""} min={times.submitOpensAt || undefined}
-          disabled={disabled} value={times.submitDeadline} onChange={(e) => onChange({ ...times, submitDeadline: e.target.value })} />
-      </Field>
-    </>
-  );
-}
-
-function SubmissionWindow({ period, onChanged }: { period: PeriodInfo; onChanged: () => Promise<void> }) {
-  const [editing, setEditing] = useState(false);
-  const [times, setTimes] = useState<SubmissionTimes>({ submitOpensAt: "", submitDeadline: "" });
-  const act = useAction();
-
-  function startEdit() {
-    setTimes({
-      submitOpensAt: period.submitOpensAt ? formatJstLocal(new Date(period.submitOpensAt)) : "",
-      submitDeadline: period.submitDeadline ? formatJstLocal(new Date(period.submitDeadline)) : "",
-    });
-    act.setPhase("idle");
-    setEditing(true);
-  }
-
-  async function save(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (act.phase === "saving") return;
-    const result = await act.run(() => api("manager/period-deadline", {
-      method: "POST",
-      body: { periodId: period.id, submitOpensAt: times.submitOpensAt || null, submitDeadline: times.submitDeadline || null },
-    }), "受付時間を保存しました");
-    if (result.ok) {
-      await onChanged();
-      setEditing(false);
-    }
-  }
-
-  const deadline = period.submitDeadline ? submissionTimeLabel(period.submitDeadline) : null;
-  const label = !deadline ? "受付時間の指定なし"
-    : period.submitOpensAt ? `${submissionTimeLabel(period.submitOpensAt)} 〜 ${deadline}`
-    : `提出目安 ${deadline}`;
-  return (
-    <div className="mt-3 border-b border-talmo-divider pb-3">
-      <div className="flex flex-wrap items-center justify-between gap-x-3">
-        <p className="text-sm"><span className="mr-2 font-medium">希望提出</span><span data-testid="manager-submission-window" className="text-muted-foreground">{label}</span></p>
-        {period.status === "draft" && !editing && <Button type="button" variant="ghost" className="min-h-11 px-2 text-primary" onClick={startEdit}>受付時間を設定</Button>}
-      </div>
-      {editing && period.status === "draft" && (
-        <form className="mt-3 space-y-3" onSubmit={save}>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <SubmissionFields prefix="sw" times={times} onChange={setTimes} disabled={act.phase === "saving"} />
-          </div>
-          <p className="text-sm text-muted-foreground">開始と締切を入力すると、その間だけ提出を受け付けます。締切だけの入力は提出の目安になります。</p>
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={act.phase === "saving"}>受付時間を保存</Button>
-            <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => { setEditing(false); act.setPhase("idle"); }}>キャンセル</Button>
-          </div>
-        </form>
-      )}
-      <StatusLine phase={act.phase} message={act.message} />
-    </div>
-  );
-}
-
 function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: (id: string) => Promise<void> }) {
-  const [f, setF] = useState({ startDate: "", endDate: "", submitOpensAt: "", submitDeadline: "" });
+  const [f, setF] = useState({ startDate: "", endDate: "", submitDeadline: "" });
   const act = useAction();
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    const r = await act.run(() => api<{ id: string }>("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitOpensAt: f.submitOpensAt || null, submitDeadline: f.submitDeadline || null } }), "期間を作成しました");
+    const r = await act.run(() => api<{ id: string }>("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitDeadline: f.submitDeadline || null } }), "期間を作成しました");
     if (r.ok) await onCreated(r.data.id);
   }
   return (
-    <form onSubmit={create} className="mt-4 grid items-end gap-3 border-y border-talmo-divider py-4 sm:grid-cols-2">
+    <form onSubmit={create} className="mt-4 grid items-end gap-3 border-y border-talmo-divider py-4 sm:grid-cols-4">
       <Field label="新しい期間の開始日" htmlFor="np-start"><Input id="np-start" type="date" value={f.startDate} required onChange={(e) => { setF({ ...f, startDate: e.target.value }); act.markUnsaved(); }} /></Field>
       <Field label="終了日" htmlFor="np-end"><Input id="np-end" type="date" value={f.endDate} required onChange={(e) => { setF({ ...f, endDate: e.target.value }); act.markUnsaved(); }} /></Field>
-      <SubmissionFields prefix="np" times={f} onChange={(times) => { setF({ ...f, ...times }); act.markUnsaved(); }} disabled={act.phase === "saving"} />
-      <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
-        <Button type="submit" variant="outline" className="min-h-11" disabled={act.phase === "saving"}>期間を作成</Button>
-        <p className="text-sm text-muted-foreground">受付開始と締切は任意です。</p>
-      </div>
-      <div className="sm:col-span-2"><StatusLine phase={act.phase} message={act.message} /></div>
+      <Field label="希望の提出締切(任意・日本時間)" htmlFor="np-deadline"><Input id="np-deadline" type="datetime-local" value={f.submitDeadline} onChange={(e) => { setF({ ...f, submitDeadline: e.target.value }); act.markUnsaved(); }} /></Field>
+      <Button type="submit" variant="outline" className="h-10" disabled={act.phase === "saving"}>期間を作成</Button>
+      <div className="sm:col-span-4"><StatusLine phase={act.phase} message={act.message} /></div>
     </form>
   );
 }
@@ -206,6 +132,10 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   const [selectedDate, setSelectedDate] = useState<string>();
   const returnFocus = useRef<HTMLElement | null>(null);
   const act = useAction();
+  const dragAct = useAction();
+  const dragWrite = useRef(false);
+  const [drag, setDrag] = useState<ShiftDrag | null>(null);
+  const [dragReason, setDragReason] = useState("");
   const load = useCallback(async () => {
     const [b, l] = await Promise.all([api<Board>(`manager/board?periodId=${periodId}`), api<ChangeLog[]>(`manager/changes?periodId=${periodId}`)]);
     if (b.ok) setBoard(b.data);
@@ -229,9 +159,54 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   const today = todayJst();
   const initialDate = today >= startDate && today <= endDate ? today : startDate;
 
-  function openEditor(employeeId: string, date: string, suggestedStart?: string) {
+  function openEditor(shift: ShiftTarget) {
+    if (drag || dragWrite.current) return;
+    if (shift.proposedTimes) {
+      act.setPhase("idle");
+      const proposal = { ...shift, proposedTimes: shift.proposedTimes };
+      setDrag(proposal);
+      setDragReason("");
+      dragAct.setPhase("idle");
+      if (published && proposal.proposedTimes.source === "preference") {
+        setDrag(null);
+        return;
+      }
+      if (published) requestAnimationFrame(() => document.getElementById("sh-drag-reason")?.focus());
+      else void saveDrag(proposal);
+      return;
+    }
+    dragAct.setPhase("idle");
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setTarget({ employeeId, date, suggestedStart });
+    setTarget(shift);
+  }
+
+  async function saveDrag(change: ShiftDrag, reason?: string) {
+    if (dragWrite.current || !board) return;
+    const { employeeId, date, proposedTimes } = change;
+    const original = board.assignments.find((shift) => shift.employeeId === employeeId && shift.date === date);
+    if (!original && proposedTimes.source === "drag") {
+      setDrag(null);
+      return;
+    }
+    const { startTime, endTime, breakOffsetMinutes } = proposedTimes;
+    const breakStart = original?.plannedBreakStartTime;
+    const plannedBreakStartTime = breakStart ? fromMinutes(toMinutes(breakStart) + breakOffsetMinutes) : null;
+
+    dragWrite.current = true;
+    try {
+      const result = await dragAct.run(() => api("manager/assignments", {
+        method: "POST",
+        body: {
+          periodId, employeeId, date, startTime, endTime, reason,
+          plannedBreakMinutes: original?.plannedBreakMinutes ?? null, plannedBreakStartTime,
+        },
+      }), published ? "変更を保存し、従業員に通知しました"
+        : proposedTimes.source === "preference" ? "希望を下書きに反映しました" : "勤務時間を保存しました");
+      if (result.ok) await load();
+      if (result.ok || !published) setDrag(null);
+    } finally {
+      dragWrite.current = false;
+    }
   }
 
   async function refreshAfterChange() {
@@ -239,6 +214,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   }
 
   function openPublish() {
+    dragAct.setPhase("idle");
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     act.setPhase("idle");
     setPublishOpen(true);
@@ -253,6 +229,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   }
 
   async function applyFixed() {
+    dragAct.setPhase("idle");
     const result = await act.run(() => api("manager/apply-fixed", { method: "POST", body: { periodId } }), "固定勤務を反映しました");
     if (result.ok) await refreshAfterChange();
   }
@@ -267,13 +244,29 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {!published && <Button type="button" variant="ghost" className="min-h-11 px-2" disabled={act.phase === "saving"} onClick={applyFixed}>固定勤務を反映</Button>}
-            <Button type="button" id="shift-add-button" variant="outline" className="min-h-11" disabled={board.members.length === 0 || act.phase === "saving"} onClick={() => openEditor(board.members[0].employeeId, selectedDate ?? initialDate)}><Plus aria-hidden="true" />勤務を追加</Button>
+            <Button type="button" id="shift-add-button" variant="outline" className="min-h-11" disabled={board.members.length === 0 || act.phase === "saving"} onClick={() => openEditor({ employeeId: board.members[0].employeeId, date: selectedDate ?? initialDate })}><Plus aria-hidden="true" />勤務を追加</Button>
             {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>公開する</Button>}
           </div>
         </div>
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
         {!publishOpen && <StatusLine phase={act.phase} message={act.message} />}
-        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} />
+        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag}
+          dragNotice={(
+            <>
+              {published && drag && (
+                <form className="flex flex-wrap items-end gap-2 rounded-md border border-talmo-divider bg-talmo-paper p-3"
+                  onSubmit={(e) => { e.preventDefault(); if (dragReason.trim()) void saveDrag(drag, dragReason.trim()); }}>
+                  <Field label={`公開済みの勤務を変更 ${drag.proposedTimes.startTime}〜${drag.proposedTimes.endTime < drag.proposedTimes.startTime ? "翌" : ""}${drag.proposedTimes.endTime}`} htmlFor="sh-drag-reason" className="min-w-48 flex-1">
+                    <Input id="sh-drag-reason" placeholder="変更理由" aria-label="変更理由" value={dragReason} onChange={(e) => setDragReason(e.target.value)}
+                      required maxLength={200} disabled={dragAct.phase === "saving"} />
+                  </Field>
+                  <Button type="submit" disabled={!dragReason.trim() || dragAct.phase === "saving"}>保存して通知</Button>
+                  <Button type="button" variant="outline" disabled={dragAct.phase === "saving"} onClick={() => { setDrag(null); dragAct.setPhase("idle"); }}>取り消す</Button>
+                </form>
+              )}
+              <StatusLine phase={dragAct.phase} message={dragAct.message} />
+            </>
+          )} />
       </section>
       <details className="group border-t border-talmo-divider">
         <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">

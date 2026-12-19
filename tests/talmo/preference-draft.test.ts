@@ -3,7 +3,6 @@
  * 前半/後半・月跨ぎ・日またぎ・締切・期間切替で編集中を失わないこと・通信失敗後の再提出を確認する。
  */
 import { describe, it, expect } from "vitest";
-import { submissionState } from "@/lib/talmo/submissionWindow";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -207,21 +206,5 @@ describe("端末保持の静的確認", () => {
     walk(path.join(process.cwd(), "src"));
     expect(callers).toEqual([expect.stringMatching(/src\/app\/api\/auth\/two-factor\/verify\/route\.ts$/)]);
     expect(read("src/app/api/auth/two-factor/verify/route.ts")).toMatch(/ctx\.state === "verify_required" && ctx\.user\.role === "employee"/);
-  });
-});
-
-
-describe("希望提出の受付時間", () => {
-  it("日本時間9時から受け付け、18時ちょうどから停止する", () => {
-    const window = { submitOpensAt: "2026-12-19T00:00:00Z", submitDeadline: "2026-12-19T09:00:00Z" };
-    expect(submissionState(window, Date.parse(window.submitOpensAt) - 1)).toBe("upcoming");
-    expect(submissionState(window, Date.parse(window.submitOpensAt))).toBe("open");
-    expect(submissionState(window, Date.parse(window.submitDeadline) - 1)).toBe("open");
-    expect(submissionState(window, Date.parse(window.submitDeadline))).toBe("ended");
-  });
-
-  it("開始時刻がない既存期間では、締切を過ぎても受付を続ける", () => {
-    const window = { submitOpensAt: null, submitDeadline: "2026-12-19T09:00:00Z" };
-    expect(submissionState(window, Date.parse(window.submitDeadline) + 1)).toBe("open");
   });
 });

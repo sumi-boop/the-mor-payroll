@@ -21,16 +21,8 @@ export function deadlineLabel(local: string): string {
   return m ? `${Number(m[1])}月${Number(m[2])}日 ${m[3]}` : local;
 }
 
-export function recruitOpen(p: { storeName: string; startDate: string; endDate: string; deadlineLocal?: string | null; opensLocal?: string | null }): Message {
+export function recruitOpen(p: { storeName: string; startDate: string; endDate: string; deadlineLocal?: string | null }): Message {
   const deadline = p.deadlineLocal ? `${deadlineLabel(p.deadlineLocal)}までに` : "";
-  if (p.opensLocal) {
-    return {
-      type: "shift_recruit_open",
-      title: "シフト希望の受付予定",
-      body: `${p.storeName}の${periodLabel(p.startDate, p.endDate)}のシフト希望は、${deadlineLabel(p.opensLocal)}から受け付けます。${deadline}提出してください。`,
-      linkPath: "/talmo/employee?tab=prefs",
-    };
-  }
   return {
     type: "shift_recruit_open",
     title: "シフト希望の募集が始まりました",

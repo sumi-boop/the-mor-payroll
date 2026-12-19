@@ -11,6 +11,7 @@ import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
 import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { dayLabel, hhmm, jstDay } from "../kit";
 import { ShiftTimeline } from "./shift-timeline";
+import type { ShiftTarget } from "./shift-editor";
 
 export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
 export type BoardView = {
@@ -57,11 +58,15 @@ export function ShiftViews({
   date: anchor,
   onDateChange,
   onEdit,
+  drag,
+  dragNotice,
 }: {
   board: BoardView;
   date: string;
   onDateChange: (date: string) => void;
-  onEdit: (employeeId: string, date: string, suggestedStart?: string) => void;
+  onEdit: (target: ShiftTarget) => void;
+  drag: ShiftTarget | null;
+  dragNotice: React.ReactNode;
 }) {
   const { startDate, endDate } = board.period;
   const [view, setView] = useState<ViewKind>("month");
@@ -121,6 +126,7 @@ export function ShiftViews({
           <Button type="button" size="icon" variant="ghost" className="size-11" disabled={nextDisabled} onClick={() => step(1)} aria-label="次へ"><ChevronRight aria-hidden="true" /></Button>
         </div>
       </div>
+      {dragNotice}
       {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">期間内の人員不足　{total}日</p>}
 
       {view === "month" && <MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} />}
@@ -152,7 +158,7 @@ export function ShiftViews({
       )}
       {view === "day" && (
         <div data-testid="shift-day">
-          <DayBlock date={anchor} day={byDate.get(anchor)} board={board} onEdit={onEdit} headingRef={dayHeading} />
+          <DayBlock date={anchor} day={byDate.get(anchor)} board={board} onEdit={onEdit} headingRef={dayHeading} drag={drag} />
         </div>
       )}
     </div>
@@ -200,12 +206,13 @@ function shiftHours(shift: BoardView["assignments"][number]) {
   return `${hhmm(shift.startAt)} 〜 ${jstDay(shift.endAt) > shift.date ? "翌" : ""}${hhmm(shift.endAt)}`;
 }
 
-function DayBlock({ date, day, board, onEdit, headingRef }: {
+function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
   date: string;
   day: BoardDay | undefined;
   board: BoardView;
-  onEdit: (employeeId: string, date: string, suggestedStart?: string) => void;
+  onEdit: (target: ShiftTarget) => void;
   headingRef: React.Ref<HTMLHeadingElement>;
+  drag: ShiftTarget | null;
 }) {
   const assignments = new Map(board.assignments.filter((a) => a.date === date).map((a) => [a.employeeId, a]));
   const preferences = new Map(board.preferences.filter((p) => p.date === date).map((p) => [p.employeeId, p]));
@@ -225,7 +232,7 @@ function DayBlock({ date, day, board, onEdit, headingRef }: {
         )}
       </div>
       {members.length === 0 && <p className="py-4 text-sm text-muted-foreground">この店舗にスタッフが登録されていません。</p>}
-      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit}
+      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} published={board.period.status === "published"}
         rows={members.map((member) => ({ member, shift: assignments.get(member.employeeId), preference: preferences.get(member.employeeId) }))} />}
       <ul className="divide-y divide-talmo-divider md:hidden" aria-label={`${dayLabel(date)}のスタッフ`}>
         {members.map((m) => {
@@ -238,12 +245,19 @@ function DayBlock({ date, day, board, onEdit, headingRef }: {
               <div className="min-w-0 break-words">
                 <p className="text-sm font-semibold">{m.name}{m.kind === "support" && <span className="ml-1 text-xs font-normal text-muted-foreground">応援</span>}</p>
                 {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `希望 ${preference.startTime} 〜 ${preference.endTime}`}</p>}
+                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && (
+                  <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
+                    disabled={drag !== null} data-testid="shift-apply-preference"
+                    onClick={() => onEdit({ employeeId: m.employeeId, date, proposedTimes: {
+                      startTime: preference.startTime!, endTime: preference.endTime!, breakOffsetMinutes: 0, source: "preference",
+                    } })}>希望を下書きに反映</Button>
+                )}
               </div>
               <div className="text-right">
                 <Button type="button" variant={shift ? "ghost" : "outline"} className={`min-h-11 tabular-nums ${shift ? "px-2 text-primary" : ""}`}
                   aria-label={`${m.name} ${dayLabel(date)}の勤務を${shift ? "編集" : "追加"}`}
                   data-testid={shift ? "shift-edit" : "shift-add"}
-                  onClick={() => onEdit(m.employeeId, date)}>
+                  onClick={() => onEdit({ employeeId: m.employeeId, date })}>
                   {shift ? shiftHours(shift) : <><Plus aria-hidden="true" />追加</>}
                 </Button>
                 {shift && <p className="text-xs text-muted-foreground">{shift.plannedBreakMinutes === null ? "休憩未設定" : `休憩 ${shift.plannedBreakMinutes}分`}</p>}

@@ -333,3 +333,23 @@ describe("JSTの時刻から日内の分への変換", () => {
     expect([(start - dayStart) / 60000, (end - dayStart) / 60000]).toEqual([1320, 1560]);
   });
 });
+
+describe("店舗ごとの勤務希望時間", () => {
+  it("本店の固定時刻と駅前店の営業時間内選択を独立して適用する", async () => {
+    const fixed = { mode: "fixed", open: "08:00", close: "22:00" } as const;
+    const within = { mode: "within", open: "10:00", close: "23:00" } as const;
+    await shift.setPreferenceHours(db, w.mgr1, { storeId: w.d.store1.id, hours: fixed });
+    await shift.setPreferenceHours(db, w.mgr2, { storeId: w.d.store2.id, hours: within });
+    expect((await status(shift.setPreferenceHours(db, w.mgr1, { storeId: w.d.store2.id, hours: fixed }))).status).toBe(403);
+    const date = "2026-12-21";
+    const first = await shift.createPeriod(db, w.mgr1, { storeId: w.d.store1.id, startDate: date, endDate: date });
+    const second = await shift.createPeriod(db, w.mgr2, { storeId: w.d.store2.id, startDate: date, endDate: date });
+    const request = (periodId: string, startTime: string, endTime: string) => ({ periodId, items: [{ date, kind: "work", startTime, endTime }] });
+    expect((await shift.listMyPeriods(db, w.emp1)).find((p) => p.id === first.id)?.preferenceHours).toEqual(fixed);
+    expect((await shift.listMyPeriods(db, w.emp3)).find((p) => p.id === second.id)?.preferenceHours).toEqual(within);
+    expect((await status(shift.submitPreferences(db, w.emp1, request(first.id, "10:00", "22:00")))).status).toBe(400);
+    expect((await status(shift.submitPreferences(db, w.emp3, request(second.id, "08:00", "22:00")))).status).toBe(400);
+    expect((await shift.submitPreferences(db, w.emp1, request(first.id, "08:00", "22:00"))).saved).toBe(1);
+    expect((await shift.submitPreferences(db, w.emp3, request(second.id, "11:00", "20:00"))).saved).toBe(1);
+  });
+});
