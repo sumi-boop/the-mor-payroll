@@ -1,26 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
-import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
-import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, useAction } from "../kit";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog";
+import { Field, Section, StateBadge, StatusLine, TabShell, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, todayJst, useAction } from "../kit";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
-import { ShiftViews, type BoardDay } from "./shift-views";
+import { ShiftViews, type BoardView } from "./shift-views";
+import { ShiftEditor } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
 
-type StoreInfo = { id: string; name: string; requiredHeadcount: number; staffingSlotCount: number; periods: { id: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null }[] };
-type Board = {
+type StoreInfo = { id: string; name: string; periods: { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null }[] };
+type Board = BoardView & {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
-  members: { employeeId: string; name: string; kind: string }[];
-  preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; note: string | null }[];
-  fixedShifts: { employeeId: string; weekday: number; startTime: string; endTime: string }[];
-  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; startAt: string; endAt: string })[];
-  staffingBasis: "weekday_time" | "legacy_store" | "none";
-  days: BoardDay[];
 };
 type LoggedShift = { startAt: string; endAt: string; plannedBreakMinutes?: number | null };
 type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: LoggedShift | null; after: LoggedShift | null; version: number; reason: string | null; createdAt: string };
@@ -42,6 +37,8 @@ export function ManagerApp() {
   const [stores, setStores] = useState<StoreInfo[] | null>(null);
   const [storeId, setStoreId] = useState("");
   const [periodId, setPeriodId] = useState("");
+  const [newPeriod, setNewPeriod] = useState(false);
+  const [created, setCreated] = useState(false);
   const loadStores = useCallback(async () => {
     const r = await api<StoreInfo[]>("manager/stores");
     if (r.ok) {
@@ -56,30 +53,29 @@ export function ManagerApp() {
 
   const store = stores?.find((s) => s.id === storeId);
   const period = store?.periods.find((p) => p.id === periodId) ?? store?.periods[0];
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setPeriodId(store?.periods[0]?.id ?? "");
-  }, [storeId, store?.periods]);
 
   if (!stores) return <p className="text-sm">読み込み中…</p>;
   if (stores.length === 0) return <p className="text-sm text-muted-foreground">担当店舗がありません</p>;
   return (
-    <div className="flex flex-col gap-3">
-      <Section title="店舗と期間(対象期間)">
-        <div className="grid gap-3 sm:grid-cols-2">
+    <div className="flex flex-col gap-6">
+      <section aria-label="店舗とシフト期間">
+        <div className="grid items-end gap-3 sm:grid-cols-[minmax(9rem,1fr)_minmax(13rem,1.5fr)_auto]">
           <Field label="店舗" htmlFor="mgr-store">
-            <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}({s.staffingSlotCount > 0 ? `必要人数 設定${s.staffingSlotCount}件` : s.requiredHeadcount > 0 ? `必要${s.requiredHeadcount}人/日・従来設定` : "必要人数 未設定"})</option>)}
+            <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => { setStoreId(e.target.value); setPeriodId(""); setNewPeriod(false); setCreated(false); }}>
+              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </Field>
           <Field label="シフト期間" htmlFor="mgr-period">
-            <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => setPeriodId(e.target.value)} disabled={!store?.periods.length}>
-              {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate}〜{p.endDate}({p.status === "published" ? `公開済み第${p.publishedVersion}版` : "作成中"}{p.submitDeadline ? ` / 提出締切 ${new Date(p.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}` : ""})</option>) : <option value="">期間がありません</option>}
+            <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => { setPeriodId(e.target.value); setCreated(false); }} disabled={!store?.periods.length}>
+              {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
             </select>
           </Field>
+          {period && <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={() => { setNewPeriod((open) => !open); setCreated(false); }}><Plus aria-hidden="true" />期間を追加</Button>}
         </div>
-        <NewPeriod storeId={storeId} onCreated={async () => { await loadStores(); }} />
-      </Section>
+        {period?.submitDeadline && <p className="mt-2 text-xs text-muted-foreground">希望提出締切 {new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
+        {created && <p role="status" className="mt-2 text-sm text-primary">期間を作成しました</p>}
+        {(!period || newPeriod) && <NewPeriod key={storeId} storeId={storeId} onCreated={async (id) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); }} />}
+      </section>
       <TabShell
         key={period ? "with-period" : "no-period"}
         tabs={[
@@ -101,16 +97,16 @@ export function ManagerApp() {
   );
 }
 
-function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: () => Promise<void> }) {
+function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: (id: string) => Promise<void> }) {
   const [f, setF] = useState({ startDate: "", endDate: "", submitDeadline: "" });
   const act = useAction();
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    const r = await act.run(() => api("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitDeadline: f.submitDeadline || null } }), "期間を作成しました(従業員へ募集開始を通知しました)");
-    if (r.ok) await onCreated();
+    const r = await act.run(() => api<{ id: string }>("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitDeadline: f.submitDeadline || null } }), "期間を作成しました");
+    if (r.ok) await onCreated(r.data.id);
   }
   return (
-    <form onSubmit={create} className="mt-3 grid items-end gap-2 sm:grid-cols-4">
+    <form onSubmit={create} className="mt-4 grid items-end gap-3 border-y border-talmo-divider py-4 sm:grid-cols-4">
       <Field label="新しい期間の開始日" htmlFor="np-start"><Input id="np-start" type="date" value={f.startDate} required onChange={(e) => { setF({ ...f, startDate: e.target.value }); act.markUnsaved(); }} /></Field>
       <Field label="終了日" htmlFor="np-end"><Input id="np-end" type="date" value={f.endDate} required onChange={(e) => { setF({ ...f, endDate: e.target.value }); act.markUnsaved(); }} /></Field>
       <Field label="希望の提出締切(任意・日本時間)" htmlFor="np-deadline"><Input id="np-deadline" type="datetime-local" value={f.submitDeadline} onChange={(e) => { setF({ ...f, submitDeadline: e.target.value }); act.markUnsaved(); }} /></Field>
@@ -123,124 +119,121 @@ function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: () => P
 function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: () => Promise<void> }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [logs, setLogs] = useState<ChangeLog[]>([]);
-  const [f, setF] = useState({ employeeId: "", date: "", startTime: "10:00", endTime: "19:00", breakMinutes: "", breakStart: "", reason: "" });
+  const [loadError, setLoadError] = useState("");
+  const [target, setTarget] = useState<{ employeeId: string; date: string } | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [selectedDate, setSelectedDate] = useState<string>();
+  const returnFocus = useRef<HTMLElement | null>(null);
   const act = useAction();
   const load = useCallback(async () => {
     const [b, l] = await Promise.all([api<Board>(`manager/board?periodId=${periodId}`), api<ChangeLog[]>(`manager/changes?periodId=${periodId}`)]);
-    if (b.ok) {
-      setBoard(b.data);
-      setF((cur) => {
-        if (cur.employeeId && cur.date) return cur;
-        const employeeId = cur.employeeId || b.data.members[0]?.employeeId || "";
-        const date = cur.date || b.data.period.startDate;
-        const shift = b.data.assignments.find((a) => a.employeeId === employeeId && a.date === date);
-        return {
-          ...cur, employeeId, date,
-          startTime: shift ? hhmm(shift.startAt) : cur.startTime,
-          endTime: shift ? hhmm(shift.endAt) : cur.endTime,
-          breakMinutes: shift?.plannedBreakMinutes?.toString() ?? "",
-          breakStart: shift?.plannedBreakStartTime ?? "",
-        };
-      });
-    }
+    if (b.ok) setBoard(b.data);
+    setLoadError(b.ok ? "" : b.error);
     if (l.ok) setLogs(l.data);
   }, [periodId]);
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
-  const nameOf = useMemo(() => new Map(board?.members.map((m) => [m.employeeId, m.name])), [board]);
-  if (!board) return <p className="text-sm">読み込み中…</p>;
+
+  if (!board) return loadError ? (
+    <div className="flex flex-wrap items-center gap-3" role="alert">
+      <span>{loadError}</span>
+      <Button variant="outline" onClick={load}>再読み込み</Button>
+    </div>
+  ) : <p role="status" className="text-sm text-muted-foreground">シフトを読み込み中…</p>;
+
   const published = board.period.status === "published";
+  const { startDate, endDate } = board.period;
+  const today = todayJst();
+  const initialDate = today >= startDate && today <= endDate ? today : startDate;
 
-  const plan = { plannedBreakMinutes: f.breakMinutes === "" ? null : Number(f.breakMinutes), plannedBreakStartTime: f.breakStart || null };
-  const interval = isValidDate(f.date) && isValidTime(f.startTime) && isValidTime(f.endTime) ? shiftInstants(f.date, f.startTime, f.endTime) : null;
-  const work = interval ? plannedWork(interval.startAt, interval.endAt, plan) : null;
-  const shortage = work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (plan.plannedBreakMinutes ?? 0)) : 0;
-  const assignments = board.assignments;
-  function selectShift(employeeId: string, date: string) {
-    const shift = assignments.find((a) => a.employeeId === employeeId && a.date === date);
-    setF((cur) => ({
-      ...cur, employeeId, date,
-      startTime: shift ? hhmm(shift.startAt) : cur.startTime,
-      endTime: shift ? hhmm(shift.endAt) : cur.endTime,
-      breakMinutes: shift?.plannedBreakMinutes?.toString() ?? "",
-      breakStart: shift?.plannedBreakStartTime ?? "",
-    }));
-    act.markUnsaved();
+  function openEditor(employeeId: string, date: string) {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setTarget({ employeeId, date });
   }
 
-  async function save(e: React.FormEvent) {
-    e.preventDefault();
-    const { employeeId, date, startTime, endTime, reason } = f;
-    const r = await act.run(() => api("manager/assignments", { method: "POST", body: { periodId, employeeId, date, startTime, endTime, ...plan, reason: reason || undefined } }), published ? "変更しました(新しい版を公開・履歴に保存)" : "シフトを保存しました(未公開)");
-    if (r.ok) { setF((c) => ({ ...c, reason: "" })); await load(); await onChanged(); }
+  async function refreshAfterChange() {
+    await Promise.all([load(), onChanged()]);
   }
-  async function remove(employeeId: string, date: string) {
-    const reason = published ? window.prompt("公開後の削除の理由を入力してください") : undefined;
-    if (published && !reason) return;
-    const r = await act.run(() => api("manager/assignments/delete", { method: "POST", body: { periodId, employeeId, date, reason } }), "削除しました");
-    if (r.ok) { await load(); await onChanged(); }
+
+  function openPublish() {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    act.setPhase("idle");
+    setPublishOpen(true);
   }
-  async function simple(path: string, ok: string) {
-    const r = await act.run(() => api(path, { method: "POST", body: { periodId } }), ok);
-    if (r.ok) { await load(); await onChanged(); }
+
+  async function publish() {
+    const result = await act.run(() => api("manager/publish", { method: "POST", body: { periodId } }), published ? "シフトを再公開しました" : "シフトを公開しました");
+    if (result.ok) {
+      setPublishOpen(false);
+      await refreshAfterChange();
+    }
+  }
+
+  async function applyFixed() {
+    const result = await act.run(() => api("manager/apply-fixed", { method: "POST", body: { periodId } }), "固定勤務を反映しました");
+    if (result.ok) await refreshAfterChange();
   }
 
   return (
     <>
-      <Section title="シフトの作成と公開">
-        <p className="mb-2 flex flex-wrap items-center gap-2 text-sm">
-          状態: {published ? <StateBadge kind="done">公開済み 第{board.period.publishedVersion}版</StateBadge> : <StateBadge kind="warn">作成中(未公開)</StateBadge>}
-        </p>
-        <form onSubmit={save} className="grid gap-2 sm:grid-cols-5">
-          <Field label="従業員" htmlFor="sh-emp" className="sm:col-span-2">
-            <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => selectShift(e.target.value, f.date)}>
-              {board.members.map((m) => <option key={m.employeeId} value={m.employeeId}>{m.name}{m.kind === "support" ? "(応援)" : ""}</option>)}
-            </select>
-          </Field>
-          <Field label="日付" htmlFor="sh-date"><Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} onChange={(e) => selectShift(f.employeeId, e.target.value)} required /></Field>
-          <Field label="開始" htmlFor="sh-start"><Input id="sh-start" type="time" value={f.startTime} onChange={(e) => { setF({ ...f, startTime: e.target.value }); act.markUnsaved(); }} required /></Field>
-          <Field label="終了(開始以前は翌日)" htmlFor="sh-end"><Input id="sh-end" type="time" value={f.endTime} onChange={(e) => { setF({ ...f, endTime: e.target.value }); act.markUnsaved(); }} required /></Field>
-          <Field label="予定休憩（分・任意）" htmlFor="sh-break"><Input id="sh-break" type="number" inputMode="numeric" min={0} max={1439} placeholder="未設定" value={f.breakMinutes} onChange={(e) => { const breakMinutes = e.target.value; setF({ ...f, breakMinutes, breakStart: Number(breakMinutes) > 0 ? f.breakStart : "" }); act.markUnsaved(); }} /></Field>
-          <Field label="休憩開始（任意）" htmlFor="sh-break-start"><Input id="sh-break-start" type="time" value={f.breakStart} disabled={Number(f.breakMinutes) <= 0} onChange={(e) => { setF({ ...f, breakStart: e.target.value }); act.markUnsaved(); }} /></Field>
-          <p className="self-center text-sm text-muted-foreground sm:col-span-3" aria-live="polite">
-            {work ? <>予定実働 {minutesLabel(work.workMinutes)}{shortage > 0 && <strong className="ml-2 text-warn-text">休憩が最低{shortage}分不足</strong>}</>
-              : f.breakMinutes === "" ? "空欄は未設定、休憩がない勤務は0分を入力" : "休憩が勤務の途中に収まるか確認してください"}
-          </p>
-          {published && (
-            <Field label="変更理由(公開後は必須)" htmlFor="sh-reason" className="sm:col-span-5"><Input id="sh-reason" value={f.reason} maxLength={200} onChange={(e) => { setF({ ...f, reason: e.target.value }); act.markUnsaved(); }} /></Field>
-          )}
-          <div className="flex flex-wrap gap-2 sm:col-span-5">
-            <Button type="submit" disabled={act.phase === "saving"}>シフトを保存</Button>
-            {!published && <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => simple("manager/apply-fixed", "固定勤務を反映しました")}>固定勤務を反映</Button>}
-            <Button type="button" variant="secondary" disabled={act.phase === "saving"} onClick={() => simple("manager/publish", published ? "新しい版を公開しました" : "公開しました")}>{published ? "再公開" : "公開する"}</Button>
+      <section aria-labelledby="shift-board-title">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2 id="shift-board-title" className="text-lg font-semibold tracking-tight">シフト表</h2>
+            <span className="text-sm text-muted-foreground">{published ? `公開済み 第${board.period.publishedVersion}版` : "下書き"}</span>
           </div>
-        </form>
-        <StatusLine phase={act.phase} message={act.message} />
-      </Section>
-
-      <Section title="必要人数との比較(月間・週間・日別)">
-        <ShiftViews board={board} nameOf={nameOf} onRemove={remove} busy={act.phase === "saving"} />
-      </Section>
-
-      <Section title="公開後の変更履歴">
-        {logs.length === 0 ? <p className="text-sm text-muted-foreground">履歴はありません</p> : (
-          <ul className="flex flex-col gap-2 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            {!published && <Button type="button" variant="ghost" className="min-h-11 px-2" disabled={act.phase === "saving"} onClick={applyFixed}>固定勤務を反映</Button>}
+            <Button type="button" id="shift-add-button" variant="outline" className="min-h-11" disabled={board.members.length === 0 || act.phase === "saving"} onClick={() => openEditor(board.members[0].employeeId, selectedDate ?? initialDate)}><Plus aria-hidden="true" />勤務を追加</Button>
+            {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>公開する</Button>}
+          </div>
+        </div>
+        {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
+        {!publishOpen && <StatusLine phase={act.phase} message={act.message} />}
+        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} />
+      </section>
+      <details className="group border-t border-talmo-divider">
+        <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">
+          変更履歴
+          <ChevronDown className="size-4 text-muted-foreground group-open:rotate-180" aria-hidden="true" />
+        </summary>
+        {published && <Button type="button" variant="outline" className="mb-3 min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>期間を再公開</Button>}
+        {logs.length === 0 ? <p className="pb-3 text-sm text-muted-foreground">履歴はありません</p> : (
+          <ul className="divide-y divide-talmo-divider text-sm">
             {[...logs].reverse().map((l) => (
-              <li key={l.id} className="border-b border-border pb-3">
+              <li key={l.id} className="py-3">
                 <div className="flex flex-wrap justify-between gap-1">
-                  <span className="font-semibold">{{ create: "追加", update: "変更", delete: "削除", publish: "公開" }[l.action] ?? l.action}{l.employeeName && `: ${l.employeeName}`}{l.date && ` ${dayLabel(l.date)}`}</span>
+                  <span className="font-semibold">{{ create: "追加", update: "変更", delete: "削除", publish: "公開" }[l.action] ?? l.action}{l.employeeName && `　${l.employeeName}`}{l.date && ` ${dayLabel(l.date)}`}</span>
                   <span className="text-muted-foreground">第{l.version}版</span>
                 </div>
                 {l.before && <p className="text-xs">変更前 {hhmm(l.before.startAt)}〜{hhmm(l.before.endAt)} ／ 休憩 {l.before.plannedBreakMinutes == null ? "未設定" : `${l.before.plannedBreakMinutes}分`}</p>}
                 {l.after && <p className="text-xs">変更後 {hhmm(l.after.startAt)}〜{hhmm(l.after.endAt)} ／ 休憩 {l.after.plannedBreakMinutes == null ? "未設定" : `${l.after.plannedBreakMinutes}分`}</p>}
-                {l.reason && <p className="break-words text-xs">理由: {l.reason}</p>}
+                {l.reason && <p className="break-words text-xs">変更理由　{l.reason}</p>}
               </li>
             ))}
           </ul>
         )}
-      </Section>
+      </details>
+      {target && <ShiftEditor
+        board={board}
+        periodId={periodId}
+        target={target}
+        onClose={() => { setTarget(null); requestAnimationFrame(() => returnFocus.current?.focus()); }}
+        onSaved={async (message) => { act.setMessage(message); act.setPhase("saved"); await refreshAfterChange(); }}
+      />}
+      <Dialog open={publishOpen} onOpenChange={(open) => { if (act.phase !== "saving") setPublishOpen(open); }}>
+        <DialogContent className="w-[calc(100%-2rem)] max-w-sm" onCloseAutoFocus={(e) => { e.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus(); else document.getElementById("shift-add-button")?.focus(); }}>
+          <DialogTitle className="text-foreground">{published ? "シフトを再公開" : "シフトを公開"}</DialogTitle>
+          <DialogDescription>{board.period.storeName}の{dayLabel(startDate)}〜{dayLabel(endDate)}、{board.assignments.length}件の勤務を公開し、従業員にお知らせします。</DialogDescription>
+          <StatusLine phase={act.phase} message={act.message} />
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => setPublishOpen(false)}>戻る</Button>
+            <Button type="button" disabled={act.phase === "saving"} onClick={publish}>公開して通知</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

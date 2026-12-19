@@ -130,7 +130,7 @@ export function EmployeeApp() {
         </p>
       )}
       {!mobile && (
-        <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-talmo-divider">
+        <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6">
           {DESKTOP_TABS.map((v) => (
             <Tabs.Trigger
               key={v}

@@ -102,7 +102,8 @@ body {
 
 /* スマホの入力欄はフォーカス時に表示倍率が変わらない文字サイズにする。 */
 @media (width < 768px) {
-  .talmo-employee :is(input, select, textarea) {
+  .talmo-workspace :is(input, select, textarea),
+  .talmo-shift-editor :is(input, select, textarea) {
     min-height: 2.75rem;
     font-size: 1rem;
   }

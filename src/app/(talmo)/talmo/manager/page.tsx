@@ -7,8 +7,8 @@ export default async function ManagerPage() {
   const session = await verifySession();
   if (session.role !== "manager") redirect(homePathFor(session.role));
   return (
-    <div className="flex flex-col gap-3">
-      <h1 className="text-xl font-bold text-primary">店長メニュー</h1>
+    <div className="flex min-w-0 flex-col gap-5 sm:gap-6">
+      <h1 className="text-[1.65rem] leading-tight font-semibold tracking-tight sm:text-3xl">店舗管理</h1>
       <ManagerApp />
     </div>
   );

@@ -94,23 +94,17 @@ const PHASE_STYLE: Record<Phase, string> = {
   saved: "border-result-field-border bg-result-field text-foreground",
   error: "border-error-field-border bg-error-field text-error-text",
 };
-const PHASE_MARK: Record<Phase, string> = { idle: "", unsaved: "● ", saving: "◌ ", saved: "✓ ", error: "✕ " };
 
 export function StatusLine({ phase, message }: { phase: Phase; message: string }) {
   return (
-    <p role={phase === "error" ? "alert" : "status"} aria-live="polite" className={cn("mt-2 rounded-md border px-3 py-2 text-sm", PHASE_STYLE[phase])}>
-      {phase !== "idle" && (
-        <>
-          <span aria-hidden="true">{PHASE_MARK[phase]}</span>
-          {message}
-        </>
-      )}
+    <p role={phase === "error" ? "alert" : "status"} aria-live="polite" className={cn("my-2 border-l-2 px-3 py-2 text-sm", PHASE_STYLE[phase])}>
+      {phase !== "idle" && message}
     </p>
   );
 }
 
 export const selectCls =
-  "flex h-10 w-full rounded-md border border-input-field-border bg-input-field px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+  "flex min-h-11 w-full rounded-md border border-input-field-border bg-input-field px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 export const textareaCls =
   "flex min-h-20 w-full rounded-md border border-input-field-border bg-input-field px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -126,18 +120,18 @@ export function Field({ label, htmlFor, children, className }: { label: string; 
 export function Section({ title, children, className }: { title: string; children: React.ReactNode; className?: string }) {
   return (
     <section className={cn("border-t border-talmo-divider pt-5 first:border-t-0 first:pt-0", className)}>
-      <h2 className="mb-4 text-lg leading-snug font-bold">{title}</h2>
+      <h2 className="mb-4 text-lg leading-snug font-semibold tracking-tight">{title}</h2>
       {children}
     </section>
   );
 }
 
-export const tabTriggerClass = "-mb-px min-h-11 border-b-2 border-transparent px-1 py-2 text-sm font-medium hover:text-primary data-[state=active]:border-primary data-[state=active]:font-bold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+export const tabTriggerClass = "min-h-11 shrink-0 border-b-2 border-transparent px-1.5 py-2 text-sm font-medium whitespace-nowrap hover:text-primary data-[state=active]:border-primary data-[state=active]:font-semibold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
 export function TabShell({ tabs, defaultValue }: { tabs: { value: string; label: string; content: React.ReactNode }[]; defaultValue?: string }) {
   return (
-    <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex flex-col gap-6">
-      <Tabs.List aria-label="機能の切り替え" className="flex flex-wrap gap-x-6 border-b border-talmo-divider">
+    <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex min-w-0 flex-col gap-5 sm:gap-6">
+      <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6">
         {tabs.map((t) => (
           <Tabs.Trigger
             key={t.value}

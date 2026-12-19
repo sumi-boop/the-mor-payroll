@@ -321,7 +321,7 @@ async function main() {
     await setById("np-start", first); await setById("np-end", lastDay);
     await clickText("期間を作成");
     await waitFor(bodyHas("期間を作成しました"), "作成完了");
-    await waitFor(bodyHas("作成中(未公開)"), "シフト作成画面");
+    await waitFor(bodyHas("シフト表"), "シフト作成画面");
     return `${first}〜${lastDay}`;
   });
   // 2. 従業員: 希望提出
@@ -448,39 +448,68 @@ async function main() {
   });
   // 3. 店長: シフト作成・公開
   await login("mgr-a1", "/talmo/manager");
+  const dayCell = (date: string) => `document.querySelector('[data-date=${q(date)}]')`;
+  const shiftEditor = "document.querySelector('[data-testid=shift-editor]')";
+  const staffShiftAction = async (kind: "add" | "edit", name: string) => {
+    const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
+    await waitFor(button, `${name}の勤務`);
+    await ev(`(${button}).click()`);
+    await waitFor(shiftEditor, "勤務の入力画面");
+  };
+  const savedShift = async (message: string) => {
+    await waitFor(`!${shiftEditor} && ${bodyHas(message)}`, message);
+  };
   await check("店長: 希望を見てシフト作成・固定勤務反映・公開", async () => {
-    // 月間表示(既定)の日付セルを開くと、日別表示にその日の希望が出る
-    await waitFor(`document.querySelector('[data-date=${q(prefWork)}]')`, "月間表示の日付");
-    await ev(`document.querySelector('[data-date=${q(prefWork)}]').click()`);
-    await waitFor(bodyHas("希望: 試験 一郎"), "従業員の希望");
-    await selectOptionText("sh-emp", "試験 二郎");
-    await setById("sh-date", jstToday); await setById("sh-start", "11:00"); await setById("sh-end", "15:00");
+    await waitFor(dayCell(prefWork), "月間表示の日付");
+    await ev(`${dayCell(prefWork)}.click()`);
+    await waitFor(bodyHas("希望 10:00"), "従業員の希望");
+    await staffShiftAction("add", "試験 一郎");
+    await waitFor(`document.getElementById('sh-date')?.value === ${q(prefWork)} && document.getElementById('sh-start')?.value === '10:00' && document.getElementById('sh-end')?.value === '18:00'`, "日付と希望時間が入力済み");
+    await clickText("下書きを保存", shiftEditor);
+    await savedShift("下書きを保存しました");
+    await staffShiftAction("edit", "試験 一郎");
+    await clickText("削除", shiftEditor);
+    await waitFor(`${shiftEditor}.querySelector('h2')?.textContent === '勤務を削除'`, "削除の確認");
+    await clickText("削除する", shiftEditor);
+    await savedShift("勤務を削除しました");
+    await clickText("月間");
+    await ev(`${dayCell(jstToday)}.click()`);
+    await staffShiftAction("add", "試験 二郎");
+    await setById("sh-start", "11:00"); await setById("sh-end", "15:00");
     await setById("sh-break", "0");
-    await clickText("シフトを保存");
-    await waitFor(bodyHas("シフトを保存しました"), "チーム表示の試験用シフト");
-    await selectOptionText("sh-emp", "試験 一郎");
-    await setById("sh-date", jstToday); await setById("sh-start", "09:00"); await setById("sh-end", "18:00");
+    await clickText("下書きを保存", shiftEditor);
+    await savedShift("下書きを保存しました");
+    await staffShiftAction("add", "試験 一郎");
+    await setById("sh-start", "09:00"); await setById("sh-end", "18:00");
     await setById("sh-break", "45");
     await waitFor(bodyHas("休憩が最低15分不足"), "法定休憩不足の表示");
     await setById("sh-break", "60");
     await setById("sh-break-start", "13:00");
-    await clickText("シフトを保存");
-    await waitFor(bodyHas("シフトを保存しました"), "保存");
+    await shot("manager-shift-editor");
+    await clickText("下書きを保存", shiftEditor);
+    await savedShift("下書きを保存しました");
     await clickText("固定勤務を反映");
     await waitFor(bodyHas("固定勤務を反映しました"), "固定勤務");
     await shot("manager-shift-draft");
     await clickText("公開する");
+    await clickText("公開して通知");
     await waitFor(bodyHas("公開済み 第1版"), "公開");
     return "第1版";
   });
   await check("店長: 公開後の変更は理由必須で履歴に残る", async () => {
-    await selectOptionText("sh-emp", "試験 一郎"); await setById("sh-date", jstToday); await setById("sh-start", "09:30"); await setById("sh-end", "18:00");
-    await clickText("シフトを保存");
-    await waitFor(bodyHas("失敗: 公開後の変更には理由が必要です"), "理由必須エラー");
+    await staffShiftAction("edit", "試験 一郎");
+    await setById("sh-start", "09:30");
+    await clickText("保存して通知", shiftEditor);
+    await waitFor(bodyHas("公開後の変更には理由が必要です"), "理由必須エラー");
     await setById("sh-reason", "試験: 開始時刻の調整");
-    await clickText("シフトを保存");
-    await waitFor(bodyHas("新しい版を公開・履歴に保存"), "変更");
-    await waitFor(bodyHas("理由: 試験: 開始時刻の調整"), "履歴");
+    await clickText("保存して通知", shiftEditor);
+    await savedShift("変更を保存し、従業員に通知しました");
+    await ev(`[...document.querySelectorAll('summary')].find(s => s.textContent.trim() === '変更履歴').click()`);
+    await waitFor(bodyHas("変更理由　試験: 開始時刻の調整"), "履歴");
+    await clickText("期間を再公開");
+    await waitFor(bodyHas("シフトを再公開"), "再公開の確認");
+    await clickText("戻る", "document.querySelector('[role=dialog]')");
+    await waitFor("!document.querySelector('[role=dialog]')", "再公開をキャンセル");
     await shot("manager-shift-change-log");
   });
   // 3b. 店長: 曜日・時間帯別の必要人数(重複の拒否・日またぎ・保存・月間表示の不足)
@@ -509,7 +538,7 @@ async function main() {
     if (!/不足\d+人/.test(label)) throw new Error(`不足の表示がない: ${label}`);
     await shot("manager-month-shortage");
     await clickText("週間");
-    await waitFor(`document.querySelector('[data-testid="shift-week"]')`, "週間表示");
+    await waitFor(`document.querySelector('[data-testid="shift-week"]')?.innerText.includes('試験 一郎') && document.querySelector('[data-testid="shift-week"]')?.innerText.includes('09:30')`, "週間表示に出勤者と時間");
     await shot("manager-week");
     return "重複拒否→保存→月間・週間に不足";
   });
@@ -664,9 +693,15 @@ async function main() {
         seen.add(d);
       }
       // WAI-ARIAのタブは「選択中のタブだけがTab順に入り、他のタブは矢印キーで移動」する
-      const need = ["mgr-store", "mgr-period", "np-start", "np-end", "期間を作成", "trigger-shift", "sh-emp", "シフトを保存"];
+      const need = ["mgr-store", "mgr-period", "期間を追加", "trigger-shift", "shift-add-button"];
       const miss = need.filter((n) => ![...seen].some((s) => s.includes(n)));
       if (miss.length) throw new Error(`Tab順で到達できない: ${miss.join(",")} / 到達:${[...seen].join("|")}`);
+      const add = `document.getElementById("shift-add-button")`;
+      await ev(`(${add}).focus()`);
+      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: type === "keyDown" ? "\r" : undefined });
+      await waitFor(`${shiftEditor}?.contains(document.activeElement)`, "勤務入力にフォーカス");
+      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`!${shiftEditor} && document.activeElement === (${add})`, "元のボタンにフォーカスが戻る");
       await ev(`[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent.includes('シフト作成')).focus()`);
       for (const [key, label] of [["ArrowRight", "勤怠確認"], ["ArrowRight", "修正申請"], ["ArrowRight", "勤怠締め"], ["ArrowLeft", "修正申請"]] as const) {
         for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: key === "ArrowRight" ? 39 : 37 });

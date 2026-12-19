@@ -228,7 +228,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
 
   return (
     <div className="flex flex-col gap-5 sm:gap-6" data-testid="employee-home">
-      <section className="rounded-lg bg-talmo-paper px-4 py-4 sm:px-6 sm:py-5" aria-labelledby="home-punch-title">
+      <section className="rounded-lg border border-talmo-divider bg-card px-4 py-4 sm:px-5 sm:py-5" aria-labelledby="home-punch-title">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <h2 id="home-punch-title" className="text-base font-bold">今日の自分のシフト</h2>
           <p className="text-sm tabular-nums text-muted-foreground" data-testid="home-date">{dateLabel(today)}</p>
