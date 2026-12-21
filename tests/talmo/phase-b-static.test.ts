@@ -114,7 +114,8 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
   it("public の全モデル(Company以外)は companyId を必須で持ち、(companyId, ...)先頭の索引か一意制約がある", () => {
     // 契約・課金(Billing*)は書込の経路が違う(アプリは SELECT のみ・書込は app_billing の関数だけ)ので、別のdescribe(下の「契約・課金」)で固定する
     const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
-    expect(tenant.length).toBe(40); // ログイン保持と代打申請を含む
+    expect(tenant.some((m) => m.name === "CommuteRequest")).toBe(true);
+    expect(tenant.length).toBe(41);
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);
