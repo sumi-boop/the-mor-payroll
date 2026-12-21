@@ -128,8 +128,9 @@ async function clickText(text: string, scope = "document") {
   await ev(`(()=>{const b=__h.btn(${scope}, ${q(text)}); b.scrollIntoView({block:'center'}); if (b.getAttribute('role')==='tab') b.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0})); b.click(); return true;})()`);
   await sleep(250);
 }
-/** スマホ幅(<768px)では個人ページは下部ナビ。PC幅は従来の上部タブ。どちらでも同じラベルで開く */
+/** スマホ幅では個人ページは下部ナビ。各幅で同じラベルから開く */
 const MOBILE = W < 768;
+const SIDEBAR = W >= 1024;
 const NAV_ID: Record<string, string> = { ホーム: "home", シフト: "shifts", 打刻: "punch" };
 const MORE_ID: Record<string, string> = { 希望提出: "prefs", 修正申請: "fix", 給与明細: "slips", "個人情報・振込口座": "private" };
 async function clickTestId(id: string) {
@@ -146,8 +147,12 @@ async function managementTab(label: string) {
   if (!(await ev<boolean>(`(() => {
     const panel = ${list}.getBoundingClientRect();
     const button = ${toggle}.getBoundingClientRect();
-    const content = document.querySelector('main h1').getBoundingClientRect();
-    return Math.abs(panel.left - button.left) <= 1 && Math.abs(button.left - content.left) <= 1 && panel.right <= innerWidth;
+    const main = document.querySelector("main");
+    const heading = main.querySelector("h1").getBoundingClientRect();
+    const aligned = ${SIDEBAR}
+      ? panel.right < heading.left && Math.abs(button.left - parseFloat(getComputedStyle(main).paddingLeft)) <= 1
+      : Math.abs(button.left - heading.left) <= 1;
+    return aligned && Math.abs(panel.left - button.left) <= 1 && panel.right <= innerWidth;
   })()`))) throw new Error("管理メニューが画面の左端に揃っていない");
   await ev(`[...${list}.querySelectorAll('[role=tab]')].find(tab => tab.textContent.trim() === ${q(label)}).click()`);
   await waitFor(`${list}.hidden && document.querySelector('[data-testid=management-active-menu]').textContent.trim() === ${q(label)}`, "メニューが閉じて機能が切り替わる");

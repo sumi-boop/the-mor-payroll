@@ -47,7 +47,7 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2 focus:text-primary">
         本文へ移動
       </a>
-      <div className="mx-auto flex min-h-14 max-w-6xl items-center justify-between gap-2 px-4 sm:px-8">
+      <div className="mx-auto flex min-h-14 max-w-6xl items-center justify-between gap-2 px-4 sm:px-8 lg:group-has-[.talmo-sidebar]/talmo:max-w-none">
         <div className="flex min-w-0 items-center gap-2">
           <Link href={homePathFor(role)} className="inline-flex min-h-11 shrink-0 items-center text-xl font-bold tracking-tight text-primary">TALMO</Link>
           <span className={cn("shrink-0 text-xs text-muted-foreground", employeeHome && "hidden md:inline")}>{roleLabel}</span>
@@ -64,7 +64,7 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
         </div>
       </div>
       <nav aria-label="メニュー" className={employeeHome ? "hidden md:block" : undefined}>
-        <div className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 sm:px-6">
+        <div className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 sm:px-6 lg:group-has-[.talmo-sidebar]/talmo:max-w-none">
           {(LINKS[role] ?? []).map((l) => (
             <Link
               key={l.href}

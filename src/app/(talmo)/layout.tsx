@@ -11,10 +11,10 @@ export default async function TalmoLayout({ children }: { children: React.ReactN
   if (!ROLE_LABEL[session.role]) redirect(homePathFor(session.role));
   const preview = process.env.TALMO_ENV !== "production" && process.env.NODE_ENV !== "production";
   return (
-    <div className="talmo-workspace flex min-h-full flex-1 flex-col">
+    <div className="talmo-workspace group/talmo flex min-h-full flex-1 flex-col">
       <TalmoHeader userName={session.name} role={session.role} roleLabel={ROLE_LABEL[session.role]} />
       <StepUpHost />
-      <main id="main" className="mx-auto w-full min-w-0 max-w-6xl flex-1 px-4 py-5 sm:px-8 sm:py-8">
+      <main id="main" className="mx-auto w-full min-w-0 max-w-6xl flex-1 px-4 py-5 sm:px-8 sm:py-8 lg:group-has-[.talmo-sidebar]/talmo:max-w-none">
         {children}
       </main>
       {preview && (

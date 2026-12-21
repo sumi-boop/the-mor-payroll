@@ -71,12 +71,12 @@ export function ManagerApp() {
   const period = store?.periods.find((p) => p.id === periodId) ?? store?.periods[0];
 
   if (!stores) return storeError ? (
-    <div className="flex flex-wrap items-center gap-3" role="alert">
+    <div className="flex flex-wrap items-center gap-3 lg:col-start-2" role="alert">
       <span>{storeError}</span>
       <Button variant="outline" onClick={loadStores}>再読み込み</Button>
     </div>
-  ) : <p className="text-sm">読み込み中…</p>;
-  if (stores.length === 0) return <p className="text-sm text-muted-foreground">担当店舗がありません</p>;
+  ) : <p className="text-sm lg:col-start-2">読み込み中…</p>;
+  if (stores.length === 0) return <p className="text-sm text-muted-foreground lg:col-start-2">担当店舗がありません</p>;
   const filters = (
     <section aria-label="店舗とシフト期間">
       <div className="grid items-end gap-3 sm:grid-cols-[minmax(9rem,1fr)_minmax(13rem,1.5fr)_auto]">

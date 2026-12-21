@@ -43,8 +43,8 @@ export function ManagementMenu({
 
   return (
     <Tabs.Root value={value} orientation="vertical" activationMode="manual"
-      className="flex min-w-0 flex-col gap-5">
-      <div ref={menu} className="relative flex min-w-0 items-center gap-3 border-b border-talmo-divider pb-2"
+      className="flex min-w-0 flex-col gap-5 lg:contents">
+      <div ref={menu} className="relative flex min-w-0 items-center gap-3 border-b border-talmo-divider pb-2 lg:sticky lg:top-6 lg:col-start-1 lg:row-span-3 lg:row-start-1 lg:z-30 lg:flex-col lg:items-start lg:self-start lg:border-b-0 lg:pb-0"
         onKeyDown={(e) => { if (open && e.key === "Escape") { e.stopPropagation(); close(); } }}
         onBlur={(e) => { if (open && e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
         <button ref={toggle} type="button" className={buttonVariants({ variant: "outline", className: "min-h-11 shrink-0 text-primary aria-expanded:bg-talmo-leaf" })} aria-expanded={open}
@@ -53,7 +53,7 @@ export function ManagementMenu({
         </button>
         <p className="min-w-0 text-sm font-semibold" data-testid="management-active-menu">{tabs.find((t) => t.value === value)?.label}</p>
         <Tabs.List id={menuId} aria-label="管理メニュー" hidden={!open}
-          className="absolute top-full left-0 z-30 max-h-[55dvh] w-64 max-w-full overflow-y-auto overscroll-contain rounded-lg border border-talmo-divider bg-card p-1 shadow-md">
+          className="absolute top-full left-0 z-30 max-h-[55dvh] w-64 max-w-full overflow-y-auto overscroll-contain rounded-lg border border-talmo-divider bg-card p-1 shadow-md lg:mt-2 lg:max-h-[calc(100dvh-8rem)] lg:w-full">
           {tabs.map((tab) => (
             <Tabs.Trigger key={tab.value} value={tab.value} onClick={() => selectFeature(tab.value)}
               onKeyDown={(e) => {
@@ -69,9 +69,9 @@ export function ManagementMenu({
           ))}
         </Tabs.List>
       </div>
-      {filters}
+      <div className="min-w-0 lg:col-start-2 lg:row-start-2">{filters}</div>
       {tabs.map((tab) => (
-        <Tabs.Content key={tab.value} value={tab.value} className="flex min-w-0 flex-col gap-3 focus-visible:outline-none">
+        <Tabs.Content key={tab.value} value={tab.value} className="flex min-w-0 flex-col gap-3 focus-visible:outline-none lg:col-start-2 lg:row-start-3">
           {tab.content}
         </Tabs.Content>
       ))}
