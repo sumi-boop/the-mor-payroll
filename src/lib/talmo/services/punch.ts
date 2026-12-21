@@ -15,6 +15,7 @@ import { addDays, jstDateOf } from "../time";
 import { type QrPayload, qrSecretFrom, verifyQrToken } from "../punchQr";
 import { sessionStateAt } from "../punchDb";
 import { invalidSessionMessage } from "./punchDisplay";
+import { effectivePunches } from "../slotPunch";
 
 export const PUNCH_TYPES = ["clock_in", "break_start", "break_end", "clock_out"] as const;
 export type PunchType = (typeof PUNCH_TYPES)[number];
@@ -64,31 +65,36 @@ export function reviewFor(type: PunchType, at: Date, workDate: string, shifts: S
   return null;
 }
 
-async function lastSession(db: Db, employeeId: string) {
+async function lastSession(db: Db, employeeId: string, now: Date) {
+  const today = jstDateOf(now);
+  const where = { employeeId, workDate: { in: [today, addDays(today, -1)] } };
+  const raw = await db.timeEvent.findMany({ where, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }] });
+  const corrections = await db.attendanceCorrection.findMany({ where: { ...where, status: "approved", shiftSlotId: { not: null } } });
+  const events = effectivePunches(raw, corrections);
+  const recent = events.at(-1);
+  if (recent?.storeId) {
+    const clockIn = [...events].reverse().find((e) => e.type === "clock_in" && e.storeId === recent.storeId && e.workDate === recent.workDate);
+    return { last: { ...recent, storeId: recent.storeId }, clockIn, events };
+  }
   const last = await db.timeEvent.findFirst({
     where: { employeeId },
     orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }],
   });
-  if (!last) return { last: null, clockIn: null };
+  if (!last) return { last: null, clockIn: null, events };
   const clockIn = await db.timeEvent.findFirst({
     where: { employeeId, type: "clock_in", workDate: last.workDate, storeId: last.storeId },
     orderBy: { occurredAt: "desc" },
   });
-  return { last, clockIn };
+  return { last, clockIn, events };
 }
 
 async function getPunchStateImpl(db: Db, actor: Actor, now: Date = new Date()) {
   const employeeId = requireEmployeeId(actor);
-  const { last, clockIn } = await lastSession(db, employeeId);
+  const { last, clockIn, events } = await lastSession(db, employeeId, now);
   const state = punchStateOf(last, now, clockIn?.occurredAt ?? null);
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   const stores = await db.store.findMany({ where: { id: { in: storeIds } }, orderBy: { name: "asc" } });
   const links = await db.employeeStore.findMany({ where: { employeeId } });
-  const today = jstDateOf(now);
-  const todays = await db.timeEvent.findMany({
-    where: { employeeId, workDate: { in: [today, jstDateOf(new Date(now.getTime() - 24 * 3600 * 1000))] } },
-    orderBy: { occurredAt: "asc" },
-  });
   return {
     state,
     // 打刻はQRを読み取ったときだけ(画面・APIとも直接の打刻はできない)。この値は表示用で、押せる操作は previewQrPunch が返す
@@ -96,7 +102,7 @@ async function getPunchStateImpl(db: Db, actor: Actor, now: Date = new Date()) {
     allowed: allowedPunches(state),
     currentStoreId: state === "off" ? null : (last?.storeId ?? null),
     stores: stores.map((s) => ({ id: s.id, name: s.name, kind: links.find((l) => l.storeId === s.id)?.kind ?? "primary" })),
-    events: todays.map((e) => ({ id: e.id, type: e.type, storeId: e.storeId, workDate: e.workDate, occurredAt: e.occurredAt.toISOString() })),
+    events: events.map((e) => ({ id: e.id, type: e.type, storeId: e.storeId, workDate: e.workDate, occurredAt: e.occurredAt.toISOString() })),
   };
 }
 
@@ -150,7 +156,7 @@ async function previewQrPunchImpl(db: Db, actor: Actor, input: { token: string }
   const employeeId = requireEmployeeId(actor);
   const qr = resolveQr(actor, input.token, now, { checkExpiry: true });
   const { employeeName, storeName } = await assertPunchAllowed(db, actor, employeeId, qr, now);
-  const { last, clockIn } = await lastSession(db, employeeId);
+  const { last, clockIn } = await lastSession(db, employeeId, now);
   const state = punchStateOf(last, now, clockIn?.occurredAt ?? null);
   const otherStore = state !== "off" && last!.storeId !== qr.s;
   return {
@@ -190,8 +196,9 @@ async function punchByQrImpl(db: Db, actor: Actor, input: { token: string; type:
   // 新規の打刻: 期限まで含めて検証
   const qr = resolveQr(actor, input.token, now, { checkExpiry: true });
   await assertPunchAllowed(db, actor, employeeId, qr, now);
+  await serializeOn(db, `attendance:${actor.companyId}:${qr.s}`);
 
-  const { last, clockIn } = await lastSession(db, employeeId);
+  const { last, clockIn } = await lastSession(db, employeeId, now);
   const state = punchStateOf(last, now, clockIn?.occurredAt ?? null);
   if (!allowedPunches(state).includes(type)) {
     throw new HttpError(409, state === "off" ? "出勤打刻が必要です" : "この打刻はできません(現在の状態と合いません)");
@@ -200,14 +207,13 @@ async function punchByQrImpl(db: Db, actor: Actor, input: { token: string; type:
   let workDate: string;
   if (type === "clock_in") {
     workDate = jstDateOf(now);
-    // 勤怠を締めた期間の日には、QRでは出勤を記録しない(締め後の変更は修正申請で扱う)
-    const closed = await db.attendanceClose.findFirst({ where: { storeId: qr.s, periodStart: { lte: workDate }, periodEnd: { gte: workDate } }, select: { id: true } });
-    if (closed) throw new HttpError(409, "この日の勤怠は締め済みです。修正申請を行ってください");
   } else {
     // 休憩・退勤は出勤した店舗・出勤日に紐付ける(日またぎでも1勤務として保持)。別の店舗のQRでは確定できない
     if (last!.storeId !== qr.s) throw new HttpError(409, "勤務中の店舗のQRで打刻してください");
     workDate = last!.workDate;
   }
+  const closed = await db.attendanceClose.findFirst({ where: { storeId: qr.s, periodStart: { lte: workDate }, periodEnd: { gte: workDate } }, select: { id: true } });
+  if (closed) throw new HttpError(409, "この日の勤怠は締め済みです。店長へ連絡してください");
 
   const shifts =
     type === "clock_in" || type === "clock_out"

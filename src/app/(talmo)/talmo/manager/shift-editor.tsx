@@ -14,20 +14,25 @@ export type ShiftTarget = {
   employeeId: string;
   date: string;
   suggestedStart?: string;
+  slot?: number;
+  addSlot?: boolean;
   proposedTimes?: ProposedTimes;
 };
 
 function shiftFields(board: BoardView, target: ShiftTarget) {
-  const existing = board.assignments.find((a) => a.employeeId === target.employeeId && a.date === target.date);
+  const existing = !target.addSlot ? board.assignments.find((a) => a.employeeId === target.employeeId && a.date === target.date && a.slot === (target.slot ?? 1)) : undefined;
   const preference = board.preferences.find((p) => p.employeeId === target.employeeId && p.date === target.date && p.kind === "work");
   return {
     employeeId: target.employeeId,
     date: target.date,
-    startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? preference?.startTime ?? "",
-    endTime: existing ? hhmm(existing.endAt) : target.suggestedStart ? "" : preference?.endTime ?? "",
+    slot: existing?.slot,
+    addSlot: target.addSlot,
+    startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? (target.addSlot ? "" : preference?.startTime ?? ""),
+    endTime: existing ? hhmm(existing.endAt) : target.suggestedStart || target.addSlot ? "" : preference?.endTime ?? "",
     breakMinutes: existing?.plannedBreakMinutes?.toString() ?? "",
     breakStart: existing?.plannedBreakStartTime ?? "",
     reason: "",
+    position: existing?.position ?? "",
   };
 }
 
@@ -42,7 +47,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   const [deleting, setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const act = useAction();
-  const existing = board.assignments.find((a) => a.employeeId === f.employeeId && a.date === f.date);
+  const existing = board.assignments.find((a) => a.employeeId === f.employeeId && a.date === f.date && a.slot === f.slot);
   const preference = board.preferences.find((p) => p.employeeId === f.employeeId && p.date === f.date);
   const published = board.period.status === "published";
   const plan = { plannedBreakMinutes: f.breakMinutes === "" ? null : Number(f.breakMinutes), plannedBreakStartTime: f.breakStart || null };
@@ -59,7 +64,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
-    const { employeeId, date, startTime, endTime, reason } = f;
+    const { employeeId, date, startTime, endTime, reason, position } = f;
     if (published && !reason.trim()) {
       act.setMessage("公開後の変更には理由が必要です");
       act.setPhase("error");
@@ -67,7 +72,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
     }
     const message = deleting ? "勤務を削除しました" : published ? "変更を保存し、従業員に通知しました" : "下書きを保存しました";
     const path = deleting ? "manager/assignments/delete" : "manager/assignments";
-    const body = { periodId, employeeId, date, reason: reason.trim() || undefined, ...(deleting ? {} : { startTime, endTime, ...plan }) };
+    const body = { periodId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined, ...(deleting ? {} : { startTime, endTime, ...plan, position: position || null }) };
     setBusy(true);
     try {
       const result = await act.run(() => api(path, { method: "POST", body }), message);
@@ -92,13 +97,13 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
             <>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="スタッフ" htmlFor="sh-emp">
-                  <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => selectShift({ employeeId: e.target.value, date: f.date })} disabled={busy}>
+                  <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => selectShift({ employeeId: e.target.value, date: f.date, addSlot: f.addSlot })} disabled={busy}>
                     {board.members.map((m) => <option key={m.employeeId} value={m.employeeId}>{m.name}{m.kind === "support" ? "（応援）" : ""}</option>)}
                     {!board.members.some((m) => m.employeeId === f.employeeId) && <option value={f.employeeId}>担当店舗から外れたスタッフ</option>}
                   </select>
                 </Field>
                 <Field label="日付" htmlFor="sh-date">
-                  <Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} required disabled={busy} onChange={(e) => selectShift({ employeeId: f.employeeId, date: e.target.value })} />
+                  <Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} required disabled={busy} onChange={(e) => selectShift({ employeeId: f.employeeId, date: e.target.value, addSlot: f.addSlot })} />
                 </Field>
               </div>
               {preference && (
@@ -107,6 +112,27 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                   {preference.kind === "work" && preference.startTime && preference.endTime && (f.startTime !== preference.startTime || f.endTime !== preference.endTime) &&
                     <Button type="button" variant="ghost" className="min-h-11 px-2 text-primary" disabled={busy} onClick={() => setF({ ...f, startTime: preference.startTime!, endTime: preference.endTime! })}>希望時間を使う</Button>}
                 </div>
+              )}
+              {board.patterns.length > 0 && (
+                <Field label="勤務パターン" htmlFor="sh-pattern">
+                  <select id="sh-pattern" value="" className={selectCls} disabled={busy} onChange={(e) => {
+                    const pattern = board.patterns.find((item) => item.name === e.target.value);
+                    if (pattern) setF({ ...f, startTime: pattern.startTime, endTime: pattern.endTime,
+                      breakMinutes: pattern.breakMinutes?.toString() ?? "", breakStart: pattern.breakStartTime ?? "" });
+                  }}>
+                    <option value="">パターンから入力する</option>
+                    {board.patterns.map((pattern) => <option key={pattern.name} value={pattern.name}>{pattern.name} {pattern.startTime}〜{pattern.endTime}</option>)}
+                  </select>
+                </Field>
+              )}
+              {(board.positions.length > 0 || f.position) && (
+                <Field label="持ち場" htmlFor="sh-position">
+                  <select id="sh-position" className={selectCls} value={f.position} disabled={busy} onChange={(e) => setF({ ...f, position: e.target.value })}>
+                    <option value="">指定なし</option>
+                    {board.positions.map((name) => <option key={name} value={name}>{name}</option>)}
+                    {f.position && !board.positions.includes(f.position) && <option value={f.position}>{f.position}（以前の設定）</option>}
+                  </select>
+                </Field>
               )}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="開始" htmlFor="sh-start">

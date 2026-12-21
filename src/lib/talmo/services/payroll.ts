@@ -393,7 +393,7 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
     let fixedOvertimeAmount = 0, overtimeTargetAmount = 0, fixedOvertimeExcess = 0, fixedOvertimePay = 0;
 
     const shifts = all.map((r) => {
-      const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson) });
+      const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson), offDuty: parseBreaks(r.offDutyJson) ?? [] });
       return { workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed };
     });
     if (shifts.some((x) => x.assumed && x.workDate >= first)) flags.push({ code: "break_position_unknown" });

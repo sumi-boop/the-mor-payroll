@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
+import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { preferenceHoursError, preferenceHoursLabel, type PreferenceHours } from "@/lib/talmo/preference-hours";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -26,6 +27,7 @@ type Period = {
   id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number; submitDeadline: string | null;
   preferences: SavedPref[];
   preferenceHours: PreferenceHours | null;
+  patterns: ShiftPattern[];
 };
 type Edits = Record<string, Record<string, PrefEntry>>; // 期間ID → 日付 → 入力(保存済みと違う分)
 
@@ -154,7 +156,7 @@ export function PreferencePanel() {
       return;
     }
     for (const item of items) {
-      if (item.kind !== "work") continue;
+      if (item.kind === "off") continue;
       const message = preferenceHoursError(period.preferenceHours, item.startTime, item.endTime);
       if (!message) continue;
       setSelected(item.date);
@@ -173,7 +175,7 @@ export function PreferencePanel() {
       // 読み直しに失敗しても「提出済み」の表示が消えないよう、送った内容を保存済みとして先に反映する
       setPeriods((cur) => cur && cur.map((p) => {
         if (p.id !== periodKey) return p;
-        const sent = new Map<string, SavedPref>(items.map((it) => [it.date, { date: it.date, kind: it.kind, startTime: it.kind === "work" ? it.startTime : null, endTime: it.kind === "work" ? it.endTime : null }]));
+        const sent = new Map<string, SavedPref>(items.map((it) => [it.date, { date: it.date, kind: it.kind, startTime: it.kind !== "off" ? it.startTime : null, endTime: it.kind !== "off" ? it.endTime : null }]));
         return { ...p, preferences: [...p.preferences.filter((x) => !sent.has(x.date)), ...sent.values()] };
       }));
       if (!(await load())) {
@@ -203,7 +205,8 @@ export function PreferencePanel() {
   const selEntry = period && selected ? effectiveEntry(saved, periodEdits, selected) : undefined;
   const hours = period?.preferenceHours ?? null;
   const fixedHours = hours?.mode === "fixed";
-  const hoursError = selEntry?.kind === "work" ? preferenceHoursError(hours, selEntry.startTime, selEntry.endTime) : null;
+  const patterns = (period?.patterns ?? []).filter((pattern) => !preferenceHoursError(hours, pattern.startTime, pattern.endTime));
+  const hoursError = selEntry && selEntry.kind !== "off" ? preferenceHoursError(hours, selEntry.startTime, selEntry.endTime) : null;
   const timeError = selEntry ? validateEntry(selEntry) ?? hoursError : null;
 
   return (
@@ -240,6 +243,7 @@ export function PreferencePanel() {
           {passed && <p className="mt-1 text-xs text-muted-foreground">締切後も提出はできますが、店長へ連絡しておくと確実です。</p>}
         </div>
 
+        {!locked && <p className="text-xs text-muted-foreground">提出した勤務希望は、店長のシフト表の下書きに反映されます。</p>}
         {locked && <Alert variant="warn"><AlertDescription>公開済みのため、希望の変更はできません。変更は店長へ連絡してください。</AlertDescription></Alert>}
         {pendingElsewhere > 0 && (
           <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
@@ -305,7 +309,7 @@ export function PreferencePanel() {
                     )}
                   >
                     <span className="text-sm tabular-nums">{Number(date.slice(8, 10))}</span>
-                    {inside && e && <span className="text-[10px] font-semibold leading-3" aria-hidden="true">{e.kind === "work" ? "勤務" : "休み"}</span>}
+                    {inside && e && <span className="text-[10px] font-semibold leading-3" aria-hidden="true">{e.kind === "off" ? "休み" : e.kind === "standby" ? "応援" : "勤務"}</span>}
                     {inside && st !== "empty" && <span className="text-[9px] leading-3" aria-hidden="true">{st === "submitted" ? "提出済" : "編集中"}</span>}
                   </button>
                 );
@@ -340,10 +344,10 @@ export function PreferencePanel() {
                 value={selEntry?.kind ?? ""}
                 onChange={(ev) => {
                   const v = ev.target.value;
-                  if (v === "work") {
+                  if (v === "work" || v === "standby") {
                     const useStoreHours = hours && (fixedHours || !selEntry || preferenceHoursError(hours, selEntry.startTime, selEntry.endTime));
                     setEntry(selected, {
-                      kind: "work",
+                      kind: v,
                       startTime: useStoreHours ? hours.open : selEntry?.startTime ?? DEFAULT_START,
                       endTime: useStoreHours ? hours.close : selEntry?.endTime ?? DEFAULT_END,
                     });
@@ -354,11 +358,24 @@ export function PreferencePanel() {
               >
                 {!saved[selected] && <option value="">未入力</option>}
                 <option value="work">勤務希望</option>
+                <option value="standby">不足時のみ勤務可能</option>
                 <option value="off">休み希望</option>
               </select>
             </div>
 
-            {selEntry?.kind === "work" && (
+            {!locked && !fixedHours && patterns.length > 0 && (
+              <div>
+                <label htmlFor="pref-pattern" className="text-sm font-medium">勤務パターン</label>
+                <select id="pref-pattern" className={cn(selectCls, "mt-1")} value="" onChange={(e) => {
+                  const template = patterns.find((pattern) => pattern.name === e.target.value);
+                  if (template) setEntry(selected, { kind: selEntry?.kind === "standby" ? "standby" : "work", startTime: template.startTime, endTime: template.endTime });
+                }}>
+                  <option value="">パターンから入力する</option>
+                  {patterns.map((pattern) => <option key={pattern.name} value={pattern.name}>{pattern.name} {pattern.startTime}〜{pattern.endTime}</option>)}
+                </select>
+              </div>
+            )}
+            {selEntry && selEntry.kind !== "off" && (
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-start" className="text-sm font-medium">開始時刻</label>
@@ -375,11 +392,12 @@ export function PreferencePanel() {
                 ) : null}
               </div>
             )}
+            {selEntry?.kind === "standby" && <p className="text-sm text-muted-foreground">人手が足りないときに、入力した時間内で勤務をお願いする場合があります。確定した勤務は公開後に表示します。</p>}
             {selEntry?.kind === "off" && <p className="text-sm text-muted-foreground">この日は休み希望として提出します。</p>}
 
             <div className="flex flex-wrap gap-2">
-              {!locked && hours && hoursError && selEntry?.kind === "work" && (
-                <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, { kind: "work", startTime: hours.open, endTime: hours.close })}>店舗の時刻を使う</Button>
+              {!locked && hours && hoursError && selEntry && selEntry.kind !== "off" && (
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, { kind: selEntry.kind, startTime: hours.open, endTime: hours.close })}>店舗の時刻を使う</Button>
               )}
               {!locked && periodEdits[selected] && (
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, null)}>この日の編集を元に戻す</Button>

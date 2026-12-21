@@ -9,8 +9,9 @@ import {
   employeeStoreIds,
   isUniqueViolation,
   requireEmployeeId,
+  serializeOn,
 } from "../authz";
-import { type BreakInterval, type WorkSegment, daysBetween, isValidDate, jstDateOf, monthRange, parseJstLocal, workBreakdown, workDuration } from "../time";
+import { type BreakInterval, type WorkSegment, addDays, daysBetween, isValidDate, jstDateOf, monthRange, onDutySpans, parseJst, parseJstLocal, workBreakdown, workDuration } from "../time";
 import { termAt } from "../payCalc";
 import { hasOverlappingWork } from "../payPreview";
 import { plannedWork, statutoryBreakMinutes, sumPlannedShifts } from "../shiftWork";
@@ -18,10 +19,12 @@ import { findEmployeePublishedShifts } from "./shift";
 import { tenantDb } from "../tenant";
 import { notify, userIdsOfEmployees } from "../notify";
 import { correctionDecided } from "@/lib/notify/messages";
+import { comparePunches, effectivePunches, punchOrderProblems, readSlotEdit, slotPunchTypes, type PunchEvent, type SlotCorrection, type SlotEdit, type SlotPunchType } from "../slotPunch";
+import { lockShiftPeriod } from "../shiftDb";
 
-export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "pending_correction" | "punch_review";
+export type Issue = "clock_out_missing" | "break_open" | "no_punch" | "split_punch_missing" | "slot_punch_order" | "pending_correction" | "punch_review";
 /** 締めを止める(確認待ち)問題。punch_review = シフトから60分を超える打刻・シフトのない打刻の店長確認待ち */
-export const BLOCKING_ISSUES: Issue[] = ["clock_out_missing", "break_open", "pending_correction", "punch_review"];
+export const BLOCKING_ISSUES: Issue[] = ["clock_out_missing", "break_open", "split_punch_missing", "slot_punch_order", "pending_correction", "punch_review"];
 
 export type DayRow = {
   employeeId: string;
@@ -31,11 +34,13 @@ export type DayRow = {
   shiftEnd: string | null;
   plannedBreakMinutes: number | null;
   plannedWorkMinutes: number | null;
+  plannedShifts: { start: string; end: string }[];
   clockIn: string | null;
   clockOut: string | null;
   breakMinutes: number;
   /** 休憩の時間帯(打刻から)。null=時間帯が不明(修正申請で分数だけ指定) */
   breaks: { start: string; end: string }[] | null;
+  offDuty: { start: string; end: string }[];
   /** 休憩の時間帯が不明なため、深夜時間を規則(通常時間帯から先に差し引く)で割り振った */
   breakPositionAssumed: boolean;
   workMinutes: number;
@@ -74,19 +79,25 @@ export function parseBreaks(json: string | null): BreakInterval[] | null {
 export function sessionOf(events: Ev[]) {
   const sorted = [...events].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
   const clockIn = sorted.find((e) => e.type === "clock_in")?.occurredAt ?? null;
-  const clockOut = [...sorted].reverse().find((e) => e.type === "clock_out")?.occurredAt ?? null;
+  let clockOut: Date | null = null;
+  const offDuty: BreakInterval[] = [];
   let breakMs = 0;
   let openBreakAt: Date | null = null;
   const breaks: BreakInterval[] = [];
   for (const e of sorted) {
-    if (e.type === "break_start") openBreakAt = e.occurredAt;
+    if (e.type === "clock_in") {
+      if (clockOut && clockOut < e.occurredAt) offDuty.push({ start: clockOut, end: e.occurredAt });
+      clockOut = null;
+    } else if (e.type === "clock_out") {
+      clockOut = e.occurredAt;
+    } else if (e.type === "break_start") openBreakAt = e.occurredAt;
     else if (e.type === "break_end" && openBreakAt) {
       breakMs += e.occurredAt.getTime() - openBreakAt.getTime();
       breaks.push({ start: openBreakAt, end: e.occurredAt });
       openBreakAt = null;
     }
   }
-  return { clockIn, clockOut, breakMinutes: Math.round(breakMs / 60000), breaks, breakOpen: openBreakAt !== null };
+  return { clockIn, clockOut, breakMinutes: Math.round(breakMs / 60000), breaks, offDuty, breakOpen: openBreakAt !== null };
 }
 
 /**
@@ -124,10 +135,13 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
   for (const key of [...keys].sort()) {
     const [employeeId, workDate] = key.split("|");
     if (!nameOf.has(employeeId)) continue; // 店舗の所属・応援者以外は表示しない
-    const sess = sessionOf(events.filter((e) => e.employeeId === employeeId && e.workDate === workDate));
-    const shift = assignments.find((a) => a.employeeId === employeeId && a.date === workDate);
     const dayCorr = corrections.filter((c) => c.employeeId === employeeId && c.workDate === workDate);
-    const approved = [...dayCorr].reverse().find((c) => c.status === "approved");
+    const punches = effectivePunches(events.filter((e) => e.employeeId === employeeId && e.workDate === workDate), dayCorr);
+    const sess = sessionOf(punches);
+    const shifts = assignments.filter((a) => a.employeeId === employeeId && a.date === workDate).sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+    const shift = shifts[0];
+    const approved = [...dayCorr].reverse().find((c) => c.status === "approved" && !c.shiftSlotId);
+    const slotEdited = dayCorr.some((c) => c.status === "approved" && c.shiftSlotId);
     const pending = dayCorr.some((c) => c.status === "pending");
     const record = records.find((r) => r.employeeId === employeeId && r.workDate === workDate);
 
@@ -135,8 +149,9 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
     let clockOut = sess.clockOut;
     let breakMinutes = sess.breakMinutes;
     let breaks: BreakInterval[] | null = sess.breaks;
+    let offDuty = sess.offDuty;
     let breakOpen = sess.breakOpen;
-    let source: DayRow["source"] = clockIn ? "punch" : "none";
+    let source: DayRow["source"] = slotEdited ? "correction" : clockIn ? "punch" : "none";
     if (approved) {
       clockIn = approved.proposedClockIn ?? clockIn;
       clockOut = approved.proposedClockOut ?? clockOut;
@@ -153,6 +168,7 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
       clockOut = record.endAt;
       breakMinutes = record.breakMinutes;
       breaks = parseBreaks(record.breaksJson);
+      offDuty = parseBreaks(record.offDutyJson) ?? [];
       breakOpen = false;
       source = record.source === "correction" ? "correction" : "punch";
     }
@@ -162,6 +178,13 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
     if (breakOpen) issues.push("break_open");
     if (!clockIn && !clockOut && shift) issues.push("no_punch");
     if (pending) issues.push("pending_correction");
+    if (!record && (shifts.length > 1 || slotEdited) && punchOrderProblems(punches) > 0) issues.push("slot_punch_order");
+    if (!record && shifts.length > 1 && clockIn && clockOut) {
+      const actual = onDutySpans({ startAt: clockIn, endAt: clockOut, offDuty });
+      if (shifts.some((row) => !actual.some(([start, end]) => start < row.endAt.getTime() && end > row.startAt.getTime()))) {
+        issues.push("split_punch_missing");
+      }
+    }
     // 店長確認待ちの打刻は、締め済みの日(確定値で表示)では問題にしない。確認するまで締めを止める
     if (reviewKeys.has(key) && !record) issues.push("punch_review");
 
@@ -169,25 +192,30 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
     let nightMinutes = 0;
     let breakPositionAssumed = false;
     if (clockIn && clockOut && clockOut > clockIn) {
-      const w = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes, breaks });
+      const w = workBreakdown({ startAt: clockIn, endAt: clockOut, breakMinutes, breaks, offDuty });
       workMinutes = w.workMinutes;
       nightMinutes = w.nightMinutes;
       breakPositionAssumed = w.breakPositionAssumed;
     }
-    const plannedWorkMinutes = shift ? plannedWork(shift.startAt, shift.endAt, shift)?.workMinutes ?? null : null;
+    const planned = shifts.map((row) => plannedWork(row.startAt, row.endAt, row));
+    const plannedWorkMinutes = planned.length && planned.every(Boolean) ? planned.reduce((sum, row) => sum + (row?.workMinutes ?? 0), 0) : null;
+    const plannedBreakMinutes = shifts.length && shifts.every((row) => row.plannedBreakMinutes !== null)
+      ? shifts.reduce((sum, row) => sum + (row.plannedBreakMinutes ?? 0), 0) : null;
     const diffMinutes = plannedWorkMinutes !== null && clockIn && clockOut && clockOut > clockIn && !breakOpen ? workMinutes - plannedWorkMinutes : null;
     rows.push({
       employeeId,
       employeeName: nameOf.get(employeeId) ?? "",
       workDate,
       shiftStart: shift?.startAt.toISOString() ?? null,
-      shiftEnd: shift?.endAt.toISOString() ?? null,
-      plannedBreakMinutes: shift?.plannedBreakMinutes ?? null,
+      shiftEnd: shifts.at(-1)?.endAt.toISOString() ?? null,
+      plannedShifts: shifts.map((row) => ({ start: row.startAt.toISOString(), end: row.endAt.toISOString() })),
+      plannedBreakMinutes,
       plannedWorkMinutes,
       clockIn: clockIn?.toISOString() ?? null,
       clockOut: clockOut?.toISOString() ?? null,
       breakMinutes,
       breaks: breaks ? breaks.map((b) => ({ start: b.start.toISOString(), end: b.end.toISOString() })) : null,
+      offDuty: offDuty.map((b) => ({ start: b.start.toISOString(), end: b.end.toISOString() })),
       breakPositionAssumed,
       workMinutes,
       nightMinutes,
@@ -262,6 +290,7 @@ async function getAttendanceBoardImpl(db: Db, actor: Actor, input: { storeId: st
       proposedClockIn: c.proposedClockIn?.toISOString() ?? null,
       proposedClockOut: c.proposedClockOut?.toISOString() ?? null,
       proposedBreakMinutes: c.proposedBreakMinutes,
+      slotEdit: readSlotEdit(c.slotEdits),
       createdAt: c.createdAt.toISOString(),
     })),
     pendingPunchReviews: reviews.map((r) => ({
@@ -291,6 +320,7 @@ async function submitCorrectionImpl(
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   if (!storeIds.includes(input.storeId)) throw new HttpError(403, "この店舗では申請できません");
   if (!isValidDate(input.workDate)) throw new HttpError(400, "日付が正しくありません");
+  await serializeOn(db, `attendance:${actor.companyId}:${input.storeId}`);
   const reason = (input.reason ?? "").trim();
   if (reason.length === 0) throw new HttpError(400, "理由を入力してください");
   if (reason.length > 200) throw new HttpError(400, "理由は200文字以内で入力してください");
@@ -306,6 +336,14 @@ async function submitCorrectionImpl(
   // 修正後の出勤・退勤が揃うか確認(片方だけ修正する場合は打刻済みの側と組み合わせる)
   const events = await db.timeEvent.findMany({ where: { employeeId, storeId: input.storeId, workDate: input.workDate } });
   const sess = sessionOf(events);
+  const scheduled = await db.shiftAssignment.count({
+    where: { companyId: actor.companyId, employeeId, storeId: input.storeId, date: input.workDate, period: { status: "published" } },
+  });
+  const slotCorrection = await db.attendanceCorrection.findFirst({
+    where: { employeeId, storeId: input.storeId, workDate: input.workDate, shiftSlotId: { not: null }, status: { in: ["pending", "approved"] } },
+    select: { id: true },
+  });
+  if (scheduled > 1 || slotCorrection) throw new HttpError(409, "対象の勤務枠を選んで修正を申請してください");
   const finalIn = clockIn ?? sess.clockIn;
   const finalOut = clockOut ?? sess.clockOut;
   if (finalIn && finalOut) {
@@ -335,6 +373,129 @@ async function submitCorrectionImpl(
   return { id: created.id, status: created.status };
 }
 
+async function slotCorrectionContext(db: Db, companyId: string, employeeId: string, storeId: string, workDate: string) {
+  const key = { companyId, employeeId, storeId, workDate };
+  const shifts = await db.shiftAssignment.findMany({
+    where: { companyId, employeeId, storeId, date: workDate, period: { status: "published" } },
+    orderBy: { startAt: "asc" }, select: { id: true, periodId: true, startAt: true, endAt: true },
+  });
+  const events = await db.timeEvent.findMany({ where: key });
+  const corrections = await db.attendanceCorrection.findMany({ where: { ...key, status: { in: ["pending", "approved"] } } });
+  const closed = !!await db.attendanceClose.findFirst({
+    where: { companyId, storeId, periodStart: { lte: workDate }, periodEnd: { gte: workDate } }, select: { id: true },
+  });
+  return { workDate, storeId, shifts, corrections, punches: effectivePunches(events, corrections), closed };
+}
+
+type SlotContext = Awaited<ReturnType<typeof slotCorrectionContext>>;
+
+function slotForPunch(event: PunchEvent, slots: SlotContext["shifts"]): string | undefined {
+  if (event.shiftSlotId) return event.shiftSlotId;
+  const at = event.occurredAt.getTime();
+  let nearest;
+  let best = Infinity;
+  for (const slot of slots) {
+    const start = slot.startAt.getTime();
+    const end = slot.endAt.getTime();
+    const distance = event.type === "clock_in" ? Math.abs(at - start)
+      : event.type === "clock_out" ? Math.abs(at - end) : Math.max(start - at, 0, at - end);
+    if (distance < best) {
+      nearest = slot.id;
+      best = distance;
+    }
+  }
+  return nearest;
+}
+
+async function getMyCorrectionSlotsImpl(db: Db, actor: Actor, input: { storeId: string; workDate: string }) {
+  const employeeId = requireEmployeeId(actor);
+  if (!isValidDate(input.workDate)) throw new HttpError(400, "日付が正しくありません");
+  if (!(await employeeStoreIds(db, employeeId, actor.companyId)).includes(input.storeId)) throw new HttpError(403, "この店舗では申請できません");
+  const ctx = await slotCorrectionContext(db, actor.companyId, employeeId, input.storeId, input.workDate);
+  return {
+    closed: ctx.closed,
+    dailyCorrection: ctx.corrections.some((c) => !c.shiftSlotId),
+    slotCorrection: ctx.corrections.some((c) => !!c.shiftSlotId),
+    slots: ctx.shifts.map((s) => ({
+      id: s.id, startAt: s.startAt.toISOString(), endAt: s.endAt.toISOString(),
+      pending: ctx.corrections.some((c) => c.shiftSlotId === s.id && c.status === "pending"),
+      punches: ctx.punches.filter((event) => slotForPunch(event, ctx.shifts) === s.id).map((event) => ({
+        id: event.id, type: event.type, occurredAt: event.occurredAt.toISOString(),
+      })),
+    })),
+  };
+}
+
+function validateSlotPunchEdit(slotId: string, ctx: SlotContext, edit: SlotEdit, now: Date) {
+  const used = new Set<string>();
+  const start = parseJst(ctx.workDate, "00:00");
+  const end = parseJst(addDays(ctx.workDate, 2), "00:00");
+  const revised: PunchEvent[] = [];
+  for (const line of edit.edits) {
+    const at = new Date(line.occurredAt);
+    if (at < start || at >= end || at > now) throw new HttpError(400, "対象日の打刻日時を入力してください。未来の時刻は申請できません");
+    if (ctx.shifts.some((shift) => shift.id !== slotId && at > shift.startAt && at < shift.endAt)) {
+      throw new HttpError(409, "別の勤務枠の時間内です。対象の勤務枠を確認してください");
+    }
+    if (line.replaces) {
+      if (used.has(line.replaces)) throw new HttpError(400, "同じ打刻を二重に修正できません");
+      const original = ctx.punches.find((event) => event.id === line.replaces);
+      if (!original || original.type !== line.type || original.occurredAt.toISOString() !== line.previousAt || slotForPunch(original, ctx.shifts) !== slotId) {
+        throw new HttpError(409, "元の打刻が変わりました。勤務枠を読み直して申請してください");
+      }
+      if (original.occurredAt.getTime() === at.getTime()) throw new HttpError(400, "修正後の時刻を変更してください");
+      used.add(line.replaces);
+    }
+    revised.push({ type: line.type, occurredAt: at, workDate: ctx.workDate });
+  }
+  const projected = [...ctx.punches.filter((event) => !event.id || !used.has(event.id)), ...revised]
+    .sort(comparePunches);
+  const duplicate = new Set(projected.map((event) => `${event.type}|${event.occurredAt.getTime()}`)).size !== projected.length;
+  if (duplicate || punchOrderProblems(projected) > punchOrderProblems(ctx.punches)) {
+    throw new HttpError(409, "打刻が重なるか、出勤・休憩・退勤の順序が合いません。修正する打刻を確認してください");
+  }
+  return projected;
+}
+
+async function submitSlotCorrectionImpl(db: Db, actor: Actor, input: {
+  storeId: string; workDate: string; shiftSlotId: string; reason: string;
+  edits: { type: SlotPunchType; occurredAt: string; replaces?: string | null }[];
+}, now = new Date()) {
+  const employeeId = requireEmployeeId(actor);
+  if (!isValidDate(input.workDate)) throw new HttpError(400, "日付が正しくありません");
+  if (!(await employeeStoreIds(db, employeeId, actor.companyId)).includes(input.storeId)) throw new HttpError(403, "この店舗では申請できません");
+  const reason = input.reason.trim();
+  if (!reason || reason.length > 200 || !input.edits.length || input.edits.length > 8) throw new HttpError(400, "修正する打刻と理由を入力してください");
+  await serializeOn(db, `punch:${actor.companyId}:${employeeId}`);
+  await serializeOn(db, `attendance:${actor.companyId}:${input.storeId}`);
+  const ctx = await slotCorrectionContext(db, actor.companyId, employeeId, input.storeId, input.workDate);
+  const slot = ctx.shifts.find((s) => s.id === input.shiftSlotId);
+  if (!slot) throw new HttpError(404, "自分の公開済み勤務枠を選んでください");
+  if (ctx.closed) throw new HttpError(409, "この日は勤怠締め済みです");
+  if (ctx.corrections.some((c) => !c.shiftSlotId)) throw new HttpError(409, "この日には日単位の修正があります。店長へ確認してください");
+  if (ctx.corrections.some((c) => c.status === "pending" && c.shiftSlotId === slot.id)) {
+    throw new HttpError(409, "この勤務枠の修正申請は確認待ちです");
+  }
+  const stored: SlotEdit = {
+    startAt: slot.startAt.toISOString(), endAt: slot.endAt.toISOString(),
+    edits: input.edits.map((line) => {
+      const at = parseJstLocal(line.occurredAt);
+      if (!at || !slotPunchTypes.includes(line.type)) throw new HttpError(400, "打刻の種類と日時を確認してください");
+      return {
+        type: line.type, occurredAt: at.toISOString(), replaces: line.replaces ?? null,
+        previousAt: ctx.punches.find((event) => event.id === line.replaces)?.occurredAt.toISOString() ?? null,
+      };
+    }),
+  };
+  validateSlotPunchEdit(slot.id, ctx, stored, now);
+  const { id, status } = await db.attendanceCorrection.create({
+    data: { companyId: actor.companyId, employeeId, storeId: input.storeId, workDate: input.workDate, reason, shiftSlotId: slot.id, slotEdits: stored },
+    select: { id: true, status: true },
+  });
+  await auditLog(db, actor, "attendance_correction_submit", "AttendanceCorrection", id);
+  return { id, status };
+}
+
 async function listMyCorrectionsImpl(db: Db, actor: Actor) {
   const employeeId = requireEmployeeId(actor);
   const rows = await db.attendanceCorrection.findMany({
@@ -347,6 +508,7 @@ async function listMyCorrectionsImpl(db: Db, actor: Actor) {
     workDate: c.workDate,
     reason: c.reason,
     status: c.status,
+    slotEdit: readSlotEdit(c.slotEdits),
     decisionNote: c.decisionNote,
     createdAt: c.createdAt.toISOString(),
   }));
@@ -362,17 +524,55 @@ async function decideCorrectionImpl(
   const corr = await tenantDb(db, actor).attendanceCorrections.get(input.id);
   if (!corr) throw new HttpError(403, "この店舗の操作を行う権限がありません");
   assertStoreManager(actor, corr.storeId);
+  await serializeOn(db, `punch:${actor.companyId}:${corr.employeeId}`);
+  await serializeOn(db, `attendance:${actor.companyId}:${corr.storeId}`);
   const note = input.note?.trim() || null;
   if (input.decision === "reject" && !note) throw new HttpError(400, "却下の理由を入力してください");
 
   const status = input.decision === "approve" ? "approved" : "rejected";
+  if (status === "approved" && corr.shiftSlotId && corr.status === "pending") {
+    const stored = readSlotEdit(corr.slotEdits);
+    if (!stored) throw new HttpError(409, "この勤務枠の申請内容を確認できません");
+    const target = await db.shiftAssignment.findFirst({ where: {
+      id: corr.shiftSlotId, companyId: actor.companyId, employeeId: corr.employeeId, storeId: corr.storeId, date: corr.workDate,
+    }, select: { periodId: true } });
+    if (target) await lockShiftPeriod(db, actor.companyId, target.periodId);
+    const ctx = await slotCorrectionContext(db, actor.companyId, corr.employeeId, corr.storeId, corr.workDate);
+    const slot = ctx.shifts.find((s) => s.id === corr.shiftSlotId);
+    if (ctx.closed || !slot || stored.startAt !== slot.startAt.toISOString() || stored.endAt !== slot.endAt.toISOString()) {
+      throw new HttpError(409, "勤務枠が変更されたか、すでに勤怠を締めています。最新の勤務枠で申請してください");
+    }
+    const projected = validateSlotPunchEdit(slot.id, ctx, stored, new Date());
+    const actual = sessionOf(projected);
+    const clockOut = [...projected].reverse().find((p) => p.type === "clock_out")?.occurredAt;
+    if (actual.clockIn && clockOut && clockOut > actual.clockIn) {
+      const evidence = await readWorkEvidence(db, actor.companyId, [corr.employeeId], addDays(corr.workDate, -1), addDays(corr.workDate, 1));
+      const other = collectWork({
+        records: evidence.records.filter((r) => r.storeId !== corr.storeId),
+        events: evidence.events.filter((r) => r.storeId !== corr.storeId),
+        corrections: evidence.corrections.filter((r) => r.storeId !== corr.storeId),
+        pendingReviews: [],
+      }).work;
+      const spans = onDutySpans({ startAt: actual.clockIn, endAt: clockOut, offDuty: actual.offDuty });
+      if (other.flatMap(onDutySpans).some(([start, end]) => spans.some(([selfStart, selfEnd]) => start < selfEnd && end > selfStart))) {
+        throw new HttpError(409, "修正後の時刻が他店舗の実績と重なります。打刻時刻を確認してください");
+      }
+    }
+  }
   const won = await db.attendanceCorrection.updateMany({
     where: { id: corr.id, status: "pending" },
     data: { status, decidedById: actor.userId, decidedAt: new Date(), decisionNote: note },
   });
   if (won.count !== 1) throw new HttpError(409, "この申請は既に処理されています");
 
-  if (status === "approved") await applyApprovedToClosedDay(db, actor, corr.id);
+  if (status === "approved" && !corr.shiftSlotId) await applyApprovedToClosedDay(db, actor, corr.id);
+  if (status === "approved" && corr.shiftSlotId) {
+    const replaced = readSlotEdit(corr.slotEdits)?.edits.flatMap((e) => e.replaces ? [e.replaces] : []) ?? [];
+    if (replaced.length) await db.punchReview.updateMany({
+      where: { companyId: actor.companyId, employeeId: corr.employeeId, storeId: corr.storeId, status: "pending", timeEventId: { in: replaced } },
+      data: { status: "confirmed", decidedById: actor.userId, decidedAt: new Date(), decisionNote: "勤務枠の打刻修正を承認" },
+    });
+  }
   await auditLog(db, actor, `attendance_correction_${input.decision}`, "AttendanceCorrection", corr.id);
   // 本人へ通知(却下の理由は通知に書かない。画面で確認する)。一意キー = 申請。決定は1回だけ(競合の負け側は上で409)
   await notify(db, correctionDecided({ workDate: corr.workDate, approved: status === "approved" }), `correction_decided:${corr.id}`, await userIdsOfEmployees(db, actor.companyId, [corr.employeeId]));
@@ -428,6 +628,7 @@ async function closeAttendanceImpl(db: Db, actor: Actor, input: { storeId: strin
   if (!isValidDate(input.periodStart) || !isValidDate(input.periodEnd) || input.periodStart > input.periodEnd) {
     throw new HttpError(400, "対象期間が正しくありません");
   }
+  await serializeOn(db, `attendance:${actor.companyId}:${input.storeId}`);
   const same = await db.attendanceClose.findUnique({
     where: { storeId_periodStart_periodEnd: { storeId: input.storeId, periodStart: input.periodStart, periodEnd: input.periodEnd } },
   });
@@ -461,6 +662,7 @@ async function closeAttendanceImpl(db: Db, actor: Actor, input: { storeId: strin
             endAt: new Date(r.clockOut!),
             breakMinutes: r.breakMinutes,
             breaksJson: r.breaks ? JSON.stringify(r.breaks.map((b) => [b.start, b.end])) : null,
+            offDutyJson: r.offDuty.length > 0 ? JSON.stringify(r.offDuty.map((b) => [b.start, b.end])) : null,
             source: r.source === "correction" ? "correction" : "punch",
           },
         });
@@ -483,9 +685,9 @@ async function closeAttendanceImpl(db: Db, actor: Actor, input: { storeId: strin
 // ---------------- 本人の当月の勤務(個人ページのホーム) ----------------
 
 export type MonthSummaryInput = {
-  records: { storeId: string; workDate: string; startAt: Date; endAt: Date; breakMinutes: number; breaksJson: string | null }[];
-  events: { storeId: string; workDate: string; type: string; occurredAt: Date }[];
-  corrections: { storeId: string; workDate: string; status: string; proposedClockIn: Date | null; proposedClockOut: Date | null; proposedBreakMinutes: number | null; createdAt: Date }[];
+  records: { storeId: string; workDate: string; startAt: Date; endAt: Date; breakMinutes: number; breaksJson: string | null; offDutyJson?: string | null }[];
+  events: (PunchEvent & { storeId: string })[];
+  corrections: (SlotCorrection & { proposedClockIn: Date | null; proposedClockOut: Date | null; proposedBreakMinutes: number | null })[];
   pendingReviews: { storeId: string; workDate: string }[];
 };
 
@@ -509,7 +711,7 @@ export function collectWork(input: MonthSummaryInput) {
   const closed = new Set<string>();
   for (const r of input.records) {
     closed.add(key(r.storeId, r.workDate));
-    work.push({ ...r, breaks: parseBreaks(r.breaksJson), confirmed: true });
+    work.push({ ...r, breaks: parseBreaks(r.breaksJson), offDuty: parseBreaks(r.offDutyJson ?? null) ?? [], confirmed: true });
   }
 
   const open = new Set<string>();
@@ -520,9 +722,10 @@ export function collectWork(input: MonthSummaryInput) {
   for (const r of input.pendingReviews) if (!closed.has(key(r.storeId, r.workDate))) open.add(key(r.storeId, r.workDate));
   for (const k of open) {
     const [storeId, workDate] = k.split("|");
-    const sess = sessionOf(input.events.filter((e) => e.storeId === storeId && e.workDate === workDate));
     const dayCorr = input.corrections.filter((c) => c.storeId === storeId && c.workDate === workDate).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-    const approved = [...dayCorr].reverse().find((c) => c.status === "approved");
+    const punches = effectivePunches(input.events.filter((e) => e.storeId === storeId && e.workDate === workDate), dayCorr);
+    const sess = sessionOf(punches);
+    const approved = [...dayCorr].reverse().find((c) => c.status === "approved" && !c.shiftSlotId);
     let { clockIn, clockOut, breakMinutes, breaks, breakOpen } = { ...sess, breaks: sess.breaks as BreakInterval[] | null };
     if (approved) {
       clockIn = approved.proposedClockIn ?? clockIn;
@@ -531,12 +734,13 @@ export function collectWork(input: MonthSummaryInput) {
       if (approved.proposedBreakMinutes != null) { breakOpen = false; breaks = null; }
     }
     const pending = dayCorr.some((c) => c.status === "pending") || input.pendingReviews.some((r) => r.storeId === storeId && r.workDate === workDate);
-    if (!clockIn || !clockOut || clockOut <= clockIn || breakOpen || pending) {
+    const inconsistent = dayCorr.some((c) => c.status === "approved" && c.shiftSlotId) && punchOrderProblems(punches) > 0;
+    if (!clockIn || !clockOut || clockOut <= clockIn || breakOpen || pending || inconsistent) {
       excludedKeys.add(k);
       excludedDays.add(workDate);
       continue;
     }
-    work.push({ storeId, workDate, startAt: clockIn, endAt: clockOut, breakMinutes, breaks, confirmed: false });
+    work.push({ storeId, workDate, startAt: clockIn, endAt: clockOut, breakMinutes, breaks, offDuty: sess.offDuty, confirmed: false });
   }
   return { work, excludedKeys, excludedDays };
 }
@@ -596,6 +800,8 @@ async function getMyCurrentWageImpl(db: Db, actor: Actor) {
 // 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
 export const getAttendanceBoard = scoped(getAttendanceBoardImpl);
 export const submitCorrection = scoped(submitCorrectionImpl);
+export const getMyCorrectionSlots = scoped(getMyCorrectionSlotsImpl);
+export const submitSlotCorrection = scoped(submitSlotCorrectionImpl);
 export const listMyCorrections = scoped(listMyCorrectionsImpl);
 export const decideCorrection = scoped(decideCorrectionImpl);
 export const confirmPunchReview = scoped(confirmPunchReviewImpl);

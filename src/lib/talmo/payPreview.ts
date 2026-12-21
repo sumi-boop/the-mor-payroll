@@ -1,5 +1,5 @@
 import { plannedWork, type PlannedBreak } from "./shiftWork";
-import { type WorkSegment, workBreakdown } from "./time";
+import { type WorkSegment, onDutySpans, workBreakdown } from "./time";
 
 export type PayPreview =
   | { status: "unavailable"; month: string; reason: string }
@@ -10,15 +10,19 @@ type ShiftTime = { storeId: string; startAt: Date; endAt: Date };
 type ActualShift = WorkSegment & ShiftTime & { workDate: string };
 type PublishedShift = PlannedBreak & ShiftTime & { date: string };
 
-export function hasOverlappingWork(segments: { startAt: Date; endAt: Date }[]) {
-  const ordered = [...segments].sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
-  return ordered.some((s, i) => i > 0 && s.startAt < ordered[i - 1].endAt);
+export function hasOverlappingWork(segments: Pick<WorkSegment, "startAt" | "endAt" | "offDuty">[]) {
+  const ordered = segments.flatMap(onDutySpans).sort((a, b) => a[0] - b[0]);
+  return ordered.some(([start], i) => i > 0 && start < ordered[i - 1][1]);
 }
 
 export function previewWork(actual: ActualShift[], shifts: PublishedShift[], now: Date) {
-  const dayKey = (s: ShiftTime, date: string) => `${s.storeId}|${date}`;
-  const actualDates = new Set(actual.map((s) => dayKey(s, s.workDate)));
-  const planned = shifts.filter((s) => !actualDates.has(dayKey(s, s.date)));
+  const planned = shifts.filter((shift) => {
+    const rows = actual.filter((row) => row.storeId === shift.storeId && row.workDate === shift.date);
+    const multiple = shifts.some((other) => other !== shift && other.storeId === shift.storeId && other.date === shift.date);
+    return multiple
+      ? !rows.some((row) => onDutySpans(row).some(([start, end]) => start < shift.endAt.getTime() && end > shift.startAt.getTime()))
+      : rows.length === 0;
+  });
   if (planned.some((s) => s.endAt <= now)) return { ok: false as const, reason: "確定シフトに打刻を確認できていない勤務があります。" };
   if (hasOverlappingWork([...actual, ...planned])) return { ok: false as const, reason: "勤務時間に重複があります。" };
 

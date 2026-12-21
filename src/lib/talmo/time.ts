@@ -94,6 +94,7 @@ export type WorkSegment = {
   breakMinutes: number;
   /** 休憩の時間帯(打刻から得た実際の区間)。省略/nullは「時間帯が不明」(分数だけ分かる) */
   breaks?: BreakInterval[] | null;
+  offDuty?: BreakInterval[];
 };
 export type WorkBreakdown = {
   grossMinutes: number;
@@ -131,44 +132,48 @@ function mergeBreaks(breaks: BreakInterval[], startMs: number, endMs: number): [
   return merged;
 }
 
-/** 秒を丸めずに休憩の法定時間を判定するための実績。表示・給与計算の分丸めとは独立。 */
-export function workDuration(seg: WorkSegment) {
-  const start = seg.startAt.getTime();
+export function onDutySpans(seg: Pick<WorkSegment, "startAt" | "endAt" | "offDuty">): [number, number][] {
   const end = seg.endAt.getTime();
-  const duration = Math.max(0, end - start);
+  let start = seg.startAt.getTime();
+  const spans: [number, number][] = [];
+  for (const [offStart, offEnd] of mergeBreaks(seg.offDuty ?? [], start, end)) {
+    if (offStart > start) spans.push([start, offStart]);
+    start = offEnd;
+  }
+  if (end > start) spans.push([start, end]);
+  return spans;
+}
+
+/** 秒を丸めずに休憩と勤務の長さを集計する。 */
+export function workDuration(seg: WorkSegment) {
+  const duty = onDutySpans(seg);
+  const duration = duty.reduce((sum, [a, b]) => sum + b - a, 0);
   const breakMs = seg.breaks
-    ? mergeBreaks(seg.breaks, start, end).reduce((sum, [a, b]) => sum + b - a, 0)
+    ? duty.flatMap(([a, b]) => mergeBreaks(seg.breaks!, a, b)).reduce((sum, [a, b]) => sum + b - a, 0)
     : Math.min(duration, Math.max(0, seg.breakMinutes) * MIN);
   return { workMinutes: (duration - breakMs) / MIN, breakMinutes: breakMs / MIN };
 }
 
-/**
- * 1勤務の労働分・深夜分を求める。
- * - 休憩の時間帯が分かる場合(打刻の休憩開始・終了)は、その区間そのものを差し引く。
- *   深夜帯に入る休憩は深夜時間からも差し引く(例: 21:00-翌02:00・休憩23:00-23:30 → 実働270分・深夜210分)
- * - 休憩の時間帯が分からない場合(分数だけの修正申請など)は、通常時間帯→深夜帯の順に差し引く取り決めとし、
- *   breakPositionAssumed を立てて画面に注記する(深夜割増を減らさない側)
- * - 日またぎ勤務は開始日の勤務として1件にまとめ、時間を分断しない
- */
+/** 実際の出勤区間と休憩から勤務分・深夜分を集計する。分数だけの休憩は通常時間帯から差し引く。 */
 export function workBreakdown(seg: WorkSegment): WorkBreakdown {
-  const startMs = seg.startAt.getTime();
-  const endMs = seg.endAt.getTime();
-  const grossMinutes = Math.max(0, Math.round((endMs - startMs) / MIN));
+  const duty = onDutySpans(seg);
+  const grossMinutes = Math.round(duty.reduce((sum, [a, b]) => sum + b - a, 0) / MIN);
   const windows = nightWindows(jstDateOf(seg.startAt), jstDateOf(seg.endAt));
-
   let nightGross = 0;
-  for (const [ws, we] of windows) {
-    const o = overlapMs(startMs, endMs, ws, we);
-    if (o > 0) nightGross += Math.round(o / MIN);
+  for (const [start, end] of duty) {
+    for (const [ws, we] of windows) {
+      const o = overlapMs(start, end, ws, we);
+      if (o > 0) nightGross += Math.round(o / MIN);
+    }
   }
+  nightGross = Math.min(nightGross, grossMinutes);
 
   if (seg.breaks) {
-    const merged = mergeBreaks(seg.breaks, startMs, endMs);
-    const breakMs = merged.reduce((s, [a, b]) => s + (b - a), 0);
+    const merged = duty.flatMap(([a, b]) => mergeBreaks(seg.breaks!, a, b));
+    const breakMs = merged.reduce((sum, [a, b]) => sum + (b - a), 0);
     let nightBreakMs = 0;
     for (const [a, b] of merged) for (const [ws, we] of windows) nightBreakMs += overlapMs(a, b, ws, we);
-    const breakMinutes = Math.min(Math.round(breakMs / MIN), grossMinutes);
-    const workMinutes = grossMinutes - breakMinutes;
+    const workMinutes = grossMinutes - Math.min(Math.round(breakMs / MIN), grossMinutes);
     const nightMinutes = Math.min(workMinutes, Math.max(0, nightGross - Math.round(nightBreakMs / MIN)));
     return { grossMinutes, workMinutes, nightMinutes, breakPositionAssumed: false };
   }
@@ -177,7 +182,6 @@ export function workBreakdown(seg: WorkSegment): WorkBreakdown {
   const dayGross = grossMinutes - nightGross;
   const breakFromDay = Math.min(breakMinutes, dayGross);
   const nightMinutes = Math.max(0, nightGross - (breakMinutes - breakFromDay));
-  // 割り振りの影響が出るのは、休憩があり、かつ深夜帯と通常帯の両方に勤務がある場合だけ
   const assumed = breakMinutes > 0 && nightGross > 0 && dayGross > 0;
   return { grossMinutes, workMinutes: grossMinutes - breakMinutes, nightMinutes, breakPositionAssumed: assumed };
 }

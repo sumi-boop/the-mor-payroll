@@ -5,6 +5,8 @@ import { ChevronDown, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { fromMinutes, toMinutes } from "@/lib/talmo/staffing";
+import type { StaffingSlot } from "@/lib/talmo/staffing";
+import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import type { PreferenceHours } from "@/lib/talmo/preference-hours";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog";
 import { Field, Section, StateBadge, StatusLine, api, dayLabel, hhmm, jstDay, minutesLabel, selectCls, todayJst, useAction } from "../kit";
@@ -14,12 +16,17 @@ import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardView } from "./shift-views";
 import { ShiftEditor, type ProposedTimes, type ShiftTarget } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
+import { ManagerCoverPanel } from "../cover-panel";
+import { SlotPunchDetails } from "../slot-punch-details";
+import type { SlotEdit } from "@/lib/talmo/slotPunch";
 import { ManagerMenu } from "./manager-menu";
+import { PositionStaffingEditor } from "./position-staffing-editor";
+import { ShiftPlanningSettings } from "./shift-planning-settings";
 import { PreferenceHoursEditor } from "./preference-hours-editor";
 
 type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null };
 type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
-type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null };
+type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
 type Board = BoardView & {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
 };
@@ -28,12 +35,13 @@ type ChangeLog = { id: string; action: string; employeeName: string; date: strin
 type Row = {
   employeeId: string; employeeName: string; workDate: string; shiftStart: string | null; shiftEnd: string | null;
   plannedBreakMinutes: number | null; plannedWorkMinutes: number | null; restShortageMinutes: number | null;
+  plannedShifts: { start: string; end: string }[]; offDuty: { start: string; end: string }[];
   clockIn: string | null; clockOut: string | null; breakMinutes: number; workMinutes: number; nightMinutes: number;
   overnight: boolean; support: boolean; source: string; diffMinutes: number | null; issues: string[]; closed: boolean;
 };
 type AttBoard = {
   rows: Row[];
-  pendingCorrections: { id: string; employeeName: string; workDate: string; reason: string; proposedClockIn: string | null; proposedClockOut: string | null; proposedBreakMinutes: number | null }[];
+  pendingCorrections: { id: string; employeeName: string; workDate: string; reason: string; proposedClockIn: string | null; proposedClockOut: string | null; proposedBreakMinutes: number | null; slotEdit: SlotEdit | null }[];
   pendingPunchReviews: { id: string; employeeName: string; workDate: string; type: string; occurredAt: string; reason: string; deviationMinutes: number | null }[];
   closes: { id: string; periodStart: string; periodEnd: string; closedAt: string }[];
   summary: { needsReview: number; noPunch: number; total: number };
@@ -41,12 +49,14 @@ type AttBoard = {
 
 export function ManagerApp() {
   const [stores, setStores] = useState<StoreInfo[] | null>(null);
+  const [storeError, setStoreError] = useState("");
   const [storeId, setStoreId] = useState("");
   const [periodId, setPeriodId] = useState("");
   const [newPeriod, setNewPeriod] = useState(false);
   const [created, setCreated] = useState(false);
   const loadStores = useCallback(async () => {
     const r = await api<StoreInfo[]>("manager/stores");
+    setStoreError(r.ok ? "" : r.error);
     if (r.ok) {
       setStores(r.data);
       setStoreId((cur) => cur || r.data[0]?.id || "");
@@ -60,7 +70,12 @@ export function ManagerApp() {
   const store = stores?.find((s) => s.id === storeId);
   const period = store?.periods.find((p) => p.id === periodId) ?? store?.periods[0];
 
-  if (!stores) return <p className="text-sm">読み込み中…</p>;
+  if (!stores) return storeError ? (
+    <div className="flex flex-wrap items-center gap-3" role="alert">
+      <span>{storeError}</span>
+      <Button variant="outline" onClick={loadStores}>再読み込み</Button>
+    </div>
+  ) : <p className="text-sm">読み込み中…</p>;
   if (stores.length === 0) return <p className="text-sm text-muted-foreground">担当店舗がありません</p>;
   return (
     <div className="flex flex-col gap-6">
@@ -91,9 +106,12 @@ export function ManagerApp() {
                 { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
                 { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
                 { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
+                { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
                 { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
               ]
             : []),
+          ...(store ? [{ value: "planning", label: "勤務パターン・予算", content: <ShiftPlanningSettings key={store.id} storeId={store.id} current={store} onSaved={loadStores} /> }] : []),
+          ...(store ? [{ value: "positions", label: "持ち場別の必要人数", content: <PositionStaffingEditor key={store.id} storeId={store.id} positions={store.positionStaffing} onSaved={loadStores} /> }] : []),
           { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
           { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
           { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
@@ -183,7 +201,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   async function saveDrag(change: ShiftDrag, reason?: string) {
     if (dragWrite.current || !board) return;
     const { employeeId, date, proposedTimes } = change;
-    const original = board.assignments.find((shift) => shift.employeeId === employeeId && shift.date === date);
+    const original = board.assignments.find((shift) => shift.employeeId === employeeId && shift.date === date && shift.slot === (change.slot ?? 1));
     if (!original && proposedTimes.source === "drag") {
       setDrag(null);
       return;
@@ -197,7 +215,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
       const result = await dragAct.run(() => api("manager/assignments", {
         method: "POST",
         body: {
-          periodId, employeeId, date, startTime, endTime, reason,
+          periodId, employeeId, date, startTime, endTime, reason, slot: change.slot,
           plannedBreakMinutes: original?.plannedBreakMinutes ?? null, plannedBreakStartTime,
         },
       }), published ? "変更を保存し、従業員に通知しました"
@@ -234,6 +252,19 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
     if (result.ok) await refreshAfterChange();
   }
 
+  async function bulkDraft(path: "reflect-preferences" | "copy-previous-week" | "fill-staffing-gaps") {
+    dragAct.setPhase("idle");
+    const result = await act.run(() => api<{ saved?: number; created?: number }>(`manager/${path}`, {
+      method: "POST",
+      body: { periodId, date: selectedDate ?? initialDate },
+    }));
+    if (result.ok) {
+      const count = result.data.saved ?? result.data.created ?? 0;
+      act.setMessage(count ? `${count}件を下書きに追加・反映しました` : path === "fill-staffing-gaps" ? "現在の不足時間に割り当てられる応援希望はありませんでした" : "追加できる勤務はありませんでした");
+      await load();
+    }
+  }
+
   return (
     <>
       <section aria-labelledby="shift-board-title">
@@ -248,6 +279,18 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
             {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>公開する</Button>}
           </div>
         </div>
+        {!published && (
+          <details className="mb-3 rounded-md border border-talmo-divider px-3 py-2">
+            <summary className="cursor-pointer text-sm font-medium">一括操作</summary>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("reflect-preferences")}>既存の希望を反映</Button>
+              <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("copy-previous-week")}>前週をコピー</Button>
+              <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("fill-staffing-gaps")}>選択日の不足枠を埋める</Button>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">前週の勤務は、表示中の日付を含む週の下書きにコピーします。入力済みの勤務・休み希望は維持します。</p>
+            <p className="mt-1 text-xs text-muted-foreground">「不足時のみ勤務可能」を提出したスタッフから、30分〜6時間の不足枠を下書きに追加します。</p>
+          </details>
+        )}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
         {!publishOpen && <StatusLine phase={act.phase} message={act.message} />}
         <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag}
@@ -312,7 +355,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   );
 }
 
-const ISSUE_LABEL: Record<string, string> = { clock_out_missing: "退勤の打刻漏れ", break_open: "休憩終了の打刻漏れ", no_punch: "打刻なし", pending_correction: "修正申請の確認待ち", punch_review: "打刻の確認待ち" };
+const ISSUE_LABEL: Record<string, string> = { clock_out_missing: "退勤の打刻漏れ", break_open: "休憩終了の打刻漏れ", no_punch: "打刻なし", split_punch_missing: "打刻がない勤務枠あり", slot_punch_order: "勤務枠の打刻順序を確認", pending_correction: "修正申請の確認待ち", punch_review: "打刻の確認待ち" };
 const PUNCH_TYPE_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "休憩開始", break_end: "休憩終了", clock_out: "退勤" };
 
 function useAttendance(storeId: string, period: { startDate: string; endDate: string }) {
@@ -351,10 +394,10 @@ function Attendance({ storeId, period }: { storeId: string; period: { startDate:
               </div>
               <dl className="mt-1 grid grid-cols-2 gap-x-2 text-xs sm:grid-cols-4">
                 <div>
-                  <dt className="text-muted-foreground">シフト</dt><dd className="tabular-nums">{r.shiftStart ? `${hhmm(r.shiftStart)}〜${hhmm(r.shiftEnd)}` : "なし"}</dd>
+                  <dt className="text-muted-foreground">シフト</dt><dd className="tabular-nums">{r.plannedShifts.length ? r.plannedShifts.map((shift) => `${hhmm(shift.start)}〜${hhmm(shift.end)}`).join(" / ") : "なし"}</dd>
                   {r.shiftStart && <dd className="text-muted-foreground">{r.plannedWorkMinutes === null ? "予定休憩 未設定" : `休憩${r.plannedBreakMinutes}分 ／ 実働予定 ${minutesLabel(r.plannedWorkMinutes)}`}</dd>}
                 </div>
-                <div><dt className="text-muted-foreground">実績</dt><dd className="tabular-nums">{hhmm(r.clockIn)}〜{hhmm(r.clockOut)}</dd></div>
+                <div><dt className="text-muted-foreground">実績</dt><dd className="tabular-nums">{hhmm(r.clockIn)}〜{hhmm(r.clockOut)}</dd>{r.offDuty.length > 0 && <dd className="text-muted-foreground">勤務の間 {r.offDuty.map((gap) => `${hhmm(gap.start)}〜${hhmm(gap.end)}`).join(" / ")}</dd>}</div>
                 <div><dt className="text-muted-foreground">休憩/労働</dt><dd className="tabular-nums">{r.breakMinutes}分 / {minutesLabel(r.workMinutes)}</dd></div>
                 <div><dt className="text-muted-foreground">差(実績−シフト)</dt><dd className="tabular-nums">{r.diffMinutes == null ? "-" : `${r.diffMinutes > 0 ? "+" : ""}${r.diffMinutes}分`}</dd></div>
               </dl>
@@ -399,7 +442,9 @@ function Corrections({ storeId, period }: { storeId: string; period: { startDate
           {data.pendingCorrections.map((c) => (
             <li key={c.id} className="border-l-4 border-warn-field-border pl-3 text-sm">
               <div className="flex justify-between gap-2"><span className="font-semibold">{c.employeeName} {dayLabel(c.workDate)}</span><StateBadge kind="warn">確認待ち</StateBadge></div>
-              <p className="mt-1 text-xs">申請: 出勤 {c.proposedClockIn ? `${jstDay(c.proposedClockIn)} ${hhmm(c.proposedClockIn)}` : "変更なし"} / 退勤 {c.proposedClockOut ? `${jstDay(c.proposedClockOut)} ${hhmm(c.proposedClockOut)}` : "変更なし"}{c.proposedBreakMinutes != null && ` / 休憩${c.proposedBreakMinutes}分`}</p>
+              {c.slotEdit ? <SlotPunchDetails edit={c.slotEdit} /> : (
+                <p className="mt-1 text-xs">出勤 {c.proposedClockIn ? `${jstDay(c.proposedClockIn)} ${hhmm(c.proposedClockIn)}` : "変更なし"} / 退勤 {c.proposedClockOut ? `${jstDay(c.proposedClockOut)} ${hhmm(c.proposedClockOut)}` : "変更なし"}{c.proposedBreakMinutes != null && ` / 休憩${c.proposedBreakMinutes}分`}</p>
+              )}
               <p className="mt-1 break-words">理由: {c.reason}</p>
               <Field label="コメント(却下は必須)" htmlFor={`note-${c.id}`} className="mt-2">
                 <Input id={`note-${c.id}`} maxLength={200} value={notes[c.id] ?? ""} onChange={(e) => setNotes({ ...notes, [c.id]: e.target.value })} />

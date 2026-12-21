@@ -41,7 +41,7 @@ export const TENANT_TABLES = [
   "store_staffing_requirements",
   // 動的QR打刻: 店舗の共用端末のQR表示セッションと、店長確認待ちの打刻(他のテナント表と同じ名前のポリシー。アプリは列限定のUPDATEだけ・DELETEなし)
   "punch_display_sessions", "punch_reviews",
-  "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs",
+  "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs", "shift_cover_requests",
   "time_events", "attendance_corrections", "attendance_closes", "attendance_records",
   "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions",
   "payroll_runs", "payroll_run_lines", "payroll_outputs", "audit_logs",
@@ -255,6 +255,7 @@ const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_b
  * 表を追加するmigrationを足したら、ここにも書く(tests/talmo/managed-bootstrap.test.ts が migration の CREATE TABLE と突き合わせる)。
  */
 export const RELATIONS_ADDED_BY: Record<string, string[]> = {
+  "20261219000800_shift_cover_requests": ["public.shift_cover_requests"],
   "20261217000100_weekday_time_staffing_requirements": ["public.store_staffing_requirements"],
   "20261217000300_employee_private_profile": ["public.employee_private_profiles"],
   "20261217000400_payroll_bank_snapshot": ["public.payroll_line_bank_snapshots"],

@@ -46,7 +46,7 @@ describe("生SQLと RLS を越える読取の入口", () => {
     expect(users.sort()).toEqual(
       [
         "src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts", "src/lib/billing/db.ts", "src/lib/billing/webhookDb.ts", "src/lib/billing/health.ts",
-        "src/lib/auth/accountDb.ts", "src/lib/auth/twoFactorDb.ts", "src/lib/auth/trustedDeviceDb.ts", "src/lib/notify/notifyDb.ts", "src/lib/talmo/punchDb.ts",
+        "src/lib/auth/accountDb.ts", "src/lib/auth/twoFactorDb.ts", "src/lib/auth/trustedDeviceDb.ts", "src/lib/notify/notifyDb.ts", "src/lib/talmo/punchDb.ts", "src/lib/talmo/shiftDb.ts",
       ].sort()
     );
     const trustedDeviceDb = read("src/lib/auth/trustedDeviceDb.ts");
@@ -114,7 +114,7 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
   it("public の全モデル(Company以外)は companyId を必須で持ち、(companyId, ...)先頭の索引か一意制約がある", () => {
     // 契約・課金(Billing*)は書込の経路が違う(アプリは SELECT のみ・書込は app_billing の関数だけ)ので、別のdescribe(下の「契約・課金」)で固定する
     const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
-    expect(tenant.length).toBe(39); // 既存38モデルと、ログイン保持の TrustedDevice
+    expect(tenant.length).toBe(40); // ログイン保持と代打申請を含む
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);

@@ -7,19 +7,25 @@
 import { useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
-import { type PlannedBreak, plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
-import { dayLabel, hhmm, jstDay } from "../kit";
+import { type PlannedBreak, sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
+import { dayLabel, hhmm, jstDay, minutesLabel, yen } from "../kit";
 import { ShiftTimeline } from "./shift-timeline";
 import type { ShiftTarget } from "./shift-editor";
 
-export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
+export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; unplacedBreaks?: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
 export type BoardView = {
   period: { startDate: string; endDate: string; status: string };
   staffingBasis: "weekday_time" | "legacy_store" | "none";
   days: BoardDay[];
+  patterns: ShiftPattern[];
+  positions: string[];
+  positionsByDay: { name: string; days: BoardDay[] }[];
+  conflicts: { shiftId: string; startAt: string; endAt: string }[];
+  planningCost: { hourlyRate: number; dailyBudget: number | null; days: { date: string; amount: number; minutes: number; unknownBreaks: number }[] } | null;
   members: { employeeId: string; name: string; kind: string }[];
-  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; startAt: string; endAt: string })[];
+  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; slot: number; startAt: string; endAt: string; fromPreference?: boolean; position: string | null })[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
 
@@ -127,6 +133,7 @@ export function ShiftViews({
         </div>
       </div>
       {dragNotice}
+      {board.conflicts.length > 0 && <p className="text-sm text-warn-text">他店舗との勤務時間の重複 {new Set(board.conflicts.map((c) => c.shiftId)).size}件</p>}
       {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">期間内の人員不足　{total}日</p>}
 
       {view === "month" && <MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} />}
@@ -214,8 +221,19 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
   headingRef: React.Ref<HTMLHeadingElement>;
   drag: ShiftTarget | null;
 }) {
-  const assignments = new Map(board.assignments.filter((a) => a.date === date).map((a) => [a.employeeId, a]));
+  const assignments = new Map<string, BoardView["assignments"]>();
+  for (const shift of board.assignments.filter((a) => a.date === date)) {
+    const rows = assignments.get(shift.employeeId) ?? [];
+    rows.push(shift);
+    assignments.set(shift.employeeId, rows);
+  }
   const preferences = new Map(board.preferences.filter((p) => p.date === date).map((p) => [p.employeeId, p]));
+  const conflicts = new Set(board.conflicts.map((conflict) => conflict.shiftId));
+  const positionSlots = board.positionsByDay.flatMap((position) => {
+    const coverage = position.days.find((d) => d.date === date);
+    return coverage ? [{ name: position.name, coverage }] : [];
+  });
+  const unplacedBreaks = day?.unplacedBreaks ?? 0;
   const members = [...board.members];
   for (const employeeId of assignments.keys()) {
     if (!members.some((m) => m.employeeId === employeeId)) members.push({ employeeId, name: "担当店舗から外れたスタッフ", kind: "" });
@@ -231,20 +249,58 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
           </span>
         )}
       </div>
+      {unplacedBreaks > 0 && <p className="mt-2 text-xs text-warn-text">休憩開始が未設定の勤務が{unplacedBreaks}件あり、その休憩は配置人数に反映されていません。</p>}
+      {board.planningCost && <PlanningCost cost={board.planningCost} date={date} />}
+      {positionSlots.length > 0 && (
+        <details className="mt-2 rounded-md border border-talmo-divider px-3 py-2">
+          <summary className="cursor-pointer text-sm font-semibold">
+            持ち場別の配置
+            {positionSlots.some(({ coverage }) => coverage.shortage > 0) && <span className="ml-2 text-xs text-warn-text">人員不足あり</span>}
+          </summary>
+          <ul className="mt-2 divide-y divide-talmo-divider text-sm">
+            {positionSlots.map(({ name, coverage }) => (
+              <li key={name} className="py-2">
+                <strong className="font-medium">{name}</strong>
+                {unplacedBreaks === 0 && !!coverage.unplacedBreaks && (
+                  <p className="mt-1 text-xs text-warn-text">休憩開始が未設定の勤務が{coverage.unplacedBreaks}件あります。</p>
+                )}
+                <ul className="mt-1 space-y-1 text-xs">
+                  {coverage.segments.map((segment) => (
+                    <li key={segment.start} className={segment.shortage > 0 ? "text-warn-text" : "text-muted-foreground"}>
+                      {minutesRangeLabel(segment.start, segment.end)}　配置 {segment.assigned}人 / 必要 {segment.required}人
+                      {segment.shortage > 0 && `　不足 ${segment.shortage}人`}
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {members.length === 0 && <p className="py-4 text-sm text-muted-foreground">この店舗にスタッフが登録されていません。</p>}
       {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} published={board.period.status === "published"}
-        rows={members.map((member) => ({ member, shift: assignments.get(member.employeeId), preference: preferences.get(member.employeeId) }))} />}
+        rows={members.map((member) => {
+          const shifts = assignments.get(member.employeeId) ?? [];
+          return { member, shifts, preference: preferences.get(member.employeeId), conflicting: shifts.some((shift) => conflicts.has(shift.id)) };
+        })} />}
       <ul className="divide-y divide-talmo-divider md:hidden" aria-label={`${dayLabel(date)}のスタッフ`}>
         {members.map((m) => {
-          const shift = assignments.get(m.employeeId);
+          const shifts = assignments.get(m.employeeId) ?? [];
+          const shift = shifts[0];
           const preference = preferences.get(m.employeeId);
-          const work = shift ? plannedWork(new Date(shift.startAt), new Date(shift.endAt), shift) : null;
-          const shortage = work && shift ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (shift.plannedBreakMinutes ?? 0)) : 0;
+          const planned = sumPlannedShifts(shifts.map((row) => ({
+            ...row, startAt: new Date(row.startAt), endAt: new Date(row.endAt),
+          })));
+          const plannedBreak = shifts.reduce((sum, row) => sum + (row.plannedBreakMinutes ?? 0), 0);
+          const shortage = planned.unspecified ? 0 : Math.max(0, statutoryBreakMinutes(planned.minutes) - plannedBreak);
           return (
             <li key={m.employeeId} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-3">
               <div className="min-w-0 break-words">
                 <p className="text-sm font-semibold">{m.name}{m.kind === "support" && <span className="ml-1 text-xs font-normal text-muted-foreground">応援</span>}</p>
-                {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `希望 ${preference.startTime} 〜 ${preference.endTime}`}</p>}
+                {shift && conflicts.has(shift.id) && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
+                {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
+                {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+                {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
                 {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && (
                   <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
                     disabled={drag !== null} data-testid="shift-apply-preference"
@@ -253,14 +309,18 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
                     } })}>希望を下書きに反映</Button>
                 )}
               </div>
-              <div className="text-right">
-                <Button type="button" variant={shift ? "ghost" : "outline"} className={`min-h-11 tabular-nums ${shift ? "px-2 text-primary" : ""}`}
-                  aria-label={`${m.name} ${dayLabel(date)}の勤務を${shift ? "編集" : "追加"}`}
-                  data-testid={shift ? "shift-edit" : "shift-add"}
-                  onClick={() => onEdit({ employeeId: m.employeeId, date })}>
-                  {shift ? shiftHours(shift) : <><Plus aria-hidden="true" />追加</>}
-                </Button>
-                {shift && <p className="text-xs text-muted-foreground">{shift.plannedBreakMinutes === null ? "休憩未設定" : `休憩 ${shift.plannedBreakMinutes}分`}</p>}
+              <div className="grid justify-items-end gap-1 text-right">
+                {(shifts.length ? shifts : [undefined]).map((row) => <Button key={row?.id ?? "add"} type="button" variant={row ? "ghost" : "outline"} className={`min-h-11 tabular-nums ${row ? "px-2 text-primary" : ""}`}
+                  disabled={drag !== null}
+                  aria-label={`${m.name} ${dayLabel(date)}の勤務を${row ? "編集" : "追加"}`}
+                  data-testid={row ? "shift-edit" : "shift-add"}
+                  onClick={() => onEdit({ employeeId: m.employeeId, date, slot: row?.slot })}>
+                  {row ? shiftHours(row) : <><Plus aria-hidden="true" />追加</>}
+                </Button>)}
+                {shifts.length > 0 && <Button type="button" variant="ghost" className="min-h-10 text-xs" disabled={drag !== null}
+                  onClick={() => onEdit({ employeeId: m.employeeId, date, addSlot: true })}>勤務枠を追加</Button>}
+                {shifts.length === 1 && shift && <p className="text-xs text-muted-foreground">{shift.plannedBreakMinutes === null ? "休憩未設定" : `休憩 ${shift.plannedBreakMinutes}分`}</p>}
+                {shifts.length > 1 && <p className="text-xs text-muted-foreground">{planned.unspecified ? "休憩未設定" : `予定実働 ${minutesLabel(planned.minutes)}`}</p>}
                 {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
               </div>
             </li>
@@ -294,5 +354,19 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
         </details>
       )}
     </section>
+  );
+}
+
+function PlanningCost({ cost, date }: { cost: NonNullable<BoardView["planningCost"]>; date: string }) {
+  const day = cost.days.find((d) => d.date === date);
+  const amount = day?.amount ?? 0;
+  return (
+    <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
+      <p>概算人件費 <strong className="text-sm tabular-nums">{yen(amount)}</strong><span className="ml-1 text-muted-foreground">（店舗単価 {yen(cost.hourlyRate)}/時）</span></p>
+      {cost.dailyBudget !== null && <p className={amount > cost.dailyBudget ? "font-medium text-warn-text" : "text-muted-foreground"}>
+        予算 {yen(cost.dailyBudget)}{amount > cost.dailyBudget && ` / ${yen(amount - cost.dailyBudget)}超過`}
+      </p>}
+      {!!day?.unknownBreaks && <p className="text-muted-foreground">休憩未入力 {day.unknownBreaks}件は勤務枠の長さで試算</p>}
+    </div>
   );
 }

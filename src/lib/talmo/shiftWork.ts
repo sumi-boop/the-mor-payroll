@@ -13,17 +13,22 @@ export function statutoryBreakMinutes(workMinutes: number) {
   return workMinutes > 6 * 60 ? 45 : 0;
 }
 
-export function plannedWork(startAt: Date, endAt: Date, plan: PlannedBreak) {
+export function plannedBreakInterval(startAt: Date, endAt: Date, plan: PlannedBreak) {
   const { plannedBreakMinutes: minutes, plannedBreakStartTime: time } = plan;
-  if (minutes === null || !Number.isInteger(minutes) || minutes < 0 || minutes * MINUTE_MS >= endAt.getTime() - startAt.getTime()) return null;
-  if (time === null) return workBreakdown({ startAt, endAt, breakMinutes: minutes });
-  if (minutes === 0 || !isValidTime(time)) return null;
+  if (minutes === null || !Number.isInteger(minutes) || minutes <= 0 || !time || !isValidTime(time)) return null;
   const day = jstDateOf(startAt);
   const first = parseJst(day, time);
   const start = first < startAt ? parseJst(addDays(day, 1), time) : first;
   const end = new Date(start.getTime() + minutes * MINUTE_MS);
-  if (start <= startAt || end >= endAt) return null;
-  return workBreakdown({ startAt, endAt, breakMinutes: minutes, breaks: [{ start, end }] });
+  return start > startAt && end < endAt ? { start, end } : null;
+}
+
+export function plannedWork(startAt: Date, endAt: Date, plan: PlannedBreak) {
+  const { plannedBreakMinutes: minutes, plannedBreakStartTime: time } = plan;
+  if (minutes === null || !Number.isInteger(minutes) || minutes < 0 || minutes * MINUTE_MS >= endAt.getTime() - startAt.getTime()) return null;
+  if (time === null) return workBreakdown({ startAt, endAt, breakMinutes: minutes });
+  const interval = plannedBreakInterval(startAt, endAt, plan);
+  return interval ? workBreakdown({ startAt, endAt, breakMinutes: minutes, breaks: [interval] }) : null;
 }
 
 export function sumPlannedShifts(shifts: (PlannedBreak & { date: string; startAt: Date; endAt: Date })[]) {

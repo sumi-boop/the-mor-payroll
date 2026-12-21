@@ -11,6 +11,7 @@ import {
   isUniqueViolation,
   requireEmployeeId,
   requireRole,
+  serializeOn,
 } from "../authz";
 import {
   addDays,
@@ -23,8 +24,11 @@ import {
   weekdayOf,
 } from "../time";
 import { type StaffingSlot, evaluateDay } from "../staffing";
-import { type PlannedBreak, plannedWork } from "../shiftWork";
+import { type PlannedBreak, plannedBreakInterval, plannedWork } from "../shiftWork";
 import { tenantDb } from "../tenant";
+import { readPositionStaffing } from "../shiftPositions";
+import { readShiftPatterns } from "../shiftPatterns";
+import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
 import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
 import * as msg from "@/lib/notify/messages";
@@ -39,12 +43,15 @@ async function loadPeriod(db: Db, actor: Actor, periodId: string) {
 }
 
 /** 店長: 担当店舗のシフト期間。存在しない/担当外/別法人はどれも403 */
-async function managerPeriod(db: Db, actor: Actor, periodId: string) {
+async function managerPeriod(db: Db, actor: Actor, periodId: string, write = false) {
   const period = await tenantDb(db, actor).shiftPeriods.get(periodId);
   if (!period || actor.role !== "manager" || !actor.managedStoreIds.includes(period.storeId)) {
     throw new HttpError(403, "この店舗の操作を行う権限がありません");
   }
-  return period;
+  if (!write) return period;
+  const current = await lockShiftPeriod(db, actor.companyId, period.id);
+  if (!current) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  return { ...period, ...current };
 }
 
 /** 画面・APIの締切は JST の "YYYY-MM-DDTHH:mm"。DBにはUTCの時刻で保持する */
@@ -100,7 +107,7 @@ async function listMyPeriodsImpl(db: Db, actor: Actor) {
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   const periods = await db.shiftPeriod.findMany({
     where: { storeId: { in: storeIds } },
-    include: { store: { select: { name: true, preferenceHoursMode: true, preferenceHoursOpen: true, preferenceHoursClose: true } } },
+    include: { store: { select: { name: true, preferenceHoursMode: true, preferenceHoursOpen: true, preferenceHoursClose: true, shiftPatterns: true } } },
     orderBy: { startDate: "desc" },
     take: 12,
   });
@@ -113,6 +120,7 @@ async function listMyPeriodsImpl(db: Db, actor: Actor) {
     storeId: p.storeId,
     storeName: p.store.name,
     preferenceHours: preferenceHoursFromStore(p.store),
+    patterns: readShiftPatterns(p.store.shiftPatterns),
     startDate: p.startDate,
     endDate: p.endDate,
     status: p.status,
@@ -131,6 +139,48 @@ export type PreferenceInput = {
   endTime?: string | null;
   note?: string | null;
 };
+
+type DraftPreference = { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; draftSuppressed: boolean };
+
+async function syncPreferenceDraft(
+  db: Db, actor: Actor, period: { id: string; storeId: string; publishedVersion: number }, preference: DraftPreference
+) {
+  if (preference.draftSuppressed) return false;
+  const { employeeId, date, startTime, endTime } = preference;
+  const key = { periodId: period.id, employeeId, date, slot: 1 };
+  const where = { periodId_employeeId_date_slot: key };
+  const previous = await db.shiftAssignment.findUnique({ where });
+  if (previous && !previous.fromPreference) return false;
+  const interval = preference.kind === "work" && startTime && endTime ? shiftInstants(date, startTime, endTime) : null;
+  if (interval && previous
+    && previous.startAt.getTime() === interval.startAt.getTime()
+    && previous.endAt.getTime() === interval.endAt.getTime()) return false;
+  if (!interval && !previous) return false;
+  if (interval && await db.shiftAssignment.findFirst({
+    where: { companyId: actor.companyId, storeId: period.storeId, employeeId,
+      startAt: { lt: interval.endAt }, endAt: { gt: interval.startAt }, ...(previous ? { id: { not: previous.id } } : {}) },
+    select: { id: true },
+  })) return false;
+
+  const current = interval
+    ? await db.shiftAssignment.upsert({
+        where,
+        create: { ...key, ...interval, companyId: actor.companyId, storeId: period.storeId, fromPreference: true },
+        update: interval,
+      })
+    : await db.shiftAssignment.delete({ where }).then(() => null);
+
+  await db.shiftChangeLog.create({
+    data: {
+      companyId: actor.companyId, periodId: period.id, actorId: actor.userId, employeeId, date,
+      action: current ? (previous ? "update" : "create") : "delete",
+      beforeJson: previous ? JSON.stringify(snapshotOf(previous)) : null,
+      afterJson: current ? JSON.stringify(snapshotOf(current)) : null,
+      version: period.publishedVersion, reason: "勤務希望の自動反映",
+    },
+  });
+  return !!current;
+}
 
 /** 希望勤務・休み希望の提出(同じ日の再提出は上書き。1日1件) */
 async function submitPreferencesImpl(
@@ -154,8 +204,8 @@ async function submitPreferencesImpl(
     }
     if (seen.has(it.date)) throw new HttpError(400, "同じ日付が重複しています");
     seen.add(it.date);
-    if (it.kind === "work") {
-      if (!it.startTime || !it.endTime || !isValidTime(it.startTime) || !isValidTime(it.endTime)) {
+    if (it.kind === "work" || it.kind === "standby") {
+      if (!it.startTime || !it.endTime || !isValidTime(it.startTime) || !isValidTime(it.endTime) || it.startTime === it.endTime) {
         throw new HttpError(400, "勤務希望には開始・終了時刻が必要です");
       }
     } else if (it.kind !== "off") {
@@ -163,27 +213,23 @@ async function submitPreferencesImpl(
     }
   }
   // 公開や営業時間の変更と同時でも、書き込みは現在の店舗ルールで判定する。
-  const [current] = await db.$queryRaw<{
-    status: string; preferenceHoursMode: string | null; preferenceHoursOpen: string | null; preferenceHoursClose: string | null;
-  }[]>`
-    SELECT p.status, s."preferenceHoursMode", s."preferenceHoursOpen", s."preferenceHoursClose"
-    FROM public.shift_periods p
-    JOIN public.stores s ON s.id = p."storeId" AND s."companyId" = p."companyId"
-    WHERE p.id = ${period.id} AND p."companyId" = ${actor.companyId}
-    FOR SHARE OF p, s
-  `;
+  const current = await lockShiftPreferenceRules(db, actor.companyId, period.id);
   if (!current) throw new HttpError(404, "シフト期間が見つかりません");
   if (current.status === "published") throw new HttpError(409, "公開済みのため希望を変更できません。店長へ連絡してください");
   const hours = preferenceHoursFromStore(current);
   for (const it of input.items) {
-    if (it.kind !== "work") continue;
+    if (it.kind === "off") continue;
     const error = preferenceHoursError(hours, it.startTime!, it.endTime!);
     if (error) throw new HttpError(400, error);
   }
 
   await atomic(db, async (t) => {
     for (const it of input.items) {
-      await t.shiftPreference.upsert({
+      const previous = it.kind === "standby" ? await t.shiftPreference.findUnique({
+        where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
+        select: { kind: true, startTime: true, endTime: true },
+      }) : null;
+      const preference = await t.shiftPreference.upsert({
         where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
         create: {
           companyId: actor.companyId,
@@ -191,17 +237,19 @@ async function submitPreferencesImpl(
           employeeId,
           date: it.date,
           kind: it.kind,
-          startTime: it.kind === "work" ? it.startTime : null,
-          endTime: it.kind === "work" ? it.endTime : null,
+          startTime: it.kind !== "off" ? it.startTime : null,
+          endTime: it.kind !== "off" ? it.endTime : null,
           note: it.note?.slice(0, 100) ?? null,
         },
         update: {
           kind: it.kind,
-          startTime: it.kind === "work" ? it.startTime : null,
-          endTime: it.kind === "work" ? it.endTime : null,
+          startTime: it.kind !== "off" ? it.startTime : null,
+          endTime: it.kind !== "off" ? it.endTime : null,
           note: it.note?.slice(0, 100) ?? null,
         },
       });
+      if (previous?.kind === "standby" && previous.startTime === it.startTime && previous.endTime === it.endTime) continue;
+      await syncPreferenceDraft(t, actor, { ...period, publishedVersion: current.publishedVersion }, preference);
     }
   });
   await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", period.id, `count=${input.items.length}`);
@@ -236,6 +284,72 @@ async function getMyShiftsImpl(db: Db, actor: Actor, range: { from: string; to: 
   }));
 }
 
+type AssignmentSpan = { id: string; employeeId: string; startAt: Date; endAt: Date };
+
+async function overlappingOtherStoreShifts(
+  db: Db, actor: Actor, storeId: string, assignments: AssignmentSpan[], publishedOnly = false,
+) {
+  if (assignments.length === 0) return [];
+  const first = new Date(Math.min(...assignments.map((a) => a.startAt.getTime())));
+  const last = new Date(Math.max(...assignments.map((a) => a.endAt.getTime())));
+  const nearby = await db.shiftAssignment.findMany({
+    where: {
+      companyId: actor.companyId, storeId: { not: storeId },
+      employeeId: { in: [...new Set(assignments.map((a) => a.employeeId))] },
+      startAt: { lt: last }, endAt: { gt: first },
+      ...(publishedOnly ? { period: { status: "published" } } : {}),
+    },
+    select: { employeeId: true, startAt: true, endAt: true },
+  });
+  const byEmployee = new Map<string, typeof nearby>();
+  for (const shift of nearby) {
+    const matches = byEmployee.get(shift.employeeId);
+    if (matches) matches.push(shift);
+    else byEmployee.set(shift.employeeId, [shift]);
+  }
+
+  const conflicts = [];
+  for (const shift of assignments) {
+    for (const other of byEmployee.get(shift.employeeId) ?? []) {
+      if (other.startAt >= shift.endAt || shift.startAt >= other.endAt) continue;
+      conflicts.push({
+        shiftId: shift.id,
+        startAt: new Date(Math.max(shift.startAt.getTime(), other.startAt.getTime())),
+        endAt: new Date(Math.min(shift.endAt.getTime(), other.endAt.getTime())),
+      });
+    }
+  }
+  return conflicts;
+}
+
+async function assertNoPublishedStoreConflict(db: Db, actor: Actor, storeId: string, assignments: AssignmentSpan[]) {
+  // 店舗が異なっても同時公開できるため、法人内の公開変更を直列化してから確認する。
+  await serializeOn(db, `shift-publish:${actor.companyId}`);
+  if ((await overlappingOtherStoreShifts(db, actor, storeId, assignments, true)).length) {
+    throw new HttpError(409, "他店舗の公開済みシフトと勤務時間が重なっています。重複を解消してから公開してください");
+  }
+  if (assignments.length === 0) return;
+  const ordered = [...assignments].sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+  const lastByEmployee = new Map<string, Date>();
+  for (const row of ordered) {
+    const lastEnd = lastByEmployee.get(row.employeeId);
+    if (lastEnd && lastEnd > row.startAt) throw new HttpError(409, "同じスタッフの勤務枠が重なっています");
+    lastByEmployee.set(row.employeeId, row.endAt);
+  }
+  const outside = await db.shiftAssignment.findMany({
+    where: {
+      companyId: actor.companyId, storeId, period: { status: "published" },
+      id: { notIn: ordered.map((a) => a.id) }, employeeId: { in: [...lastByEmployee.keys()] },
+      startAt: { lt: new Date(Math.max(...Array.from(lastByEmployee.values(), (end) => end.getTime()))) },
+      endAt: { gt: ordered[0].startAt },
+    },
+    select: { employeeId: true, startAt: true, endAt: true },
+  });
+  if (outside.some((row) => ordered.some((shift) => row.employeeId === shift.employeeId && row.startAt < shift.endAt && shift.startAt < row.endAt))) {
+    throw new HttpError(409, "同じ店舗の公開済みシフトと勤務時間が重なっています");
+  }
+}
+
 /** 店長: 希望・割当・固定勤務・必要人数を1画面分まとめて返す */
 async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   const period = await managerPeriod(db, actor, periodId);
@@ -253,18 +367,53 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   // 前日から続く日またぎの勤務も数えるため、期間の前日から。同じ従業員・同じ日が(別の期間に)重複しても1人と数える
   const nearby = await db.shiftAssignment.findMany({
     where: { storeId: period.storeId, companyId: actor.companyId, date: { gte: addDays(period.startDate, -1), lte: period.endDate } },
-    select: { employeeId: true, date: true, startAt: true, endAt: true },
+    select: { employeeId: true, date: true, slot: true, startAt: true, endAt: true, plannedBreakMinutes: true, plannedBreakStartTime: true, position: true },
+    orderBy: [{ period: { startDate: "asc" } }, { id: "asc" }],
   });
   const staffing = coverageByDay(period, slots, nearby, assignments);
+  const positions = readPositionStaffing(period.store.positionStaffing);
+  const positionsByDay = positions.filter((p) => p.slots.length > 0).map(({ name, slots: positionSlots }) => ({
+    name,
+    days: coverageByDay(period, positionSlots, nearby.filter((row) => row.position === name),
+      assignments.filter((row) => row.position === name)).days.filter((day) => day.required > 0),
+  }));
+  const conflicts = await overlappingOtherStoreShifts(db, actor, period.storeId, assignments);
   return {
     period: { id: period.id, storeId: period.storeId, storeName: period.store.name, startDate: period.startDate, endDate: period.endDate, status: period.status, publishedVersion: period.publishedVersion },
+    patterns: readShiftPatterns(period.store.shiftPatterns),
+    positions: positions.map((p) => p.name),
+    positionsByDay,
+    planningCost: buildPlanningCost(period.store, assignments),
+    conflicts,
     members: members.map((m) => ({ employeeId: m.employeeId, name: m.employee.name, kind: m.kind })),
     preferences: prefs.map((p) => ({ employeeId: p.employeeId, date: p.date, kind: p.kind, startTime: p.startTime, endTime: p.endTime, note: p.note })),
     fixedShifts: fixed.map((f) => ({ employeeId: f.employeeId, weekday: f.weekday, startTime: f.startTime, endTime: f.endTime })),
-    assignments: assignments.map((a) => ({ id: a.id, ...snapshotOf(a) })),
+    assignments: assignments.map((a) => ({ id: a.id, fromPreference: a.fromPreference, ...snapshotOf(a) })),
     ...staffing,
   };
 }
+
+function buildPlanningCost(
+  store: { planningHourlyRate: number | null; planningDailyBudget: number | null },
+  shifts: CoverageAssignment[],
+) {
+  if (store.planningHourlyRate == null) return null;
+  const totals = new Map<string, { minutes: number; unknownBreaks: number }>();
+  for (const shift of shifts) {
+    const current = totals.get(shift.date) ?? { minutes: 0, unknownBreaks: 0 };
+    const duration = Math.round((shift.endAt.getTime() - shift.startAt.getTime()) / 60_000);
+    current.minutes += Math.max(0, duration - (shift.plannedBreakMinutes ?? 0));
+    if (shift.plannedBreakMinutes === null) current.unknownBreaks++;
+    totals.set(shift.date, current);
+  }
+  const rate = store.planningHourlyRate;
+  const days = Array.from(totals, ([date, total]) => ({
+    date, minutes: total.minutes, amount: Math.round(total.minutes * rate / 60), unknownBreaks: total.unknownBreaks,
+  }));
+  return { hourlyRate: rate, dailyBudget: store.planningDailyBudget, days };
+}
+
+type CoverageAssignment = PlannedBreak & { employeeId: string; date: string; slot: number; startAt: Date; endAt: Date };
 
 /**
  * 日ごとの必要人数と配置人数の比較。
@@ -275,8 +424,8 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
 function coverageByDay(
   period: { startDate: string; endDate: string; store: { requiredHeadcount: number } },
   slots: StaffingSlot[],
-  nearby: { employeeId: string; date: string; startAt: Date; endAt: Date }[],
-  assignments: { date: string }[]
+  nearby: CoverageAssignment[],
+  assignments: CoverageAssignment[]
 ) {
   const dates = eachDate(period.startDate, period.endDate);
   if (slots.length === 0) {
@@ -284,28 +433,38 @@ function coverageByDay(
     return {
       staffingBasis: legacy > 0 ? ("legacy_store" as const) : ("none" as const),
       days: dates.map((date) => {
-        const assigned = assignments.filter((a) => a.date === date).length;
+        const assigned = new Set(assignments.filter((a) => a.date === date).map((a) => a.employeeId)).size;
         const required = legacy;
         return { date, weekday: weekdayOf(date), assigned, required, shortage: Math.max(0, required - assigned), gaps: [], segments: [] };
       }),
     };
   }
-  const unique = new Map(nearby.map((a) => [`${a.employeeId}|${a.date}`, a]));
+  const unique = new Map([...nearby, ...assignments].map((a) => [`${a.employeeId}|${a.date}|${a.slot}`, a]));
+  const shifts = [...unique.values()].map((a) => ({ ...a, pause: plannedBreakInterval(a.startAt, a.endAt, a) }));
   const days = dates.map((date) => {
     const dayStart = parseJst(date, "00:00").getTime();
-    const works = [...unique.values()]
-      .map((a) => ({ key: a.employeeId, start: Math.round((a.startAt.getTime() - dayStart) / 60000), end: Math.round((a.endAt.getTime() - dayStart) / 60000) }))
-      .filter((w) => w.end > 0 && w.start < 24 * 60);
+    const minute = (instant: Date) => Math.round((instant.getTime() - dayStart) / 60000);
+    let unplacedBreaks = 0;
+    const works = shifts.flatMap((a) => {
+      const start = minute(a.startAt);
+      const end = minute(a.endAt);
+      if (end <= 0 || start >= 24 * 60) return [];
+      if (!a.pause) {
+        if ((a.plannedBreakMinutes ?? 0) > 0) unplacedBreaks++;
+        return [{ key: a.employeeId, start, end }];
+      }
+      return [{ key: a.employeeId, start, end: minute(a.pause.start) }, { key: a.employeeId, start: minute(a.pause.end), end }];
+    });
     const c = evaluateDay(date, slots, weekdayOf(date), works);
-    return { date, weekday: weekdayOf(date), assigned: c.assigned, required: c.required, shortage: c.shortage, gaps: c.gaps, segments: c.segments };
+    return { date, weekday: weekdayOf(date), assigned: c.assigned, required: c.required, shortage: c.shortage, gaps: c.gaps, segments: c.segments, unplacedBreaks };
   });
   return { staffingBasis: "weekday_time" as const, days };
 }
 
-function snapshotOf(a: PlannedBreak & { employeeId: string; date: string; startAt: Date; endAt: Date }) {
+function snapshotOf(a: PlannedBreak & { employeeId: string; date: string; startAt: Date; endAt: Date; position: string | null; slot: number }) {
   return {
-    employeeId: a.employeeId, date: a.date, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString(),
-    plannedBreakMinutes: a.plannedBreakMinutes, plannedBreakStartTime: a.plannedBreakStartTime,
+    employeeId: a.employeeId, date: a.date, slot: a.slot, startAt: a.startAt.toISOString(), endAt: a.endAt.toISOString(),
+    plannedBreakMinutes: a.plannedBreakMinutes, plannedBreakStartTime: a.plannedBreakStartTime, position: a.position,
   };
 }
 
@@ -331,9 +490,9 @@ async function publishSnapshot(db: Db, companyId: string, periodId: string, acto
 async function saveAssignmentImpl(
   db: Db,
   actor: Actor,
-  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string } & Partial<PlannedBreak>
+  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string; position?: string | null; slot?: number; addSlot?: boolean } & Partial<PlannedBreak>
 ) {
-  const period = await managerPeriod(db, actor, input.periodId);
+  const period = await managerPeriod(db, actor, input.periodId, true);
   if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
     throw new HttpError(400, "期間外の日付です");
   }
@@ -345,9 +504,24 @@ async function saveAssignmentImpl(
 
   const { startAt, endAt } = shiftInstants(input.date, input.startTime, input.endTime);
   return atomic(db, async (t) => {
-    const before = await t.shiftAssignment.findUnique({
-      where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
+    const current = await t.shiftAssignment.findMany({
+      where: { periodId: period.id, employeeId: input.employeeId, date: input.date },
+      orderBy: { slot: "asc" },
     });
+    const slot = input.addSlot
+      ? Array.from({ length: 24 }, (_, i) => i + 1).find((index) => !current.some((row) => row.slot === index))
+      : input.slot ?? 1;
+    if (!slot) throw new HttpError(409, "その日の勤務枠が上限に達しています");
+    const before = current.find((row) => row.slot === slot);
+    if (input.slot !== undefined && !before && !input.addSlot) throw new HttpError(409, "勤務が変更されました。シフト表を読み直してください");
+    const overlap = await t.shiftAssignment.findFirst({
+      where: {
+        companyId: actor.companyId, storeId: period.storeId, employeeId: input.employeeId,
+        startAt: { lt: endAt }, endAt: { gt: startAt }, ...(before ? { id: { not: before.id } } : {}),
+      },
+      select: { id: true },
+    });
+    if (overlap) throw new HttpError(409, "同じスタッフの勤務時間が重なっています");
     // 項目を送らない従来のクライアントは既存値を保持する。明示的な null は未設定に戻す。
     const plannedBreakMinutes = input.plannedBreakMinutes === undefined ? before?.plannedBreakMinutes ?? null : input.plannedBreakMinutes;
     const plannedBreakStartTime = plannedBreakMinutes ? (input.plannedBreakStartTime === undefined ? before?.plannedBreakStartTime ?? null : input.plannedBreakStartTime) : null;
@@ -355,10 +529,19 @@ async function saveAssignmentImpl(
     if ((input.plannedBreakStartTime && !plannedBreakMinutes) || (plannedBreakMinutes !== null && !plannedWork(startAt, endAt, plan))) {
       throw new HttpError(400, "休憩は勤務の途中に収まる分数と開始時刻を入力してください");
     }
+    const position = input.position === undefined ? before?.position ?? null : input.position;
+    if (position && position !== before?.position && !readPositionStaffing(period.store.positionStaffing).some((p) => p.name === position)) {
+      throw new HttpError(400, "店舗に設定されている持ち場を選んでください");
+    }
+    if (published) {
+      await assertNoPublishedStoreConflict(t, actor, period.storeId, [{
+        id: before?.id ?? "", employeeId: input.employeeId, startAt, endAt,
+      }]);
+    }
     const saved = await t.shiftAssignment.upsert({
-      where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
-      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, startAt, endAt, ...plan },
-      update: { startAt, endAt, ...plan },
+      where: { periodId_employeeId_date_slot: { periodId: period.id, employeeId: input.employeeId, date: input.date, slot } },
+      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, slot, startAt, endAt, position, ...plan },
+      update: { startAt, endAt, position, ...plan, fromPreference: false },
     });
     let version = period.publishedVersion;
     if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
@@ -384,17 +567,23 @@ async function saveAssignmentImpl(
   });
 }
 
-async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string }) {
-  const period = await managerPeriod(db, actor, input.periodId);
+async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string; slot?: number }) {
+  const period = await managerPeriod(db, actor, input.periodId, true);
   const published = period.status === "published";
   const reason = input.reason?.trim();
   if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
   return atomic(db, async (t) => {
     const before = await t.shiftAssignment.findUnique({
-      where: { periodId_employeeId_date: { periodId: period.id, employeeId: input.employeeId, date: input.date } },
+      where: { periodId_employeeId_date_slot: { periodId: period.id, employeeId: input.employeeId, date: input.date, slot: input.slot ?? 1 } },
     });
     if (!before) throw new HttpError(404, "シフトが見つかりません");
     await t.shiftAssignment.delete({ where: { id: before.id } });
+    if (!published && before.slot === 1) {
+      await t.shiftPreference.updateMany({
+        where: { companyId: actor.companyId, periodId: period.id, employeeId: input.employeeId, date: input.date },
+        data: { draftSuppressed: true },
+      });
+    }
     let version = period.publishedVersion;
     if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
@@ -419,10 +608,10 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
 
 /** 固定勤務をシフト案に反映(休み希望の日・既にシフトがある日は飛ばす) */
 async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: string }) {
-  const period = await managerPeriod(db, actor, input.periodId);
+  const period = await managerPeriod(db, actor, input.periodId, true);
   if (period.status === "published") throw new HttpError(409, "公開済みのため一括反映できません");
   const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId } });
-  const prefs = await db.shiftPreference.findMany({ where: { periodId: period.id, companyId: actor.companyId, kind: "off" } });
+  const prefs = await db.shiftPreference.findMany({ where: { periodId: period.id, companyId: actor.companyId, OR: [{ kind: { in: ["off", "standby"] } }, { draftSuppressed: true }] } });
   const existing = await db.shiftAssignment.findMany({ where: { periodId: period.id, companyId: actor.companyId } });
   const off = new Set(prefs.map((p) => `${p.employeeId}|${p.date}`));
   const have = new Set(existing.map((a) => `${a.employeeId}|${a.date}`));
@@ -445,9 +634,155 @@ async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: str
   return { created };
 }
 
+async function reflectExistingPreferencesImpl(db: Db, actor: Actor, input: { periodId: string }) {
+  const period = await managerPeriod(db, actor, input.periodId, true);
+  if (period.status === "published") throw new HttpError(409, "公開済みのため希望を一括反映できません");
+  const prefs = await db.shiftPreference.findMany({
+    where: { periodId: period.id, companyId: actor.companyId, kind: "work", draftSuppressed: false },
+  });
+  const allowed = new Set((await db.employeeStore.findMany({
+    where: { storeId: period.storeId, companyId: actor.companyId }, select: { employeeId: true },
+  })).map((m) => m.employeeId));
+  let saved = 0;
+  for (const pref of prefs) {
+    if (allowed.has(pref.employeeId) && await syncPreferenceDraft(db, actor, period, pref)) saved++;
+  }
+  await auditLog(db, actor, "shift_preferences_reflected", "ShiftPeriod", period.id, `count=${saved}`);
+  return { saved };
+}
+
+async function fillStaffingGapsImpl(db: Db, actor: Actor, input: { periodId: string; date: string }) {
+  const { date } = input;
+  const period = await managerPeriod(db, actor, input.periodId, true);
+  if (period.status === "published") throw new HttpError(409, "公開済みのため不足枠を割り当てられません");
+  if (!isValidDate(date) || date < period.startDate || date > period.endDate) throw new HttpError(400, "期間外の日付です");
+  const midnight = parseJst(date, "00:00").getTime();
+  const minute = (at: Date) => (at.getTime() - midnight) / 60_000;
+  const instant = (value: number) => new Date(midnight + value * 60_000);
+  const slots = await tenantDb(db, actor).staffingRequirements.listByStore(period.storeId);
+  if (!slots.length) throw new HttpError(400, "店舗の曜日・時間帯別の必要人数を設定してください");
+  await serializeOn(db, `shift-publish:${actor.companyId}`);
+  const members = await db.employeeStore.findMany({
+    where: { companyId: actor.companyId, storeId: period.storeId, employee: { status: "active" } }, select: { employeeId: true },
+  });
+  const preferences = await db.shiftPreference.findMany({
+    where: {
+      companyId: actor.companyId, periodId: period.id, date, kind: "standby", draftSuppressed: false,
+      employeeId: { in: members.map((m) => m.employeeId) },
+    },
+    orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+  });
+  const sameDay = { startAt: { lt: instant(1440) }, endAt: { gt: instant(0) } };
+  const nearby = await db.shiftAssignment.findMany({ where: { companyId: actor.companyId, storeId: period.storeId, ...sameDay } });
+  const busy = await db.shiftAssignment.findMany({
+    where: { companyId: actor.companyId, employeeId: { in: preferences.map((p) => p.employeeId) }, ...sameDay },
+    select: { employeeId: true, startAt: true, endAt: true },
+  });
+  const hours = preferenceHoursFromStore(period.store);
+  let available = preferences.flatMap(({ employeeId, startTime, endTime }) => {
+    if (!startTime || !endTime || preferenceHoursError(hours, startTime, endTime)) return [];
+    if (nearby.some((a) => a.employeeId === employeeId && a.date === date)) return [];
+    const times = shiftInstants(date, startTime, endTime);
+    let windows = [{ start: minute(times.startAt), end: minute(times.endAt) }];
+    for (const shift of busy.filter((a) => a.employeeId === employeeId)) {
+      const start = minute(shift.startAt);
+      const end = minute(shift.endAt);
+      windows = windows.flatMap((w) => end <= w.start || start >= w.end ? [w] : [
+        { start: w.start, end: Math.min(w.end, start) }, { start: Math.max(w.start, end), end: w.end },
+      ].filter((piece) => piece.end > piece.start));
+    }
+    if (hours?.mode === "fixed") windows = windows.filter((w) => w.start === minute(times.startAt) && w.end === minute(times.endAt));
+    return [{ employeeId, windows }];
+  });
+
+  const added: CoverageAssignment[] = [];
+  const day = () => coverageByDay({ ...period, startDate: date, endDate: date }, slots, nearby, added).days[0];
+  while (available.length) {
+    const blocks: { start: number; end: number }[] = [];
+    for (const gap of day().gaps) {
+      const last = blocks.at(-1);
+      if (last?.end === gap.start) last.end = gap.end;
+      else blocks.push({ start: gap.start, end: gap.end });
+    }
+    const options = available.flatMap(({ employeeId, windows }) => windows.flatMap((window) => blocks.map((gap) => {
+      const start = Math.max(gap.start, window.start);
+      const end = Math.min(gap.end, window.end, start + 360);
+      return { employeeId, start, end, unchanged: start === window.start && end === window.end };
+    }))).filter((choice) => choice.end - choice.start >= 30 && (hours?.mode !== "fixed" || choice.unchanged));
+    options.sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start);
+    const choice = options[0];
+    if (!choice) break;
+    const shift = await db.shiftAssignment.create({ data: {
+      companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: choice.employeeId,
+      date, startAt: instant(choice.start), endAt: instant(choice.end), plannedBreakMinutes: 0, fromPreference: true,
+    } });
+    added.push(shift);
+    await db.shiftChangeLog.create({ data: {
+      companyId: actor.companyId, periodId: period.id, actorId: actor.userId, employeeId: shift.employeeId, date,
+      action: "create", afterJson: JSON.stringify(snapshotOf(shift)), version: period.publishedVersion, reason: "不足枠への自動割当",
+    } });
+    available = available.filter((p) => p.employeeId !== shift.employeeId);
+  }
+  await auditLog(db, actor, "shift_staffing_filled", "ShiftPeriod", period.id, `date=${date},count=${added.length}`);
+  return { created: added.length, remaining: day().gaps };
+}
+
+async function copyPreviousWeekImpl(db: Db, actor: Actor, input: { periodId: string; date: string }) {
+  const period = await managerPeriod(db, actor, input.periodId, true);
+  if (period.status === "published") throw new HttpError(409, "公開済みのため前週のシフトをコピーできません");
+  if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
+    throw new HttpError(400, "期間外の日付です");
+  }
+  const weekStart = addDays(input.date, -weekdayOf(input.date));
+  const start = weekStart > period.startDate ? weekStart : period.startDate;
+  const weekEnd = addDays(weekStart, 6);
+  const end = weekEnd < period.endDate ? weekEnd : period.endDate;
+  const identity = (employeeId: string, date: string) => JSON.stringify([employeeId, date]);
+
+  const existing = await db.shiftAssignment.findMany({
+    where: { periodId: period.id, date: { gte: start, lte: end } }, select: { employeeId: true, date: true },
+  });
+  const blocked = await db.shiftPreference.findMany({
+    where: { periodId: period.id, date: { gte: start, lte: end }, OR: [{ kind: { in: ["off", "standby"] } }, { draftSuppressed: true }] },
+    select: { employeeId: true, date: true },
+  });
+  const unavailable = new Set([...existing, ...blocked].map((entry) => identity(entry.employeeId, entry.date)));
+  const members = new Set((await db.employeeStore.findMany({
+    where: { storeId: period.storeId, companyId: actor.companyId }, select: { employeeId: true },
+  })).map((m) => m.employeeId));
+  const source = await db.shiftAssignment.findMany({
+    where: { storeId: period.storeId, companyId: actor.companyId, date: { gte: addDays(start, -7), lte: addDays(end, -7) } },
+    orderBy: [{ period: { startDate: "desc" } }, { id: "asc" }],
+  });
+  const weekMillis = 7 * 24 * 60 * 60 * 1000;
+  const rows = [];
+  const copied = new Set<string>();
+  for (const shift of source) {
+    const date = addDays(shift.date, 7);
+    const key = identity(shift.employeeId, date);
+    if (!members.has(shift.employeeId) || unavailable.has(key)) continue;
+    const slotKey = JSON.stringify([key, shift.slot]);
+    if (copied.has(slotKey)) continue;
+    copied.add(slotKey);
+    rows.push({
+      companyId: actor.companyId, storeId: period.storeId, periodId: period.id,
+      employeeId: shift.employeeId, date, slot: shift.slot,
+      startAt: new Date(shift.startAt.getTime() + weekMillis), endAt: new Date(shift.endAt.getTime() + weekMillis),
+      plannedBreakMinutes: shift.plannedBreakMinutes, plannedBreakStartTime: shift.plannedBreakStartTime, position: shift.position,
+    });
+  }
+  if (rows.length) await db.shiftAssignment.createMany({ data: rows });
+  await auditLog(db, actor, "shift_week_copied", "ShiftPeriod", period.id, `count=${rows.length}`);
+  return { created: rows.length };
+}
+
 async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string }) {
-  const period = await managerPeriod(db, actor, input.periodId);
+  const period = await managerPeriod(db, actor, input.periodId, true);
   const version = await atomic(db, async (t) => {
+    const assignments = await t.shiftAssignment.findMany({
+      where: { companyId: actor.companyId, periodId: period.id }, select: { id: true, employeeId: true, startAt: true, endAt: true },
+    });
+    await assertNoPublishedStoreConflict(t, actor, period.storeId, assignments);
     const v = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
       data: { companyId: actor.companyId, periodId: period.id, actorId: actor.userId, action: "publish", version: v },
@@ -463,6 +798,151 @@ async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string
     await userIdsOfStoreMembers(db, actor.companyId, period.storeId)
   );
   return { version };
+}
+
+async function assertCoverMember(db: Db, actor: Actor, storeId: string, employeeId: string) {
+  const member = await db.employeeStore.findFirst({
+    where: { companyId: actor.companyId, storeId, employeeId, employee: { status: "active" } }, select: { id: true },
+  });
+  if (!member) throw new HttpError(403, "この店舗の代打を操作する権限がありません");
+}
+
+async function listMyCoverImpl(db: Db, actor: Actor, now = new Date()) {
+  const employeeId = requireEmployeeId(actor);
+  const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
+  const shifts = await db.shiftAssignment.findMany({
+    where: { companyId: actor.companyId, employeeId, storeId: { in: storeIds }, startAt: { gt: now }, period: { status: "published" } },
+    orderBy: { startAt: "asc" }, take: 60,
+    select: { id: true, date: true, startAt: true, endAt: true, store: { select: { name: true } } },
+  });
+  const requests = await db.shiftCoverRequest.findMany({
+    where: {
+      companyId: actor.companyId,
+      OR: [{ requesterId: employeeId }, { volunteerId: employeeId }, { storeId: { in: storeIds }, status: "open", startAt: { gt: now } }],
+    },
+    orderBy: [{ startAt: "desc" }, { createdAt: "desc" }], take: 100,
+    select: { id: true, assignmentId: true, requesterId: true, volunteerId: true, status: true, date: true,
+      startAt: true, endAt: true, store: { select: { name: true } } },
+  });
+  const active = new Set(requests.filter((r) => r.status === "open" || r.status === "pending").map((r) => r.assignmentId));
+  return {
+    shifts: shifts.filter((s) => !active.has(s.id)).map(({ store, ...shift }) => ({ ...shift, storeName: store.name })),
+    requests: requests.map(({ requesterId, volunteerId, store, ...request }) => ({
+      ...request, own: requesterId === employeeId, volunteered: volunteerId === employeeId,
+      actionable: request.startAt > now, storeName: store.name,
+    })),
+  };
+}
+
+async function createCoverImpl(db: Db, actor: Actor, input: { assignmentId: string }, now = new Date()) {
+  const employeeId = requireEmployeeId(actor);
+  const where = { id: input.assignmentId, companyId: actor.companyId, employeeId, period: { status: "published" } };
+  const found = await db.shiftAssignment.findFirst({ where });
+  if (!found) throw new HttpError(404, "自分の公開済み勤務を選んでください");
+  await assertCoverMember(db, actor, found.storeId, employeeId);
+  await lockShiftPeriod(db, actor.companyId, found.periodId);
+  const shift = await db.shiftAssignment.findFirst({ where });
+  if (!shift || shift.startAt <= now) throw new HttpError(409, "勤務開始前のシフトを選んでください");
+  const existing = await db.shiftCoverRequest.findFirst({
+    where: { companyId: actor.companyId, assignmentId: shift.id, status: { in: ["open", "pending"] } }, select: { id: true },
+  });
+  if (existing) return existing;
+  const request = await db.shiftCoverRequest.create({ data: {
+    companyId: actor.companyId, periodId: shift.periodId, storeId: shift.storeId,
+    assignmentId: shift.id, requesterId: employeeId, date: shift.date, startAt: shift.startAt,
+    endAt: shift.endAt, assignmentUpdatedAt: shift.updatedAt,
+  }, select: { id: true } });
+  await auditLog(db, actor, "shift_cover_requested", "ShiftCoverRequest", request.id);
+  return request;
+}
+
+async function loadCoverAssignment(db: Db, actor: Actor, request: {
+  assignmentId: string; periodId: string; requesterId: string; assignmentUpdatedAt: Date; startAt: Date;
+}, now: Date) {
+  const shift = await db.shiftAssignment.findFirst({ where: {
+    id: request.assignmentId, companyId: actor.companyId, periodId: request.periodId, employeeId: request.requesterId,
+    updatedAt: request.assignmentUpdatedAt, period: { status: "published" },
+  } });
+  if (!shift || shift.startAt <= now) throw new HttpError(409, "元の勤務が変更されたか、勤務時刻を過ぎています");
+  return shift;
+}
+
+async function assertCoverAvailable(db: Db, actor: Actor, employeeId: string, shift: { startAt: Date; endAt: Date }) {
+  const overlap = await db.shiftAssignment.findFirst({ where: {
+    companyId: actor.companyId, employeeId, period: { status: "published" },
+    startAt: { lt: shift.endAt }, endAt: { gt: shift.startAt },
+  }, select: { id: true } });
+  if (overlap) throw new HttpError(409, "引き受けるスタッフの確定シフトと時間が重なっています");
+}
+
+async function actOnCoverImpl(db: Db, actor: Actor, input: { id: string; action: "volunteer" | "cancel" | "withdraw" }, now = new Date()) {
+  const employeeId = requireEmployeeId(actor);
+  const request = await db.shiftCoverRequest.findFirst({ where: { id: input.id, companyId: actor.companyId } });
+  if (!request) throw new HttpError(404, "代打申請が見つかりません");
+  if (input.action === "volunteer") {
+    await assertCoverMember(db, actor, request.storeId, employeeId);
+    if (request.requesterId === employeeId) throw new HttpError(400, "自分の代打募集は引き受けられません");
+    await loadCoverAssignment(db, actor, request, now);
+    await assertCoverAvailable(db, actor, employeeId, request);
+  } else if (input.action === "cancel" ? request.requesterId !== employeeId : request.volunteerId !== employeeId) {
+    throw new HttpError(404, "代打申請が見つかりません");
+  }
+  const changes = input.action === "volunteer" ? { status: "pending", volunteerId: employeeId }
+    : input.action === "withdraw" ? { status: "open", volunteerId: null } : { status: "canceled" };
+  const expected = input.action === "volunteer" ? ["open"] : input.action === "withdraw" ? ["pending"] : ["open", "pending"];
+  const result = await db.shiftCoverRequest.updateMany({
+    where: { id: request.id, companyId: actor.companyId, status: { in: expected }, volunteerId: request.volunteerId }, data: changes,
+  });
+  if (!result.count) throw new HttpError(409, "代打申請の状態が変わりました。画面を読み直してください");
+  await auditLog(db, actor, `shift_cover_${input.action}`, "ShiftCoverRequest", request.id);
+  return { status: changes.status };
+}
+
+async function listManagerCoverImpl(db: Db, actor: Actor, storeId: string) {
+  assertStoreManager(actor, storeId);
+  const requests = await db.shiftCoverRequest.findMany({
+    where: { companyId: actor.companyId, storeId }, orderBy: [{ createdAt: "desc" }], take: 60,
+    include: { requester: { select: { name: true } }, volunteer: { select: { name: true } } },
+  });
+  return requests.map((r) => ({
+    id: r.id, date: r.date, startAt: r.startAt, endAt: r.endAt, status: r.status,
+    requester: r.requester.name, volunteer: r.volunteer?.name ?? null,
+  }));
+}
+
+async function decideCoverImpl(db: Db, actor: Actor, input: { id: string; approved: boolean }, now = new Date()) {
+  const request = await db.shiftCoverRequest.findFirst({ where: { id: input.id, companyId: actor.companyId } });
+  if (!request) throw new HttpError(404, "代打申請が見つかりません");
+  const period = await managerPeriod(db, actor, request.periodId, true);
+  if (period.storeId !== request.storeId || !request.volunteerId) throw new HttpError(409, "引き受けたスタッフがいません");
+  const volunteerId = request.volunteerId;
+  const status = input.approved ? "approved" : "rejected";
+  const won = await db.shiftCoverRequest.updateMany({
+    where: { id: request.id, companyId: actor.companyId, status: "pending", volunteerId }, data: { status },
+  });
+  if (!won.count) throw new HttpError(409, "代打申請の状態が変わりました。画面を読み直してください");
+  if (input.approved) {
+    const shift = await loadCoverAssignment(db, actor, request, now);
+    await assertCoverMember(db, actor, shift.storeId, volunteerId);
+    await serializeOn(db, `shift-publish:${actor.companyId}`);
+    await assertCoverAvailable(db, actor, volunteerId, shift);
+    const rows = await db.shiftAssignment.findMany({
+      where: { periodId: shift.periodId, employeeId: volunteerId, date: shift.date }, select: { slot: true },
+    });
+    const slot = Array.from({ length: 24 }, (_, i) => i + 1).find((index) => !rows.some((row) => row.slot === index));
+    if (!slot) throw new HttpError(409, "引き受けるスタッフの勤務枠が上限に達しています");
+    const saved = await db.shiftAssignment.update({ where: { id: shift.id }, data: { employeeId: volunteerId, slot, fromPreference: false } });
+    const version = await publishSnapshot(db, actor.companyId, period.id, actor.userId);
+    await db.shiftChangeLog.create({ data: {
+      companyId: actor.companyId, periodId: period.id, actorId: actor.userId, employeeId: volunteerId, date: shift.date,
+      action: "update", beforeJson: JSON.stringify(snapshotOf(shift)), afterJson: JSON.stringify(snapshotOf(saved)),
+      version, reason: "代打を承認",
+    } });
+    await notify(db, msg.shiftChanged({ storeName: period.store.name, date: shift.date }),
+      `shift_cover:${request.id}:approved`, await userIdsOfEmployees(db, actor.companyId, [shift.employeeId, volunteerId]));
+  }
+  await auditLog(db, actor, `shift_cover_${status}`, "ShiftCoverRequest", request.id);
+  return { status };
 }
 
 /** 提出締切の設定・変更・解除(店長・担当店舗)。締切の時刻が変わると、締切前/締切後の通知は新しい時刻で改めて対象になる(一意キーに時刻を含む) */
@@ -506,6 +986,10 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
     name: s.name,
     requiredHeadcount: s.requiredHeadcount,
     preferenceHours: preferenceHoursFromStore(s),
+    patterns: readShiftPatterns(s.shiftPatterns),
+    positionStaffing: readPositionStaffing(s.positionStaffing),
+    planningHourlyRate: s.planningHourlyRate,
+    planningDailyBudget: s.planningDailyBudget,
     staffingSlotCount: slotCounts.get(s.id) ?? 0,
     periods: periods
       .filter((p) => p.storeId === s.id)
@@ -529,6 +1013,14 @@ async function setPreferenceHoursImpl(db: Db, actor: Actor, input: { storeId: st
   return { hours };
 }
 
+export const reflectExistingPreferences = scoped(reflectExistingPreferencesImpl);
+export const fillStaffingGaps = scoped(fillStaffingGapsImpl);
+export const listMyCover = scoped(listMyCoverImpl);
+export const createCover = scoped(createCoverImpl);
+export const actOnCover = scoped(actOnCoverImpl);
+export const listManagerCover = scoped(listManagerCoverImpl);
+export const decideCover = scoped(decideCoverImpl);
+export const copyPreviousWeek = scoped(copyPreviousWeekImpl);
 export const setPreferenceHours = scoped(setPreferenceHoursImpl);
 export const createPeriod = scoped(createPeriodImpl);
 export const listMyPeriods = scoped(listMyPeriodsImpl);

@@ -9,11 +9,11 @@
  *  - 終了時刻が開始時刻より前なら、日またぎ(翌日の終了)として扱う。同じ時刻は無効。
  */
 
-export type PrefKind = "work" | "off";
+export type PrefKind = "work" | "standby" | "off";
 export type PrefEntry = { kind: PrefKind; startTime: string; endTime: string };
 export type SavedPref = { date: string; kind: string; startTime: string | null; endTime: string | null };
 export type DayStatus = "submitted" | "editing" | "empty";
-export type SubmitItem = { date: string; kind: "off" } | { date: string; kind: "work"; startTime: string; endTime: string };
+export type SubmitItem = { date: string; kind: "off" } | { date: string; kind: "work" | "standby"; startTime: string; endTime: string };
 
 export const DEFAULT_START = "10:00";
 export const DEFAULT_END = "18:00";
@@ -145,7 +145,7 @@ export function splitEditCount(edits: Record<string, PrefEntry>, block: Block): 
 export function savedMap(prefs: SavedPref[]): Record<string, PrefEntry> {
   const out: Record<string, PrefEntry> = {};
   for (const p of prefs) {
-    if (p.kind === "work") out[p.date] = { kind: "work", startTime: p.startTime ?? DEFAULT_START, endTime: p.endTime ?? DEFAULT_END };
+    if (p.kind === "work" || p.kind === "standby") out[p.date] = { kind: p.kind, startTime: p.startTime ?? DEFAULT_START, endTime: p.endTime ?? DEFAULT_END };
     else if (p.kind === "off") out[p.date] = { kind: "off", startTime: DEFAULT_START, endTime: DEFAULT_END };
   }
   return out;
@@ -179,7 +179,7 @@ export function pruneEdits(saved: Record<string, PrefEntry>, edits: Record<strin
 }
 
 export function crossesMidnight(e: PrefEntry): boolean {
-  return e.kind === "work" && isTime(e.startTime) && isTime(e.endTime) && e.endTime < e.startTime;
+  return e.kind !== "off" && isTime(e.startTime) && isTime(e.endTime) && e.endTime < e.startTime;
 }
 
 /** 入力の誤り(なければ null)。勤務希望は開始・終了が必要で、同じ時刻は不可。終了が開始より前なら翌日の終了として許可 */
@@ -195,7 +195,7 @@ const shortTime = (t: string) => `${Number(t.slice(0, 2))}:${t.slice(3, 5)}`;
 export function entryLabel(e: PrefEntry | undefined): string {
   if (!e) return "未入力";
   if (e.kind === "off") return "休み希望";
-  return `勤務希望 ${e.startTime}〜${crossesMidnight(e) ? "翌" + shortTime(e.endTime) : e.endTime}`;
+  return `${e.kind === "standby" ? "応援可能" : "勤務希望"} ${e.startTime}〜${crossesMidnight(e) ? "翌" + shortTime(e.endTime) : e.endTime}`;
 }
 
 /** 提出する内容(期間内の、保存済みと違う日だけ。日付順)と、最初の入力誤り */
@@ -215,7 +215,7 @@ export function buildSubmit(
       invalid ??= { date, message: msg };
       continue;
     }
-    items.push(e.kind === "work" ? { date, kind: "work", startTime: e.startTime, endTime: e.endTime } : { date, kind: "off" });
+    items.push(e.kind === "off" ? { date, kind: "off" } : { date, kind: e.kind, startTime: e.startTime, endTime: e.endTime });
   }
   return { items, invalid };
 }
@@ -226,7 +226,7 @@ export function clearSubmitted(edits: Record<string, PrefEntry>, items: SubmitIt
   for (const it of items) {
     const cur = out[it.date];
     if (!cur) continue;
-    const sent: PrefEntry = it.kind === "work" ? { kind: "work", startTime: it.startTime, endTime: it.endTime } : { kind: "off", startTime: DEFAULT_START, endTime: DEFAULT_END };
+    const sent: PrefEntry = it.kind === "off" ? { kind: "off", startTime: DEFAULT_START, endTime: DEFAULT_END } : { kind: it.kind, startTime: it.startTime, endTime: it.endTime };
     if (sameEntry(cur, sent)) delete out[it.date];
   }
   return out;

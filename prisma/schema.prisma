@@ -91,6 +91,8 @@ model User {
 }
 
 model Employee {
+  coverRequests       ShiftCoverRequest[] @relation("CoverRequester")
+  coverVolunteers     ShiftCoverRequest[] @relation("CoverVolunteer")
   id                 String    @id @default(cuid())
   name               String
   nameNormalized     String // 照合用に正規化した氏名
@@ -170,6 +172,7 @@ model EmployeePrivateProfile {
 }
 
 model Store {
+  coverRequests ShiftCoverRequest[]
   id                String   @id @default(cuid())
   companyId         String
   company           Company  @relation(fields: [companyId], references: [id])
@@ -180,6 +183,10 @@ model Store {
   preferenceHoursMode     String? // null=制限なし、within=範囲内、fixed=開始と終了を固定
   preferenceHoursOpen     String?
   preferenceHoursClose    String?
+  shiftPatterns           Json @default("[]")
+  positionStaffing        Json @default("[]")
+  planningHourlyRate      Int?
+  planningDailyBudget      Int?
   createdAt         DateTime @default(now())
 
   staffingRequirements StoreStaffingRequirement[]
@@ -273,6 +280,7 @@ model FixedShift {
 }
 
 model ShiftPeriod {
+  coverRequests ShiftCoverRequest[]
   id               String   @id @default(cuid())
   companyId        String
   storeId          String
@@ -310,6 +318,7 @@ model ShiftPreference {
   startTime  String?
   endTime    String?
   note       String?
+  draftSuppressed Boolean @default(false)
   updatedAt  DateTime    @updatedAt
 
   @@unique([periodId, employeeId, date])
@@ -329,17 +338,44 @@ model ShiftAssignment {
   employeeId String
   employee   Employee    @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
   date       String
+  slot       Int @default(1)
   startAt    DateTime
   endAt      DateTime
   plannedBreakMinutes   Int?
   plannedBreakStartTime String?
+  fromPreference Boolean @default(false)
+  position   String?
   updatedAt  DateTime    @updatedAt
 
-  @@unique([periodId, employeeId, date])
+  @@unique([periodId, employeeId, date, slot], map: "shift_assignments_period_employee_date_slot_key")
   @@index([companyId, periodId])
   @@index([companyId, employeeId, date])
   @@index([companyId, storeId, date])
   @@map("shift_assignments")
+  @@schema("public")
+}
+
+model ShiftCoverRequest {
+  id                  String @id @default(cuid())
+  companyId           String
+  periodId            String
+  storeId             String
+  assignmentId        String
+  requesterId         String
+  volunteerId         String?
+  status              String @default("open")
+  date                String
+  startAt             DateTime
+  endAt               DateTime
+  assignmentUpdatedAt DateTime
+  createdAt           DateTime @default(now())
+  period              ShiftPeriod @relation(fields: [periodId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: Restrict, map: "shift_cover_requests_period_fkey")
+  store               Store @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: Restrict, map: "shift_cover_requests_store_fkey")
+  requester           Employee @relation("CoverRequester", fields: [requesterId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: Restrict, map: "shift_cover_requests_requester_fkey")
+  volunteer           Employee? @relation("CoverVolunteer", fields: [volunteerId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: Restrict, map: "shift_cover_requests_volunteer_fkey")
+
+  @@index([companyId, storeId, status], map: "shift_cover_requests_company_store_status_idx")
+  @@map("shift_cover_requests")
   @@schema("public")
 }
 
@@ -461,6 +497,8 @@ model AttendanceCorrection {
   proposedClockIn      DateTime?
   proposedClockOut     DateTime?
   proposedBreakMinutes Int?
+  shiftSlotId          String?
+  slotEdits            Json?
   status               String    @default("pending") // pending | approved | rejected
   decidedById          String? // app_guard トリガーが同じ法人か検査する
   decidedAt            DateTime?
@@ -508,6 +546,7 @@ model AttendanceRecord {
   breakMinutes Int             @default(0)
   // 休憩の時間帯 [[開始ISO,終了ISO],...]。null=時間帯が不明(分数だけの修正など)。深夜時間の算出に使う
   breaksJson   String?
+  offDutyJson  String?
   source       String          @default("punch") // punch | correction
   createdAt    DateTime        @default(now())
 

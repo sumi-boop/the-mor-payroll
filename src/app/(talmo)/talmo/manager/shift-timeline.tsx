@@ -5,7 +5,7 @@ import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DAY_MINUTES, fromMinutes, minutesRangeLabel } from "@/lib/talmo/staffing";
 import { parseJst, shiftInstants } from "@/lib/talmo/time";
-import { plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
+import { sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { dayLabel, minutesLabel } from "../kit";
 import type { BoardDay, BoardView } from "./shift-views";
 import type { ShiftTarget } from "./shift-editor";
@@ -13,7 +13,8 @@ import { DraggableShift, timelineTime } from "./draggable-shift";
 
 export type TimelineRow = {
   member: BoardView["members"][number];
-  shift?: BoardView["assignments"][number];
+  shifts: BoardView["assignments"];
+  conflicting: boolean;
   preference?: BoardView["preferences"][number];
 };
 
@@ -31,18 +32,20 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
   const [fullDay, setFullDay] = useState(false);
   const midnight = parseJst(date, "00:00").getTime();
   const minutes = (iso: string | Date) => (new Date(iso).getTime() - midnight) / MINUTE_MS;
-  const entries = rows.map(({ member, shift, preference }) => {
-    const proposed = drag?.employeeId === member.employeeId && drag.date === date ? drag.proposedTimes : undefined;
-    const interval = proposed ? shiftInstants(date, proposed.startTime, proposed.endTime) : shift;
-    const scheduled = interval && { start: minutes(interval.startAt), end: minutes(interval.endAt) };
+  const entries = rows.map(({ member, shifts, preference, conflicting }) => {
+    const scheduled = shifts.map((shift) => {
+      const proposed = drag?.employeeId === member.employeeId && drag.date === date && shift.slot === (drag.slot ?? 1) ? drag.proposedTimes : undefined;
+      const interval = proposed ? shiftInstants(date, proposed.startTime, proposed.endTime) : shift;
+      return { shift, range: { start: minutes(interval.startAt), end: minutes(interval.endAt) } };
+    });
     const wish = preference?.kind === "work" && preference.startTime && preference.endTime
       ? shiftInstants(date, preference.startTime, preference.endTime) : null;
-    return { member, shift, preference, scheduled, wish };
+    return { member, shift: shifts[0], preference, conflicting, scheduled, wish };
   });
   const intervals = [
     ...(day?.segments ?? []),
     ...entries.flatMap(({ scheduled, wish }) => [
-      ...(scheduled ? [scheduled] : []),
+      ...scheduled.map(({ range }) => range),
       ...(wish ? [{ start: minutes(wish.startAt), end: minutes(wish.endAt) }] : []),
     ]),
   ];
@@ -107,37 +110,46 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
             </div>
           )}
           <ul className="divide-y divide-talmo-divider">
-            {entries.map(({ member, shift, preference, scheduled, wish }) => {
-              const work = shift ? plannedWork(new Date(shift.startAt), new Date(shift.endAt), shift) : null;
-              const shortage = shift && work ? Math.max(0, statutoryBreakMinutes(work.workMinutes) - (shift.plannedBreakMinutes ?? 0)) : 0;
+            {entries.map(({ member, shift, preference, conflicting, scheduled, wish }) => {
+              const planned = sumPlannedShifts(scheduled.map(({ shift: row }) => ({
+                ...row, startAt: new Date(row.startAt), endAt: new Date(row.endAt),
+              })));
+              const plannedBreak = scheduled.reduce((sum, { shift: row }) => sum + (row.plannedBreakMinutes ?? 0), 0);
+              const shortage = planned.unspecified ? 0 : Math.max(0, statutoryBreakMinutes(planned.minutes) - plannedBreak);
               return (
                 <li key={member.employeeId} className="grid min-h-[4.5rem] grid-cols-[11rem_minmax(0,1fr)]">
                   <div className="sticky left-0 z-10 flex min-w-0 flex-col justify-center bg-card px-3 py-2">
                     <p className="break-words text-sm font-semibold">{member.name}{member.kind === "support" && <span className="ml-1 text-xs font-normal text-muted-foreground">応援</span>}</p>
-                    {shift && <p className="text-xs text-muted-foreground">{work ? `予定実働 ${minutesLabel(work.workMinutes)}` : "休憩未設定"}</p>}
+                    {conflicting && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
+                    {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
+                    {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+                    {shift && <p className="text-xs text-muted-foreground">{planned.unspecified ? "休憩未設定" : `予定実働 ${minutesLabel(planned.minutes)}`}</p>}
                     {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
+                    {preference?.kind === "standby" && <p className="text-xs text-muted-foreground">応援可能 {preference.startTime}〜{preference.endTime}</p>}
                     {preference?.kind === "off" && <p className="text-xs text-muted-foreground">休み希望</p>}
+                    {scheduled.length > 0 && <button type="button" disabled={drag !== null} className="mt-1 self-start text-xs text-primary hover:underline" onClick={() => onEdit({ employeeId: member.employeeId, date, addSlot: true })}>勤務枠を追加</button>}
                     {wish && <p className="text-xs text-muted-foreground">希望 {timelineTime(minutes(wish.startAt))}〜{timelineTime(minutes(wish.endAt))}</p>}
                   </div>
                   <div className="relative" style={lineStyle}>
-                    {scheduled ? (
-                      <DraggableShift
-                        range={scheduled}
+                    {scheduled.length ? scheduled.map(({ shift: row, range }) => (
+                      <DraggableShift key={row.id}
+                        range={range}
                         disabled={drag !== null}
                         axis={{ start, end }}
                         label={`${member.name} ${dayLabel(date)}の勤務を編集`}
                         onEdit={(times, mode) => onEdit({
                           employeeId: member.employeeId,
                           date,
+                          slot: row.slot,
                           proposedTimes: times && {
                             startTime: fromMinutes(times.start),
                             endTime: fromMinutes(times.end),
-                            breakOffsetMinutes: mode === "move" ? times.start - scheduled.start : 0,
+                            breakOffsetMinutes: mode === "move" ? times.start - range.start : 0,
                             source: "drag",
                           },
                         })}
                       />
-                    ) : (
+                    )) : (
                       <button type="button" aria-label={`${member.name} ${dayLabel(date)}の勤務を追加`}
                         onClick={(e) => pickTime(e, member.employeeId)}
                         style={position(start, DAY_MINUTES)}
@@ -162,7 +174,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
                         <span aria-hidden="true" className="block h-4 w-full rounded-sm border border-dashed border-primary bg-talmo-leaf/35 hover:bg-talmo-leaf" />
                       </button>
                     ))}
-                    {!scheduled && (
+                    {scheduled.length === 0 && (
                       <Button type="button" size="sm" variant="outline" className="absolute top-2.5 left-2 min-h-9 bg-card"
                         aria-label={`${member.name} ${dayLabel(date)}の勤務を追加`} data-testid="shift-add"
                         onClick={() => onEdit({ employeeId: member.employeeId, date })}>

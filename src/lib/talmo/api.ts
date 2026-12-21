@@ -6,6 +6,9 @@ import { z } from "zod";
 import { type Actor, type Db, HttpError, requireRole, type TalmoRole } from "./authz";
 import { withTenant } from "./tenantContext";
 import * as shift from "./services/shift";
+import * as shiftPlanning from "./services/shiftPlanning";
+import { positionRowsSchema } from "./shiftPositions";
+import { shiftPatternsSchema } from "./shiftPatterns";
 import * as staffing from "./services/staffing";
 import * as visibility from "./services/shiftVisibility";
 import * as punch from "./services/punch";
@@ -113,10 +116,13 @@ export const ROUTES: Record<string, Route> = {
     ["employee", "manager"],
     z.object({
       periodId: id,
-      items: z.array(z.object({ date, kind: z.enum(["work", "off"]), startTime: time.nullish(), endTime: time.nullish(), note: z.string().max(100).nullish() })).min(1).max(31),
+      items: z.array(z.object({ date, kind: z.enum(["work", "standby", "off"]), startTime: time.nullish(), endTime: time.nullish(), note: z.string().max(100).nullish() })).min(1).max(31),
     }),
     ({ db, actor }, input) => shift.submitPreferences(db, actor, input)
   ),
+  "GET employee/shift-cover": route(["employee", "manager"], null, ({ db, actor }) => shift.listMyCover(db, actor)),
+  "POST employee/shift-cover": route(["employee", "manager"], z.object({ assignmentId: id }), ({ db, actor }, input) => shift.createCover(db, actor, input)),
+  "POST employee/shift-cover/action": route(["employee", "manager"], z.object({ id, action: z.enum(["volunteer", "cancel", "withdraw"]) }), ({ db, actor }, input) => shift.actOnCover(db, actor, input)),
   "GET employee/shifts": route(["employee", "manager"], null, ({ db, actor, query }) =>
     shift.getMyShifts(db, actor, { from: query.get("from") ?? "0000-01-01", to: query.get("to") ?? "9999-12-31" })
   ),
@@ -149,6 +155,19 @@ export const ROUTES: Record<string, Route> = {
   "GET employee/current-wage": stepUpIfRestored(route(["employee", "manager"], null, ({ db, actor }) => att.getMyCurrentWage(db, actor))),
   "GET employee/pay-preview": stepUpIfRestored(sensitive(["employee", "manager"], null, 30, ({ db, actor }) => pay.getMyPayPreview(db, actor))),
   "GET employee/corrections": route(["employee", "manager"], null, ({ db, actor }) => att.listMyCorrections(db, actor)),
+  "GET employee/correction-slots": route(["employee", "manager"], null, ({ db, actor, query }) =>
+    att.getMyCorrectionSlots(db, actor, { storeId: query.get("storeId") ?? "", workDate: query.get("workDate") ?? "" })),
+  "POST employee/correction-slots": route(
+    ["employee", "manager"],
+    z.object({
+      storeId: id, workDate: date, shiftSlotId: id, reason: text,
+      edits: z.array(z.object({
+        type: z.enum(["clock_in", "break_start", "break_end", "clock_out"]),
+        occurredAt: z.string().length(16), replaces: z.string().min(1).max(128).nullish(),
+      })).min(1).max(8),
+    }),
+    ({ db, actor }, input) => att.submitSlotCorrection(db, actor, input),
+  ),
   "POST employee/corrections": route(
     ["employee", "manager"],
     z.object({ storeId: id, workDate: date, reason: text, clockIn: z.string().max(16).nullish(), clockOut: z.string().max(16).nullish(), breakMinutes: z.number().int().nullish() }),
@@ -163,11 +182,26 @@ export const ROUTES: Record<string, Route> = {
 
   // ---- 店長 ----
   "GET manager/stores": route(["manager"], null, ({ db, actor }) => shift.listManagerStores(db, actor)),
+  "GET manager/shift-cover": route(["manager"], null, ({ db, actor, query }) => shift.listManagerCover(db, actor, query.get("storeId") ?? "")),
+  "POST manager/shift-cover": route(["manager"], z.object({ id, approved: z.boolean() }), ({ db, actor }, input) => shift.decideCover(db, actor, input)),
   "POST manager/preference-hours": route(
     ["manager"],
     z.object({ storeId: id, hours: z.object({ mode: z.enum(["within", "fixed"]), open: time, close: time }).nullable() }),
     ({ db, actor }, input) => shift.setPreferenceHours(db, actor, input)
   ),
+  "POST manager/shift-planning": route(
+    ["manager"],
+    z.object({ storeId: id, patterns: shiftPatternsSchema, hourlyRate: z.number().int().min(0).max(100000).nullable(), dailyBudget: z.number().int().min(0).max(100000000).nullable() }),
+    ({ db, actor }, input) => shiftPlanning.savePlanningSettings(db, actor, input)
+  ),
+  "POST manager/position-staffing": route(
+    ["manager"],
+    z.object({ storeId: id, rows: positionRowsSchema }),
+    ({ db, actor }, input) => shiftPlanning.savePositionStaffing(db, actor, input)
+  ),
+  "POST manager/reflect-preferences": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.reflectExistingPreferences(db, actor, input)),
+  "POST manager/fill-staffing-gaps": route(["manager"], z.object({ periodId: id, date }), ({ db, actor }, input) => shift.fillStaffingGaps(db, actor, input)),
+  "POST manager/copy-previous-week": route(["manager"], z.object({ periodId: id, date }), ({ db, actor }, input) => shift.copyPreviousWeek(db, actor, input)),
   "POST manager/periods": route(
     ["manager"],
     z.object({ storeId: id, startDate: date, endDate: date, submitDeadline: datetime.nullish() }),
@@ -178,13 +212,13 @@ export const ROUTES: Record<string, Route> = {
   "POST manager/assignments": route(
     ["manager"],
     z.object({
-      periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional(),
+      periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional(), position: z.string().trim().min(1).max(24).nullable().optional(),
       plannedBreakMinutes: z.number().int().min(0).max(1439).nullish(),
-      plannedBreakStartTime: time.nullish(),
+      plannedBreakStartTime: time.nullish(), slot: z.number().int().min(1).max(24).optional(), addSlot: z.boolean().optional(),
     }),
     ({ db, actor }, input) => shift.saveAssignment(db, actor, input)
   ),
-  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
+  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional(), slot: z.number().int().min(1).max(24).optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
   "POST manager/apply-fixed": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.applyFixedShifts(db, actor, input)),
   "POST manager/publish": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.publishPeriod(db, actor, input)),
   "GET manager/changes": route(["manager"], null, ({ db, actor, query }) => shift.listChangeLogs(db, actor, query.get("periodId") ?? "")),

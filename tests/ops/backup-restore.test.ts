@@ -12,6 +12,7 @@ import { pipeline } from "node:stream/promises";
 import { Client } from "pg";
 import { DecryptStream, EncryptStream, BackupCryptoError, parseMasterKey, manifestMac, verifyManifestMac } from "../../scripts/lib/backup-crypto";
 import { listExpired, preflight, runBackup } from "../../scripts/lib/backup";
+import { repoMigrations } from "../../scripts/lib/managed-db";
 import { assertRehearsalTarget, cleanupTempDb, runRehearsal } from "../../scripts/lib/restore-rehearsal";
 import { resetDb, testPrisma as admin, disconnectAll } from "../testDb";
 import { seedDemo, seedDemoBankProfiles } from "@/lib/talmo/demoData";
@@ -136,7 +137,8 @@ describe("バックアップ → 復元リハーサル(実DB)", () => {
     for (const n of names) expect(bytes.includes(Buffer.from(n))).toBe(false);
     const mf = JSON.parse(fs.readFileSync(`${file}.manifest.json`, "utf8"));
     expect(mf.encrypted.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
-    expect(mf.schema.lastMigration).toBe("20261219000100_planned_shift_breaks");
+    const migrations = repoMigrations().map(({ name }) => name);
+    expect(mf.schema).toEqual({ migrations, lastMigration: migrations.at(-1) });
     expect(Object.keys(mf.perCompany).length).toBe(2);
     expect(JSON.stringify(mf)).not.toContain(KEY);
     expect(JSON.stringify(mf)).not.toContain("試験");

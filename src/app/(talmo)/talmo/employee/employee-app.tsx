@@ -7,13 +7,14 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { Banknote, Bell, CalendarDays, CalendarPlus, ChevronLeft, ChevronRight, ClipboardPenLine, Ellipsis, House, QrCode, ShieldCheck, UserRound } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { LogoutButton } from "@/app/(app)/logout-button";
 import { PrivateProfilePanel } from "./private-profile-panel";
+import { EmployeeCoverPanel } from "../cover-panel";
+import { CorrectionPanel } from "./correction-panel";
 import { ShiftCalendar } from "./shift-calendar";
 import { EmployeeHome, useApi } from "./employee-home";
 import { PreferencePanel } from "./preference-panel";
-import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, selectCls, tabTriggerClass, textareaCls, todayJst, useAction, yen } from "../kit";
+import { Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, hhmm, tabTriggerClass, useAction, yen } from "../kit";
 
 type PunchStateRes = {
   state: "off" | "working" | "break";
@@ -22,7 +23,6 @@ type PunchStateRes = {
   stores: { id: string; name: string; kind: string }[];
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
-type Correction = { id: string; workDate: string; reason: string; status: string; decisionNote: string | null };
 type Payslip = { id: string; targetMonth: string; version: number; payDate: string; totalPayment: number; totalDeduction: number; netPayment: number };
 
 const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "休憩開始", break_end: "休憩終了", clock_out: "退勤" };
@@ -112,7 +112,7 @@ export function EmployeeApp() {
     home: <EmployeeHome go={go} />,
     punch: <PunchPanel go={go} />,
     prefs: <PreferencePanel />,
-    shifts: <ShiftCalendar />,
+    shifts: <><EmployeeCoverPanel /><ShiftCalendar /></>,
     fix: <CorrectionPanel />,
     slips: <PayslipPanel />,
     private: <PrivateProfilePanel />,
@@ -290,82 +290,6 @@ function PunchPanel({ go }: { go: (tab: string) => void }) {
         </div>
       )}
     </Section>
-  );
-}
-
-function CorrectionPanel() {
-  const [stores, setStores] = useState<PunchStateRes["stores"]>([]);
-  const [list, setList] = useState<Correction[]>([]);
-  const [f, setF] = useState({ storeId: "", workDate: todayJst(), clockIn: "", clockOut: "", breakMinutes: "", reason: "" });
-  const act = useAction();
-  const load = useCallback(async () => {
-    const [s, c] = await Promise.all([api<PunchStateRes>("employee/punch"), api<Correction[]>("employee/corrections")]);
-    if (s.ok) {
-      setStores(s.data.stores);
-      setF((cur) => ({ ...cur, storeId: cur.storeId || s.data.stores[0]?.id || "" }));
-    }
-    if (c.ok) setList(c.data);
-  }, []);
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
-  }, [load]);
-  const set = (patch: Partial<typeof f>) => {
-    setF((cur) => ({ ...cur, ...patch }));
-    act.markUnsaved();
-  };
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    const r = await act.run(
-      () => api("employee/corrections", { method: "POST", body: { storeId: f.storeId, workDate: f.workDate, reason: f.reason, clockIn: f.clockIn || null, clockOut: f.clockOut || null, breakMinutes: f.breakMinutes === "" ? null : Number(f.breakMinutes) } }),
-      "申請しました(確認待ち)"
-    );
-    if (r.ok) {
-      setF((cur) => ({ ...cur, reason: "", clockIn: "", clockOut: "", breakMinutes: "" }));
-      await load();
-    }
-  }
-  return (
-    <>
-      <Section title="打刻の修正申請">
-        <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
-          <Field label="店舗" htmlFor="fix-store">
-            <select id="fix-store" className={selectCls} value={f.storeId} onChange={(e) => set({ storeId: e.target.value })}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </Field>
-          <Field label="対象日(出勤した日)" htmlFor="fix-date"><Input id="fix-date" type="date" value={f.workDate} onChange={(e) => set({ workDate: e.target.value })} required /></Field>
-          <Field label="正しい出勤日時" htmlFor="fix-in"><Input id="fix-in" type="datetime-local" value={f.clockIn} onChange={(e) => set({ clockIn: e.target.value })} /></Field>
-          <Field label="正しい退勤日時(日またぎは翌日の日付)" htmlFor="fix-out"><Input id="fix-out" type="datetime-local" value={f.clockOut} onChange={(e) => set({ clockOut: e.target.value })} /></Field>
-          <Field label="休憩(分)" htmlFor="fix-break"><Input id="fix-break" type="number" min={0} max={480} inputMode="numeric" value={f.breakMinutes} onChange={(e) => set({ breakMinutes: e.target.value })} /></Field>
-          <Field label="理由(必須)" htmlFor="fix-reason" className="sm:col-span-2">
-            <textarea id="fix-reason" className={textareaCls} maxLength={200} required value={f.reason} onChange={(e) => set({ reason: e.target.value })} />
-          </Field>
-          <div className="sm:col-span-2">
-            <Button type="submit" className="h-12 w-full sm:w-auto" disabled={act.phase === "saving"}>申請する</Button>
-            <StatusLine phase={act.phase} message={act.message} />
-          </div>
-        </form>
-      </Section>
-      <Section title="申請履歴">
-        {list.length === 0 ? <p className="text-sm text-muted-foreground">申請はありません</p> : (
-          <ul className="flex flex-col gap-2">
-            {list.map((c) => (
-              <li key={c.id} className="rounded-md border border-border p-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">{dayLabel(c.workDate)}</span>
-                  <StateBadge kind={c.status === "approved" ? "ok" : c.status === "rejected" ? "error" : "warn"}>
-                    {c.status === "approved" ? "承認" : c.status === "rejected" ? "却下" : "確認待ち"}
-                  </StateBadge>
-                </div>
-                <p className="mt-1 break-words text-muted-foreground">理由: {c.reason}</p>
-                {c.decisionNote && <p className="mt-1 break-words">店長コメント: {c.decisionNote}</p>}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Section>
-    </>
   );
 }
 

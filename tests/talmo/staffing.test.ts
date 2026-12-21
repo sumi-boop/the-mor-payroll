@@ -3,11 +3,13 @@
  * 法人A: 本店(店長 mgr1)・駅前店(店長 mgr2)・給与担当 payA / 法人B: A店(店長 mgrB)・給与担当 payB。
  */
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
-import { db, freshWorld, type World, admin, disconnectAll } from "./fixture";
+import { db, freshWorld, type World, admin, disconnectAll, workShift } from "./fixture";
 import { rawClient } from "../testDb";
 import { HttpError } from "@/lib/talmo/authz";
 import { dispatch } from "@/lib/talmo/api";
 import * as shift from "@/lib/talmo/services/shift";
+import * as shiftPlanning from "@/lib/talmo/services/shiftPlanning";
+import * as attendance from "@/lib/talmo/services/attendance";
 import * as staffing from "@/lib/talmo/services/staffing";
 import { parseJst } from "@/lib/talmo/time";
 
@@ -264,6 +266,66 @@ describe("シフト画面の不足判定(月間・週間・日別の元になる
     for (const d of ["2026-12-08", "2026-12-09", "2026-12-13"]) expect(day(b, d)).toMatchObject({ required: 0, shortage: 0, gaps: [] });
   });
 
+  it("時刻が分かる予定休憩だけを勤務区間から外す", async () => {
+    await staffing.saveStaffing(db, w.mgr1, { storeId: w.d.store1.id, slots: [slot(MON, "18:00", "21:00", 2)] });
+    const p = await period();
+    await shift.saveAssignment(db, w.mgr1, {
+      periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "16:00", endTime: "22:00",
+      plannedBreakMinutes: 60, plannedBreakStartTime: "18:00",
+    });
+    await shift.saveAssignment(db, w.mgr1, {
+      periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-07", startTime: "17:00", endTime: "22:00", plannedBreakMinutes: 30,
+    });
+    const d = day(await shift.getStoreBoard(db, w.mgr1, p.id), "2026-12-07");
+    expect(d).toMatchObject({ unplacedBreaks: 1, assigned: 1, shortage: 1 });
+    expect(d.gaps).toEqual([{ start: 18 * 60, end: 19 * 60, required: 2, assigned: 1, shortage: 1 }]);
+  });
+
+  it("前日からのシフトの、日付をまたいだ休憩を配置から外す", async () => {
+    await staffing.saveStaffing(db, w.mgr1, { storeId: w.d.store1.id, slots: [slot(2, "00:00", "03:00", 1)] });
+    const p = await period();
+    await shift.saveAssignment(db, w.mgr1, {
+      periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "22:00", endTime: "04:00",
+      plannedBreakMinutes: 60, plannedBreakStartTime: "00:30",
+    });
+    const d = day(await shift.getStoreBoard(db, w.mgr1, p.id), "2026-12-08");
+    expect(d.gaps).toEqual([{ start: 30, end: 90, required: 1, assigned: 0, shortage: 1 }]);
+  });
+
+  it("前週をコピーして、休憩と持ち場を引き継ぐ。休み希望は上書きせず、予算は休憩を引いて試算する", async () => {
+    const storeId = w.d.store1.id;
+    const first = "2026-12-07";
+    const next = "2026-12-14";
+    await shiftPlanning.savePositionStaffing(db, w.mgr1, {
+      storeId, rows: [{ name: "厨房", ...slot(MON, "11:00", "14:00", 1) }],
+    });
+    await shiftPlanning.savePlanningSettings(db, w.mgr1, {
+      storeId, hourlyRate: 1500, dailyBudget: 5500,
+      patterns: [{ name: "昼番", startTime: "10:00", endTime: "15:00", breakMinutes: 60, breakStartTime: "12:00" }],
+    });
+    const previous = await period();
+    const current = await shift.createPeriod(db, w.mgr1, { storeId, startDate: next, endDate: next });
+    await shift.saveAssignment(db, w.mgr1, {
+      periodId: previous.id, employeeId: w.d.emp1.id, date: first, startTime: "10:00", endTime: "15:00",
+      position: "厨房", plannedBreakMinutes: 60, plannedBreakStartTime: "12:00",
+    });
+    await assign(previous.id, w.d.emp2.id, first, "11:00", "13:00");
+    await shift.submitPreferences(db, w.emp2, { periodId: current.id, items: [{ date: next, kind: "off" }] });
+    expect(await shift.copyPreviousWeek(db, w.mgr1, { periodId: current.id, date: next })).toEqual({ created: 1 });
+    expect(await shift.copyPreviousWeek(db, w.mgr1, { periodId: current.id, date: next })).toEqual({ created: 0 });
+    const board = await shift.getStoreBoard(db, w.mgr1, current.id);
+    expect(board.assignments).toEqual([expect.objectContaining({
+      employeeId: w.d.emp1.id, date: next, position: "厨房", plannedBreakMinutes: 60, plannedBreakStartTime: "12:00",
+    })]);
+    expect(board.positionsByDay[0].days[0].gaps).toEqual([
+      { start: 720, end: 780, required: 1, assigned: 0, shortage: 1 },
+    ]);
+    expect(board.planningCost).toEqual({
+      hourlyRate: 1500, dailyBudget: 5500,
+      days: [{ date: next, minutes: 240, amount: 6000, unknownBreaks: 0 }],
+    });
+  });
+
   it("曜日ごとに別の設定が当たる(同じ週の月曜と土曜で必要人数が違う)", async () => {
     await staffing.saveStaffing(db, w.mgr1, { storeId: w.d.store1.id, slots: [slot(MON, "09:00", "18:00", 1), slot(6, "10:00", "20:00", 3)] });
     const p = await period();
@@ -351,5 +413,123 @@ describe("店舗ごとの勤務希望時間", () => {
     expect((await status(shift.submitPreferences(db, w.emp3, request(second.id, "08:00", "22:00")))).status).toBe(400);
     expect((await shift.submitPreferences(db, w.emp1, request(first.id, "08:00", "22:00"))).saved).toBe(1);
     expect((await shift.submitPreferences(db, w.emp3, request(second.id, "11:00", "20:00"))).saved).toBe(1);
+  });
+});
+
+describe("勤務希望の自動反映", () => {
+  it("不足枠には応援可能な人だけを、必要な時間内で下書きに割り当てる", async () => {
+    const date = "2026-12-07";
+    const storeId = w.d.store1.id;
+    const period = await shift.createPeriod(db, w.mgr1, { storeId, startDate: date, endDate: date });
+    await staffing.saveStaffing(db, w.mgr1, { storeId, slots: [slot(MON, "12:00", "15:00", 1)] });
+    await shift.submitPreferences(db, w.emp1, { periodId: period.id, items: [{ date, kind: "standby", startTime: "11:00", endTime: "16:00" }] });
+    await shift.submitPreferences(db, w.emp2, { periodId: period.id, items: [{ date, kind: "off" }] });
+    expect((await shift.getStoreBoard(db, w.mgr1, period.id)).assignments).toEqual([]);
+    await expect(shift.fillStaffingGaps(db, w.mgr2, { periodId: period.id, date })).rejects.toMatchObject({ status: 403 });
+    expect(await shift.fillStaffingGaps(db, w.mgr1, { periodId: period.id, date })).toEqual({ created: 1, remaining: [] });
+    expect(await shift.fillStaffingGaps(db, w.mgr1, { periodId: period.id, date })).toEqual({ created: 0, remaining: [] });
+    expect((await shift.getStoreBoard(db, w.mgr1, period.id)).assignments).toEqual([expect.objectContaining({
+      employeeId: w.d.emp1.id, startAt: parseJst(date, "12:00").toISOString(), endAt: parseJst(date, "15:00").toISOString(),
+    })]);
+    await shift.submitPreferences(db, w.emp1, { periodId: period.id, items: [{ date, kind: "off" }] });
+    expect((await shift.getStoreBoard(db, w.mgr1, period.id)).assignments).toEqual([]);
+  });
+
+  it("提出時に下書きを作り、再提出・休み希望を反映する。店長が編集・削除した枠は維持する", async () => {
+    const date = "2026-12-07";
+    const p = await shift.createPeriod(db, w.mgr1, { storeId: w.d.store1.id, startDate: date, endDate: date });
+    const work = (startTime: string, endTime: string) => shift.submitPreferences(db, w.emp1, { periodId: p.id, items: [{ date, kind: "work", startTime, endTime }] });
+    const off = () => shift.submitPreferences(db, w.emp1, { periodId: p.id, items: [{ date, kind: "off" }] });
+    const assignments = async () => (await shift.getStoreBoard(db, w.mgr1, p.id)).assignments;
+
+    await work("10:00", "18:00");
+    const [initial] = await assignments();
+    expect(initial).toMatchObject({ fromPreference: true, startAt: parseJst(date, "10:00").toISOString() });
+    await work("11:00", "19:00");
+    expect(await assignments()).toEqual([expect.objectContaining({ id: initial.id, startAt: parseJst(date, "11:00").toISOString() })]);
+    expect(await shift.getMyShifts(db, w.emp1, { from: date, to: date })).toEqual([]);
+    await off();
+    expect(await assignments()).toEqual([]);
+
+    await work("10:00", "18:00");
+    await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date, startTime: "12:00", endTime: "18:00" });
+    await off();
+    expect(await assignments()).toEqual([expect.objectContaining({ fromPreference: false, startAt: parseJst(date, "12:00").toISOString() })]);
+    await shift.deleteAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date });
+    await work("10:00", "18:00");
+    await shift.reflectExistingPreferences(db, w.mgr1, { periodId: p.id });
+    expect(await assignments()).toEqual([]);
+  });
+
+  it("他店舗と重複する下書きは警告し、両方を確定することはできない", async () => {
+    const date = "2026-12-07";
+    const first = await shift.createPeriod(db, w.mgr1, { storeId: w.d.store1.id, startDate: date, endDate: date });
+    const second = await shift.createPeriod(db, w.mgr2, { storeId: w.d.store2.id, startDate: date, endDate: date });
+    for (const p of [first, second]) {
+      await shift.submitPreferences(db, w.emp1, { periodId: p.id, items: [{ date, kind: "work", startTime: "10:00", endTime: "18:00" }] });
+    }
+    expect((await shift.getStoreBoard(db, w.mgr1, first.id)).conflicts).toHaveLength(1);
+    const results = await Promise.allSettled([
+      shift.publishPeriod(db, w.mgr1, { periodId: first.id }),
+      shift.publishPeriod(db, w.mgr2, { periodId: second.id }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((r) => r.status === "rejected");
+    expect(rejected).toMatchObject({ reason: { status: 409 } });
+    const other = results[0].status === "rejected" ? { period: first, manager: w.mgr1 } : { period: second, manager: w.mgr2 };
+    const otherInput = { periodId: other.period.id, employeeId: w.d.emp1.id, date };
+    await shift.saveAssignment(db, other.manager, { ...otherInput, startTime: "18:00", endTime: "22:00" });
+    await shift.publishPeriod(db, other.manager, { periodId: other.period.id });
+    await expect(shift.saveAssignment(db, other.manager, {
+      ...otherInput, startTime: "17:00", endTime: "22:00", reason: "時間変更",
+    })).rejects.toMatchObject({ status: 409 });
+  });
+});
+
+describe("同日の複数勤務と代打", () => {
+  const date = "2026-12-07";
+  const now = parseJst(date, "07:00");
+
+  it("同日に2枠を編集・公開でき、2組のQR打刻から勤務の間を除いて締める", async () => {
+    const storeId = w.d.store1.id;
+    const period = await shift.createPeriod(db, w.mgr1, { storeId, startDate: date, endDate: date });
+    const base = { periodId: period.id, employeeId: w.d.emp1.id, date, plannedBreakMinutes: 0 };
+    await shift.saveAssignment(db, w.mgr1, { ...base, startTime: "09:00", endTime: "12:00" });
+    await shift.saveAssignment(db, w.mgr1, { ...base, addSlot: true, startTime: "15:00", endTime: "18:00" });
+    await expect(shift.saveAssignment(db, w.mgr1, {
+      ...base, slot: 2, startTime: "11:00", endTime: "17:00",
+    })).rejects.toMatchObject({ status: 409 });
+    await shift.publishPeriod(db, w.mgr1, { periodId: period.id });
+    expect(await shift.getMyShifts(db, w.emp1, { from: date, to: date })).toHaveLength(2);
+    await workShift(w.emp1, storeId, date, "09:00", "12:00");
+    await expect(attendance.closeAttendance(db, w.mgr1, { storeId, periodStart: date, periodEnd: date })).rejects.toMatchObject({ status: 409 });
+    await workShift(w.emp1, storeId, date, "15:00", "18:00");
+    expect((await attendance.getAttendanceBoard(db, w.mgr1, { storeId, from: date, to: date })).rows[0]).toMatchObject({
+      plannedWorkMinutes: 360, workMinutes: 360, breakMinutes: 0, offDuty: [{ start: parseJst(date, "12:00").toISOString(), end: parseJst(date, "15:00").toISOString() }],
+    });
+    await attendance.closeAttendance(db, w.mgr1, { storeId, periodStart: date, periodEnd: date });
+    expect((await attendance.getAttendanceBoard(db, w.mgr1, { storeId, from: date, to: date })).rows[0]).toMatchObject({ closed: true, workMinutes: 360 });
+  });
+
+  it("所属外への募集の開示や承認を拒否し、店長承認後だけ担当を変更する", async () => {
+    const storeId = w.d.store1.id;
+    const period = await shift.createPeriod(db, w.mgr1, { storeId, startDate: date, endDate: date });
+    const assignment = await shift.saveAssignment(db, w.mgr1, {
+      periodId: period.id, employeeId: w.d.emp1.id, date, startTime: "15:00", endTime: "19:00",
+    });
+    await shift.publishPeriod(db, w.mgr1, { periodId: period.id });
+    const cover = await shift.createCover(db, w.emp1, { assignmentId: assignment.id }, now);
+    expect(await shift.createCover(db, w.emp1, { assignmentId: assignment.id }, now)).toEqual(cover);
+    expect((await shift.listMyCover(db, w.empB, now)).requests).toEqual([]);
+    expect((await shift.listMyCover(db, w.emp3, now)).requests).toEqual([]);
+    await expect(shift.actOnCover(db, w.emp3, { id: cover.id, action: "volunteer" }, now)).rejects.toMatchObject({ status: 403 });
+    await shift.actOnCover(db, w.emp2, { id: cover.id, action: "volunteer" }, now);
+    expect(await shift.getMyShifts(db, w.emp2, { from: date, to: date })).toEqual([]);
+    await expect(shift.decideCover(db, w.mgr2, { id: cover.id, approved: true }, now)).rejects.toMatchObject({ status: 403 });
+    expect(await shift.decideCover(db, w.mgr1, { id: cover.id, approved: true }, now)).toEqual({ status: "approved" });
+    expect(await shift.getMyShifts(db, w.emp1, { from: date, to: date })).toEqual([]);
+    expect(await shift.getMyShifts(db, w.emp2, { from: date, to: date })).toEqual([expect.objectContaining({
+      id: assignment.id, version: 2, startAt: parseJst(date, "15:00").toISOString(),
+    })]);
   });
 });

@@ -54,6 +54,17 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    await exec(adminUrl, sql("prisma/rollback/20261219000900_slot_punch_corrections.down.sql"));
+    const coverRollback = sql("prisma/rollback/20261219000800_shift_cover_requests.down.sql");
+    const coverExists = () => query(adminUrl, "SELECT to_regclass('public.shift_cover_requests') IS NOT NULL AS present");
+    expect((await coverExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, coverRollback);
+    expect((await coverExists())[0]).toEqual({ present: false });
+    await exec(adminUrl, sql("prisma/migrations/20261219000800_shift_cover_requests/migration.sql"));
+    expect((await coverExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, coverRollback);
+    await exec(adminUrl, sql("prisma/rollback/20261219000700_multiple_same_day_shifts.down.sql"));
+
     // 予定休憩と支給方法は既存の表への列追加だけ。ロールバックを繰り返しても安全。
     const plannedColumns = () => query(adminUrl, `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public'
       AND table_name IN ('shift_assignments', 'fixed_shifts', 'pay_terms')

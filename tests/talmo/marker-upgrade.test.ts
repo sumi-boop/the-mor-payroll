@@ -60,8 +60,18 @@ afterAll(() => {
 
 describe("前提", () => {
   it("新旧のmigrationが既定順で現れる(試験の前提)", () => {
-    expect(all.length).toBe(17);
-    expect(all.slice(-5)).toEqual(["20261217000850_invitation_employee_number_normalization", "20261217000900_dynamic_qr_punch", "20261217001000_trusted_devices", "20261217001100_own_password_reset_request", "20261219000100_planned_shift_breaks"]);
+    expect(all).toHaveLength(25);
+    expect(all.slice(-9)).toEqual([
+      "20261219000100_planned_shift_breaks",
+      "20261219000200_shift_submission_window",
+      "20261219000300_store_preference_hours",
+      "20261219000400_preference_drafts",
+      "20261219000500_shift_planning_tools",
+      "20261219000600_shift_positions",
+      "20261219000700_multiple_same_day_shifts",
+      "20261219000800_shift_cover_requests",
+      "20261219000900_slot_punch_corrections",
+    ]);
     expect(isStrictPrefix(OLD, all)).toBe(true);
   });
   it("厳密な先頭一致のみ候補(同一・空・順序違い・途中欠落・余分・非配列は不可)", () => {

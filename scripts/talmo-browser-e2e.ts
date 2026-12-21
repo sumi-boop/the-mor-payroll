@@ -106,7 +106,7 @@ window.__h = {
     el.dispatchEvent(new Event('change', { bubbles: true }));
   },
   section(title) { return [...document.querySelectorAll('section')].find(s => (s.querySelector('h2')?.textContent || '').startsWith(title)); },
-  btn(root, text) { return [...root.querySelectorAll('button,a,[role=tab]')].find(b => b.textContent.trim().includes(text) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'); },
+  btn(root, text) { return [...root.querySelectorAll('button,a,[role=tab]')].find(b => b.getClientRects().length && b.textContent.trim().includes(text) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'); },
 };`;
 async function nav(p: string) {
   await cdp.send("Page.navigate", { url: BASE + p });
@@ -141,7 +141,7 @@ async function managerTab(label: string) {
   await clickTestId("manager-menu-toggle");
   const list = `document.querySelector('[aria-label="管理メニュー"]')`;
   await waitFor(`${list} && !${list}.hidden`, "管理メニューが開く");
-  await clickText(label, list);
+  await ev(`[...${list}.querySelectorAll('[role=tab]')].find(tab => tab.textContent.trim() === ${q(label)}).click()`);
   await waitFor(`${list}.hidden && document.querySelector('[data-testid=manager-active-menu]').textContent.trim() === ${q(label)}`, "メニューが閉じて機能が切り替わる");
 }
 
@@ -495,7 +495,7 @@ async function main() {
   const dayCell = (date: string) => `document.querySelector('[data-date=${q(date)}]')`;
   const shiftEditor = "document.querySelector('[data-testid=shift-editor]')";
   const staffShiftAction = async (kind: "add" | "edit", name: string) => {
-    const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getClientRects().length && b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
+    const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getClientRects().length && !b.disabled && b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
     await waitFor(button, `${name}の勤務`);
     await ev(`(${button}).click()`);
     await waitFor(shiftEditor, "勤務の入力画面");
@@ -525,6 +525,7 @@ async function main() {
     await waitFor(dayCell(prefWork), "月間表示の日付");
     await ev(`${dayCell(prefWork)}.click()`);
     await waitFor(bodyHas("希望 10:00"), "従業員の希望");
+    await waitFor(bodyHas("希望から自動反映"), "希望提出時にできた下書き");
     const preferenceButton = `[...document.querySelectorAll('[data-testid=shift-apply-preference]')].find(b => b.getClientRects().length && !b.disabled)`;
     await waitFor(preferenceButton, "希望バーから下書きへ反映できる");
     const preferencePoint = await ev<{ x: number; y: number }>(`(() => {
@@ -651,6 +652,36 @@ async function main() {
     await waitFor(`document.querySelector('[data-testid="shift-week"]')?.innerText.includes('試験 一郎') && document.querySelector('[data-testid="shift-week"]')?.innerText.includes('09:30')`, "週間表示に出勤者と時間");
     await shot("manager-week");
     return "重複拒否→保存→月間・週間に不足";
+  });
+  await check("店長: 勤務パターン・日別予算・持ち場を設定し、シフト表で使用できる", async () => {
+    await managerTab("勤務パターン・予算");
+    await clickText("パターンを追加");
+    await setById("pattern-name-0", "昼番");
+    await setById("pattern-start-0", "10:00");
+    await setById("pattern-end-0", "16:00");
+    await setById("pattern-break-0", "45");
+    await setById("pattern-break-start-0", "12:00");
+    await setById("planning-rate", "1500");
+    await setById("planning-budget", "10000");
+    await clickText("保存する", "document.querySelector('#planning-rate').form");
+    await waitFor(bodyHas("勤務パターンと予算を保存しました"), "勤務パターンと予算");
+    await managerTab("持ち場別の必要人数");
+    await clickText("時間帯と持ち場を追加");
+    await setById("pos-name-0", "キッチン");
+    await setById("pos-day-0", String(new Date(`${jstToday}T00:00:00Z`).getUTCDay()));
+    await clickText("持ち場別の人数を保存");
+    await waitFor(bodyHas("持ち場別の必要人数を保存しました"), "持ち場別の必要人数");
+    await managerTab("シフト作成");
+    await waitFor(dayCell(jstToday), "月間表示の日付");
+    await ev(`${dayCell(jstToday)}.click()`);
+    await waitFor(`${bodyHas("持ち場別の配置")} && ${bodyHas("予算 10,000円")}`, "日別の配置と予算");
+    await staffShiftAction("edit", "試験 一郎");
+    await setById("sh-pattern", "昼番");
+    await waitFor("document.getElementById('sh-break-start')?.value === '12:00' && document.getElementById('sh-start')?.value === '10:00'", "パターンの時刻と休憩の反映");
+    await selectOptionText("sh-position", "キッチン");
+    await shot("manager-pattern-and-position");
+    await clickText("キャンセル", shiftEditor);
+    await waitFor(`!${shiftEditor}`, "編集をキャンセル");
   });
   // 4. 従業員: シフト確認・打刻・修正申請
   await login("emp-a1", "/talmo/employee");
@@ -1012,6 +1043,137 @@ async function main() {
     await nav("/talmo/employee");
     await waitFor("location.pathname === '/login' && document.getElementById('loginId')", "保持解除後のログイン画面");
     return "自動復旧で希望提出へ / 給与明細と振込先に追加認証 / ログアウト後は再ログイン";
+  });
+
+  await check("不足枠への自動割当・同日の2枠・代打の承認を画面で通す", async () => {
+    const date = addDays(lastDay, 1);
+    const storeWeekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+    await login("mgr-a1", "/talmo/manager");
+    await waitFor("document.getElementById('mgr-store')?.value", "担当店舗");
+    const storeId = await ev<string>("document.getElementById('mgr-store').value");
+    const requirements = await fetchJson("/api/talmo/staffing/requirements", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ storeId, slots: [{ weekday: storeWeekday, startTime: "12:00", endTime: "14:00", headcount: 1 }] }),
+    });
+    if (requirements.status !== 200) throw new Error("試験日の必要人数を保存できない");
+    await clickText("期間を追加");
+    await setById("np-start", date);
+    await setById("np-end", date);
+    await clickText("期間を作成");
+    await waitFor(bodyHas("期間を作成しました"), "追加のシフト期間");
+
+    await login("emp-a1", "/talmo/employee");
+    await nav("/talmo/employee?tab=prefs");
+    await waitFor(`document.querySelector('[data-pref-date=${q(date)}]')`, "応援可能を提出する日");
+    await ev(`document.querySelector('[data-pref-date=${q(date)}]').click()`);
+    await setById("pref-kind", "standby");
+    await setById("pref-start", "11:00");
+    await setById("pref-end", "16:00");
+    await clickText("提出する");
+    await waitFor(bodyHas("1日分を提出しました"), "応援可能の提出完了");
+
+    await login("mgr-a1", "/talmo/manager");
+    await selectOptionText("mgr-period", date);
+    await waitFor(dayCell(date), "シフト表の日付");
+    await ev(`${dayCell(date)}.click()`);
+    await ev(`[...document.querySelectorAll('summary')].find(s => s.textContent.trim() === '一括操作').click()`);
+    await clickText("選択日の不足枠を埋める");
+    await waitFor(bodyHas("1件を下書きに追加"), "不足枠の下書きが入る");
+    await clickText("勤務枠を追加");
+    await waitFor(shiftEditor, "2枠目の勤務編集");
+    await setById("sh-start", "17:00");
+    await setById("sh-end", "20:00");
+    await setById("sh-break", "0");
+    await clickText("下書きを保存", shiftEditor);
+    await savedShift("下書きを保存しました");
+    await clickText("公開する");
+    await clickText("公開して通知");
+    await waitFor(bodyHas("公開済み 第1版"), "2枠を公開");
+
+    await login("emp-a1", "/talmo/employee");
+    await empTab("シフト");
+    await clickText("代打を探す・引き受ける");
+    await selectOptionText("cover-shift", "17:00〜20:00");
+    await clickText("募集する");
+    await waitFor(bodyHas("代打の募集を始めました"), "代打を募集");
+    await login("emp-a2", "/talmo/employee");
+    await empTab("シフト");
+    await clickText("代打を探す・引き受ける");
+    await clickText("引き受ける", "document.querySelector('#employee-cover ul')");
+    await waitFor(bodyHas("店長の承認をお待ちください"), "引き受け成立");
+    await login("mgr-a1", "/talmo/manager");
+    await managerTab("代打の承認");
+    await clickText("承認して勤務を変更");
+    await waitFor(bodyHas("代打を承認し、勤務を更新しました"), "店長が承認");
+    await login("emp-a2", "/talmo/employee");
+    const list = await ev<{ startAt: string }[]>(`fetch('/api/talmo/employee/shifts?from=${date}&to=${date}').then(r=>r.json())`);
+    if (!Array.isArray(list) || list.length !== 1 || !list[0].startAt.includes("T08:00:00")) throw new Error("引き受けた勤務が反映されていない");
+    await empTab("シフト");
+    await clickText("代打を探す・引き受ける");
+    await waitFor(`document.querySelector('#employee-cover').innerText.includes('承認済み')`, "従業員に承認済みを表示");
+    await shot("employee-shift-cover-approved");
+  });
+
+  await check("2枠ある日の打刻漏れを従業員が申請し、店長が枠を確認して勤怠を締める", async () => {
+    const date = addDays(first, -1);
+    const from = addDays(date, -6);
+    const post = async (path: string, body: object) => {
+      const r = await fetchJson(`/api/talmo/${path}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (r.status !== 200) throw new Error(`${path} が ${r.status} でした`);
+      return r.body;
+    };
+    await login("mgr-a1", "/talmo/manager");
+    await waitFor("document.getElementById('mgr-store')?.value", "担当店舗");
+    const storeId = await ev<string>("document.getElementById('mgr-store').value");
+    const { companyId, employeeId } = (await adminDb!.query<{ companyId: string; employeeId: string }>(
+      'SELECT "companyId", "employeeId" FROM users WHERE "loginId" = $1', ["emp-a1"],
+    )).rows[0];
+    const { id: periodId } = await post("manager/periods", { storeId, startDate: from, endDate: date });
+    const assignment = { periodId, employeeId, date, plannedBreakMinutes: 0 };
+    await post("manager/assignments", { ...assignment, startTime: "09:00", endTime: "12:00" });
+    await post("manager/assignments", { ...assignment, addSlot: true, startTime: "17:00", endTime: "20:00" });
+    await post("manager/publish", { periodId });
+    const stageRecordedPunch = (type: string, time: string) => adminDb!.query(
+      `INSERT INTO time_events (id, "companyId", "employeeId", "storeId", type, "workDate", "occurredAt", "requestKey")
+       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz AT TIME ZONE 'UTC',$1)`,
+      [crypto.randomUUID(), companyId, employeeId, storeId, type, date, `${date}T${time}:00+09:00`],
+    );
+    await stageRecordedPunch("clock_in", "09:00");
+
+    await login("emp-a1", "/talmo/employee");
+    await empTab("修正申請");
+    await waitFor("document.getElementById('fix-store')?.value", "修正対象の店舗");
+    await setById("fix-store", storeId);
+    await setById("fix-date", date);
+    await selectOptionText("fix-slot", "09:00〜12:00");
+    await setById("slot-punch-time-0", `${date}T12:00`);
+    await setById("fix-reason", "1枠目の退勤を押し忘れた");
+    await clickText("申請する");
+    await waitFor(bodyHas("申請しました(確認待ち)"), "枠単位の申請完了");
+    await shot("employee-slot-correction");
+
+    await login("mgr-a1", "/talmo/manager");
+    await selectOptionText("mgr-period", `${from} 〜 ${date}`);
+    await managerTab("修正申請");
+    await waitFor(`${bodyHas("1枠目の退勤を押し忘れた")} && ${bodyHas("退勤 追加")}`, "対象勤務枠と追加打刻を確認");
+    await clickText("承認", "__h.section('打刻の確認・修正申請')");
+    await waitFor(bodyHas("承認しました"), "勤務枠の修正を承認");
+    await stageRecordedPunch("clock_in", "17:00");
+    await stageRecordedPunch("clock_out", "20:00");
+    await managerTab("勤怠締め");
+    await waitFor(bodyHas("締められます"), "打刻確認後は締められる");
+    await clickText("この期間の勤怠を締める");
+    await waitFor(bodyHas("勤怠を締めました"), "試験店舗の期間を締める");
+    const closed = await adminDb!.query<{ minutes: number; offDutyJson: string }>(
+      'SELECT EXTRACT(EPOCH FROM ("endAt" - "startAt"))::int / 60 AS minutes, "offDutyJson" FROM attendance_records WHERE "employeeId" = $1 AND "storeId" = $2 AND "workDate" = $3',
+      [employeeId, storeId, date],
+    );
+    if (closed.rows.length !== 1 || closed.rows[0].minutes !== 660 || !closed.rows[0].offDutyJson.includes("T03:00:00")) {
+      throw new Error("締め後の勤務記録に、勤務枠の間が正しく反映されていません");
+    }
+    await shot("manager-slot-correction-closed");
   });
 
   // 画面幅の最終確認(主要ページを開いて横スクロール判定)
