@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Section, StateBadge, StatusLine, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
 import { ManagementMenu } from "../management-menu";
+import { CommuteApprovals } from "../commute-panel";
 import { FLAG_LABELS } from "./flags";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
@@ -57,6 +58,7 @@ export function PayrollApp() {
       tabs={[
         { value: "rules", label: "計算ルール", content: <RulesPanel key={`r${month}`} month={month} /> },
         { value: "setup", label: "条件・控除", content: <SetupPanel key={`s${month}`} month={month} /> },
+        { value: "commute", label: "通勤手当申請", content: <CommuteApprovals /> },
         { value: "calc", label: "給与計算", content: <CalcPanel key={`c${month}`} month={month} /> },
         { value: "out", label: "出力", content: <OutputPanel key={`o${month}`} month={month} /> },
         { value: "staffing", label: "必要人数", content: <StaffingEditor /> },
@@ -248,7 +250,10 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
         {term.payType === "monthly" && (
           <Field label="固定残業代(円・法定時間外のみ)" htmlFor={`t-f-${e.employeeId}`}><Input id={`t-f-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.fixedOvertimeAmount} onChange={(ev) => { setTerm({ ...term, fixedOvertimeAmount: ev.target.value }); tAct.markUnsaved(); }} /></Field>
         )}
-        <Field label="通勤手当(円)" htmlFor={`t-c-${e.employeeId}`}><Input id={`t-c-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.commuteAllowance} onChange={(ev) => { setTerm({ ...term, commuteAllowance: ev.target.value }); tAct.markUnsaved(); }} /></Field>
+        <Field label="従来の通勤手当(円)" htmlFor={`t-c-${e.employeeId}`}>
+          <Input id={`t-c-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.commuteAllowance} onChange={(ev) => { setTerm({ ...term, commuteAllowance: ev.target.value }); tAct.markUnsaved(); }} />
+          <p className="text-xs text-muted-foreground">申請方式に切り替える場合は0円に設定してください。</p>
+        </Field>
         <Field label="支給見込みの表示" htmlFor={`t-method-${e.employeeId}`}>
           <select id={`t-method-${e.employeeId}`} className={selectCls} value={method ?? savedMethod} onChange={(ev) => { setMethod(ev.target.value); tAct.markUnsaved(); }}>
             <option value="">手取り見込み</option><option value="transfer">振込見込み</option><option value="cash">手渡し見込み</option>

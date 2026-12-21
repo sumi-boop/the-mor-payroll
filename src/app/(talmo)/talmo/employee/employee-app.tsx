@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { LogoutButton } from "@/app/(app)/logout-button";
 import { PrivateProfilePanel } from "./private-profile-panel";
 import { EmployeeCoverPanel } from "../cover-panel";
+import { MyCommutePanel } from "../commute-panel";
 import { CorrectionPanel } from "./correction-panel";
 import { ShiftCalendar } from "./shift-calendar";
 import { EmployeeHome, useApi } from "./employee-home";
@@ -29,19 +30,20 @@ const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "
 const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中" } as const;
 
 /** 画面の種類。home=既定。more=スマホの「その他」メニュー(PCでは使わない) */
-const TAB_KEYS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private", "more"];
+const TAB_KEYS = ["home", "punch", "prefs", "shifts", "fix", "slips", "commute", "private", "more"];
 /** スマホの「その他」の下に置く画面 */
 const MORE_ITEMS = [
   { value: "prefs", label: "希望提出", Icon: CalendarPlus },
   { value: "fix", label: "修正申請", Icon: ClipboardPenLine },
   { value: "slips", label: "給与明細", Icon: Banknote },
+  { value: "commute", label: "通勤手当", Icon: Banknote },
   { value: "private", label: "個人情報・振込口座", Icon: UserRound },
 ] as const;
 const TITLES: Record<string, string> = {
-  home: "ホーム", punch: "打刻", prefs: "希望提出", shifts: "シフト", fix: "修正申請", slips: "給与明細", private: "個人情報・振込口座", more: "その他",
+  home: "ホーム", punch: "打刻", prefs: "希望提出", shifts: "シフト", fix: "修正申請", slips: "給与明細", commute: "通勤手当", private: "個人情報・振込口座", more: "その他",
 };
 /** PCのタブの並び */
-const DESKTOP_TABS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private"];
+const DESKTOP_TABS = ["home", "punch", "prefs", "shifts", "fix", "slips", "commute", "private"];
 /** スマホの下部ナビ */
 const BOTTOM_NAV = [
   { value: "home", label: "ホーム", Icon: House },
@@ -116,6 +118,7 @@ export function EmployeeApp() {
     shifts: <><EmployeeCoverPanel /><ShiftCalendar /></>,
     fix: <CorrectionPanel />,
     slips: <PayslipPanel />,
+    commute: <MyCommutePanel />,
     private: <PrivateProfilePanel />,
     more: <MorePanel go={go} />,
   };

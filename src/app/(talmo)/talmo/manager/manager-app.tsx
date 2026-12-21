@@ -20,6 +20,7 @@ import { ManagerCoverPanel } from "../cover-panel";
 import { SlotPunchDetails } from "../slot-punch-details";
 import type { SlotEdit } from "@/lib/talmo/slotPunch";
 import { ManagementMenu } from "../management-menu";
+import { CommuteApprovals } from "../commute-panel";
 import { PositionStaffingEditor } from "./position-staffing-editor";
 import { ShiftPlanningSettings } from "./shift-planning-settings";
 import { PreferenceHoursEditor } from "./preference-hours-editor";
@@ -117,6 +118,7 @@ export function ManagerApp() {
         { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
         { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
         { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
+        { value: "commute", label: "通勤手当申請", content: <CommuteApprovals key={storeId} storeId={storeId} /> },
         { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
       ]}
     />

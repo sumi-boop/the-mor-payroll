@@ -37,6 +37,7 @@ import {
 } from "../payEngine";
 import { MONTH_RE, isValidDate, jstDateOf, monthRange, sumByDate, workBreakdown } from "../time";
 import { collectWork, parseBreaks, readWorkEvidence } from "./attendance";
+import { calculateCommute, loadApprovedCommutes, lockCommutePayroll, MAX_COMMUTE_ALLOWANCE } from "./commute";
 import { type PayPreview, previewWork } from "../payPreview";
 import { findEmployeePublishedShifts } from "./shift";
 import { maskDigitRuns } from "../privateProfile";
@@ -57,7 +58,9 @@ export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
   pay_rule_missing: { label: "給与計算ルール(週の起算日・法定休日)が未設定です。設定してから再計算してください", blocking: true },
   overtime_target_unset: { label: "固定残業代の対象となる、月次の法定時間外の実績額が未承認です", blocking: true },
   break_position_unknown: { label: "休憩の時間帯が不明のため、深夜時間は通常時間帯から先に休憩を差し引いて計算しました", blocking: false },
-  no_attendance: { label: "承認済みの勤怠がありません(0円)", blocking: false },
+  no_attendance: { label: "承認済みの勤怠がありません", blocking: false },
+  commute_allowance_conflict: { label: "承認済みの申請があります。給与条件の従来の通勤手当を0円にして再計算してください", blocking: true },
+  commute_amount_invalid: { label: "通勤手当の合計が大きすぎます。承認済みの運賃・定期代を確認してください", blocking: true },
 };
 
 export type Flag = { code: string; kinds?: string[] };
@@ -372,6 +375,7 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
   });
   // 振込先の原本は本人の暗号化口座(暗号文は給与担当の接続でだけ読める)。復号は支払いのある人だけ、下で行う
   const bankSources = await loadBankSources(db, companyId, ids);
+  const approvedCommutes = await loadApprovedCommutes(db, companyId, ids, last);
 
   const lines: LineDraft[] = [];
   for (const e of employees) {
@@ -394,7 +398,7 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
 
     const shifts = all.map((r) => {
       const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson), offDuty: parseBreaks(r.offDutyJson) ?? [] });
-      return { workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed };
+      return { storeId: r.storeId, workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed };
     });
     if (shifts.some((x) => x.assumed && x.workDate >= first)) flags.push({ code: "break_position_unknown" });
     const monthDays = sumByDate(shifts.filter((x) => x.workDate >= first));
@@ -449,6 +453,13 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
       payType = "hourly";
     }
     if (mine.length === 0 && payType === "hourly") flags.push({ code: "no_attendance" });
+    const routes = approvedCommutes.get(e.id);
+    if (termEnd && routes?.length) {
+      if (termEnd.commuteAllowance > 0) flags.push({ code: "commute_allowance_conflict" });
+      const total = calculateCommute(routes, shifts, first, last);
+      if (total > MAX_COMMUTE_ALLOWANCE) flags.push({ code: "commute_amount_invalid" });
+      commuteAllowance = total <= MAX_COMMUTE_ALLOWANCE ? total : 0;
+    }
 
     const totalPayment = baseSalary + overtimeAllowance + holidayAllowance + nightAllowance + fixedOvertimePay + commuteAllowance;
     const ded = resolveDeductions(e, e.deductionDecisions);
@@ -608,6 +619,7 @@ async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
  */
 async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
   requireRole(actor, "payroll");
+  await lockCommutePayroll(db, actor.companyId);
   // 同じ版の同時確定を直列化する(トランザクション終了までのロック)。ロック取得後に読み直すので、負けた側は「確定済み」を見て終わる
   await serializeOn(db, `payroll-finalize:${actor.companyId}:${input.runId}`);
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(input.runId);
@@ -718,7 +730,13 @@ async function employeePayPreview(db: Db, companyId: string, employeeId: string,
     days.push({ ...day, wage: term.hourlyWage });
   }
   const calculated = calcHourlyPay(days, rules);
-  const gross = calculated.baseSalary + calculated.overtimeAllowance + calculated.holidayAllowance + calculated.nightAllowance + lastTerm.commuteAllowance;
+  const routes = (await loadApprovedCommutes(db, companyId, [employeeId], last)).get(employeeId);
+  if (routes?.length && lastTerm.commuteAllowance > 0) return unavailable("通勤手当の設定を給与担当が確認中です。");
+  const commute = routes?.length ? calculateCommute(routes, evidence.work.filter((s) => s.confirmed).map((s) => ({
+    storeId: s.storeId, workDate: s.workDate, workMinutes: workBreakdown(s).workMinutes,
+  })), first, last) : lastTerm.commuteAllowance;
+  if (commute > MAX_COMMUTE_ALLOWANCE) return unavailable("通勤手当の金額を給与担当が確認中です。");
+  const gross = calculated.baseSalary + calculated.overtimeAllowance + calculated.holidayAllowance + calculated.nightAllowance + commute;
   const deductions = resolveDeductions(employee, employee.deductionDecisions);
   const deduction = Object.values(deductions.values).reduce((sum, amount) => sum + amount, 0);
   const net = deductions.unset.length === 0 && deduction <= gross ? calcNetPayment(gross, deduction) : null;

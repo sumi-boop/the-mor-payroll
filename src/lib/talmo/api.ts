@@ -19,6 +19,7 @@ import * as out from "./services/outputs";
 import * as profile from "./services/privateProfile";
 import * as accounts from "./services/accounts";
 import * as notif from "./services/notifications";
+import * as commute from "./services/commute";
 import { saveProfileInput } from "./privateProfile";
 import { checkRateLimit } from "./rateLimit";
 
@@ -111,6 +112,11 @@ export const ROUTES: Record<string, Route> = {
   }),
 
   // ---- 従業員 ----
+  "GET employee/commute": stepUpIfRestored(route(["employee", "manager"], null, ({ db, actor }) => commute.listMyCommutes(db, actor))),
+  "POST employee/commute": stepUpIfRestored(sensitive(["employee", "manager"], commute.commuteInput, 20, ({ db, actor }, input) => commute.requestCommute(db, actor, input))),
+  "POST employee/commute/cancel": stepUpIfRestored(route(["employee", "manager"], z.object({ id }), ({ db, actor }, input) => commute.cancelCommute(db, actor, input.id))),
+  "GET manager/commute": route(["manager", "payroll"], null, ({ db, actor, query }) => commute.listCommuteApprovals(db, actor, query.get("storeId"))),
+  "POST manager/commute": route(["manager", "payroll"], z.object({ id, approved: z.boolean() }), ({ db, actor }, input) => commute.decideCommute(db, actor, input)),
   "GET employee/periods": route(["employee", "manager"], null, ({ db, actor }) => shift.listMyPeriods(db, actor)),
   "POST employee/preferences": route(
     ["employee", "manager"],

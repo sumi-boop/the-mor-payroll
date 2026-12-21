@@ -82,6 +82,7 @@ model User {
   contact          UserContact?
   passwordResetTokens PasswordResetToken[]
   acceptedInvitations AccountInvitation[]
+  commuteDecisions CommuteRequest[]
 
   @@unique([id, companyId])
   @@unique([employeeId, companyId])
@@ -93,6 +94,7 @@ model User {
 model Employee {
   coverRequests       ShiftCoverRequest[] @relation("CoverRequester")
   coverVolunteers     ShiftCoverRequest[] @relation("CoverVolunteer")
+  commuteRequests    CommuteRequest[]
   id                 String    @id @default(cuid())
   name               String
   nameNormalized     String // 照合用に正規化した氏名
@@ -173,6 +175,7 @@ model EmployeePrivateProfile {
 
 model Store {
   coverRequests ShiftCoverRequest[]
+  commuteRequests CommuteRequest[]
   id                String   @id @default(cuid())
   companyId         String
   company           Company  @relation(fields: [companyId], references: [id])
@@ -257,6 +260,30 @@ model EmployeeStore {
   @@index([companyId, storeId])
   @@index([companyId, employeeId])
   @@map("employee_stores")
+  @@schema("public")
+}
+
+model CommuteRequest {
+  id            String   @id @default(cuid())
+  companyId     String
+  employeeId    String
+  employee      Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  storeId       String
+  store         Store    @relation(fields: [storeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  effectiveFrom String
+  mode          String
+  fromStation   String?
+  toStation     String?
+  amount        Int
+  status        String   @default("pending")
+  createdAt     DateTime @default(now())
+  decidedAt     DateTime?
+  decidedById   String?
+  decidedBy     User?    @relation(fields: [decidedById, companyId], references: [id, companyId], onUpdate: Restrict)
+
+  @@index([companyId, storeId, status], map: "commute_requests_company_store_status_idx")
+  @@index([companyId, employeeId, effectiveFrom], map: "commute_requests_company_employee_date_idx")
+  @@map("commute_requests")
   @@schema("public")
 }
 
