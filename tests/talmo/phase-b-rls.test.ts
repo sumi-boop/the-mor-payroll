@@ -158,7 +158,8 @@ describe("DBロールの分離(アプリ通常ロール / バッチ・移行ロ�
 describe("RLSの網羅(全テナント表・旧表)", () => {
   it("すべてのテーブルでRLSが有効で、ポリシーを持つ。テナント表は companyId が NOT NULL・空文字不可・変更不可で、先頭に companyId を持つ索引がある", async () => {
     const tables = await tenantTables();
-    expect(tables.length).toBe(42); // 代打申請を含む業務表と認証・課金関連表
+    expect(tables).toContain("commute_requests");
+    expect(tables.length).toBe(43);
     await withClient("admin", async (c) => {
       const all = await c.query(
         `SELECT n.nspname AS schema, c.relname AS name, c.relrowsecurity AS rls,
@@ -207,7 +208,8 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
            AND (SELECT count(*) FROM unnest(conkey) k JOIN pg_attribute a ON a.attrelid = conrelid AND a.attnum = k WHERE a.attname = 'companyId') = 1
            AND array_length(conkey, 1) = 2`
       );
-      expect(fk.rows.length).toBe(52); // 代打申請から期間・店舗・申請者・希望者への複合外部キーを含む
+      expect(fk.rows.filter((row) => row.child === "commute_requests")).toHaveLength(3);
+      expect(fk.rows.length).toBe(55);
       const trg = await c.query(`SELECT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'trg_same_company_refs'`);
       expect(trg.rows.map((r) => r.t).sort()).toEqual(
         ["account_invitations", "password_reset_tokens", "attendance_closes", "attendance_corrections", "audit_logs", "deduction_decisions", "holiday_dates", "monthly_overtime_inputs", "pay_rules", "payroll_outputs", "payroll_run_lines", "payroll_runs", "punch_display_sessions", "punch_reviews", "shift_change_logs", "shift_publications"].sort()

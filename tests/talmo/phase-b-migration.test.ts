@@ -54,6 +54,19 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    const commuteRollback = sql("prisma/rollback/20261221000100_commute_requests.down.sql");
+    const commuteGuardRollback = sql("prisma/rollback/20261221000200_commute_company_guard.down.sql");
+    const commuteExists = () => query(adminUrl, "SELECT to_regclass('public.commute_requests') IS NOT NULL AS present");
+    expect((await commuteExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, commuteGuardRollback);
+    await exec(adminUrl, commuteRollback);
+    expect((await commuteExists())[0]).toEqual({ present: false });
+    await exec(adminUrl, sql("prisma/migrations/20261221000100_commute_requests/migration.sql"));
+    await exec(adminUrl, sql("prisma/migrations/20261221000200_commute_company_guard/migration.sql"));
+    expect((await commuteExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, commuteGuardRollback);
+    await exec(adminUrl, commuteRollback);
+
     await exec(adminUrl, sql("prisma/rollback/20261219000900_slot_punch_corrections.down.sql"));
     const coverRollback = sql("prisma/rollback/20261219000800_shift_cover_requests.down.sql");
     const coverExists = () => query(adminUrl, "SELECT to_regclass('public.shift_cover_requests') IS NOT NULL AS present");
