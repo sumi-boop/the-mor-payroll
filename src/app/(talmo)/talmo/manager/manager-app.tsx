@@ -19,7 +19,7 @@ import { AccountsPanel } from "../accounts-panel";
 import { ManagerCoverPanel } from "../cover-panel";
 import { SlotPunchDetails } from "../slot-punch-details";
 import type { SlotEdit } from "@/lib/talmo/slotPunch";
-import { ManagerMenu } from "./manager-menu";
+import { ManagementMenu } from "../management-menu";
 import { PositionStaffingEditor } from "./position-staffing-editor";
 import { ShiftPlanningSettings } from "./shift-planning-settings";
 import { PreferenceHoursEditor } from "./preference-hours-editor";
@@ -77,48 +77,49 @@ export function ManagerApp() {
     </div>
   ) : <p className="text-sm">読み込み中…</p>;
   if (stores.length === 0) return <p className="text-sm text-muted-foreground">担当店舗がありません</p>;
+  const filters = (
+    <section aria-label="店舗とシフト期間">
+      <div className="grid items-end gap-3 sm:grid-cols-[minmax(9rem,1fr)_minmax(13rem,1.5fr)_auto]">
+        <Field label="店舗" htmlFor="mgr-store">
+          <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => { setStoreId(e.target.value); setPeriodId(""); setNewPeriod(false); setCreated(false); }}>
+            {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </Field>
+        <Field label="シフト期間" htmlFor="mgr-period">
+          <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => { setPeriodId(e.target.value); setCreated(false); }} disabled={!store?.periods.length}>
+            {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
+          </select>
+        </Field>
+        {period && <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={() => { setNewPeriod((open) => !open); setCreated(false); }}><Plus aria-hidden="true" />期間を追加</Button>}
+      </div>
+      {store && <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} />}
+      {period?.submitDeadline && <p className="mt-2 text-xs text-muted-foreground">希望提出の目安 {new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
+      {created && <p role="status" className="mt-2 text-sm text-primary">期間を作成しました</p>}
+      {(!period || newPeriod) && <NewPeriod key={storeId} storeId={storeId} onCreated={async (id) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); }} />}
+    </section>
+  );
   return (
-    <div className="flex flex-col gap-6">
-      <section aria-label="店舗とシフト期間">
-        <div className="grid items-end gap-3 sm:grid-cols-[minmax(9rem,1fr)_minmax(13rem,1.5fr)_auto]">
-          <Field label="店舗" htmlFor="mgr-store">
-            <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => { setStoreId(e.target.value); setPeriodId(""); setNewPeriod(false); setCreated(false); }}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </Field>
-          <Field label="シフト期間" htmlFor="mgr-period">
-            <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => { setPeriodId(e.target.value); setCreated(false); }} disabled={!store?.periods.length}>
-              {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
-            </select>
-          </Field>
-          {period && <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={() => { setNewPeriod((open) => !open); setCreated(false); }}><Plus aria-hidden="true" />期間を追加</Button>}
-        </div>
-        {store && <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} />}
-        {period?.submitDeadline && <p className="mt-2 text-xs text-muted-foreground">希望提出の目安 {new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
-        {created && <p role="status" className="mt-2 text-sm text-primary">期間を作成しました</p>}
-        {(!period || newPeriod) && <NewPeriod key={storeId} storeId={storeId} onCreated={async (id) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); }} />}
-      </section>
-      <ManagerMenu
-        key={period ? "with-period" : "no-period"}
-        tabs={[
-          ...(period
-            ? [
-                { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
-                { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
-                { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
-                { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
-                { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
-              ]
-            : []),
-          ...(store ? [{ value: "planning", label: "勤務パターン・予算", content: <ShiftPlanningSettings key={store.id} storeId={store.id} current={store} onSaved={loadStores} /> }] : []),
-          ...(store ? [{ value: "positions", label: "持ち場別の必要人数", content: <PositionStaffingEditor key={store.id} storeId={store.id} positions={store.positionStaffing} onSaved={loadStores} /> }] : []),
-          { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
-          { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
-          { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
-          { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
-        ]}
-      />
-    </div>
+    <ManagementMenu
+      key={period ? "with-period" : "no-period"}
+      filters={filters}
+      tabs={[
+        ...(period
+          ? [
+              { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
+              { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
+              { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
+              { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
+              { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
+            ]
+          : []),
+        ...(store ? [{ value: "planning", label: "勤務パターン・予算", content: <ShiftPlanningSettings key={store.id} storeId={store.id} current={store} onSaved={loadStores} /> }] : []),
+        ...(store ? [{ value: "positions", label: "持ち場別の必要人数", content: <PositionStaffingEditor key={store.id} storeId={store.id} positions={store.positionStaffing} onSaved={loadStores} /> }] : []),
+        { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
+        { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
+        { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
+        { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
+      ]}
+    />
   );
 }
 

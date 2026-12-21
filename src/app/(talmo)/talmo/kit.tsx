@@ -2,7 +2,6 @@
 
 /** TALMO画面の共通部品: API呼び出し、処理状態の文字表示、フォーム部品 */
 import { useCallback, useState } from "react";
-import * as Tabs from "@radix-ui/react-tabs";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
@@ -127,29 +126,6 @@ export function Section({ title, children, className }: { title: string; childre
 }
 
 export const tabTriggerClass = "min-h-11 shrink-0 border-b-2 border-transparent px-1.5 py-2 text-sm font-medium whitespace-nowrap hover:text-primary data-[state=active]:border-primary data-[state=active]:font-semibold data-[state=active]:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-
-export function TabShell({ tabs, defaultValue }: { tabs: { value: string; label: string; content: React.ReactNode }[]; defaultValue?: string }) {
-  return (
-    <Tabs.Root defaultValue={defaultValue ?? tabs[0].value} className="flex min-w-0 flex-col gap-5 sm:gap-6">
-      <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6">
-        {tabs.map((t) => (
-          <Tabs.Trigger
-            key={t.value}
-            value={t.value}
-            className={tabTriggerClass}
-          >
-            {t.label}
-          </Tabs.Trigger>
-        ))}
-      </Tabs.List>
-      {tabs.map((t) => (
-        <Tabs.Content key={t.value} value={t.value} className="flex flex-col gap-3 focus-visible:outline-none">
-          {t.content}
-        </Tabs.Content>
-      ))}
-    </Tabs.Root>
-  );
-}
 
 export function StateBadge({ kind, children }: { kind: "ok" | "warn" | "error" | "info" | "done"; children: React.ReactNode }) {
   const v = kind === "ok" ? "success" : kind === "warn" ? "warn" : kind === "error" ? "error" : kind === "done" ? "default" : "secondary";

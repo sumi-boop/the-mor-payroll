@@ -5,7 +5,8 @@ import { PayPreviewDetails } from "../pay-preview-details";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Field, Section, StateBadge, StatusLine, TabShell, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
+import { Field, Section, StateBadge, StatusLine, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
+import { ManagementMenu } from "../management-menu";
 import { FLAG_LABELS } from "./flags";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
@@ -47,25 +48,25 @@ function currentMonth() {
 export function PayrollApp() {
   const [month, setMonth] = useState(currentMonth());
   return (
-    <div className="flex flex-col gap-3">
-      <Section title="対象期間(給与月)">
-        <Field label="対象年月" htmlFor="pay-month"><Input id="pay-month" type="month" className="max-w-48" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} /></Field>
-      </Section>
-      <TabShell
-        tabs={[
-          { value: "rules", label: "計算ルール", content: <RulesPanel key={`r${month}`} month={month} /> },
-          { value: "setup", label: "条件・控除", content: <SetupPanel key={`s${month}`} month={month} /> },
-          { value: "calc", label: "給与計算", content: <CalcPanel key={`c${month}`} month={month} /> },
-          { value: "out", label: "出力", content: <OutputPanel key={`o${month}`} month={month} /> },
-          { value: "staffing", label: "必要人数", content: <StaffingEditor /> },
-          { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
-          { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
-          { value: "private", label: "個人情報(年末調整)", content: <PrivateProfilesPanel /> },
-          { value: "accounts", label: "アカウント招待", content: <AccountsPanel isPayroll /> },
-          { value: "notify", label: "通知", content: <NotificationAdminPanel /> },
-        ]}
-      />
-    </div>
+    <ManagementMenu
+      filters={
+        <Section title="対象期間(給与月)">
+          <Field label="対象年月" htmlFor="pay-month"><Input id="pay-month" type="month" className="max-w-48" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} /></Field>
+        </Section>
+      }
+      tabs={[
+        { value: "rules", label: "計算ルール", content: <RulesPanel key={`r${month}`} month={month} /> },
+        { value: "setup", label: "条件・控除", content: <SetupPanel key={`s${month}`} month={month} /> },
+        { value: "calc", label: "給与計算", content: <CalcPanel key={`c${month}`} month={month} /> },
+        { value: "out", label: "出力", content: <OutputPanel key={`o${month}`} month={month} /> },
+        { value: "staffing", label: "必要人数", content: <StaffingEditor /> },
+        { value: "visibility", label: "シフト公開範囲", content: <ShiftVisibilityPanel /> },
+        { value: "qr", label: "打刻QR表示", content: <PunchDisplayPanel /> },
+        { value: "private", label: "個人情報(年末調整)", content: <PrivateProfilesPanel /> },
+        { value: "accounts", label: "アカウント招待", content: <AccountsPanel isPayroll /> },
+        { value: "notify", label: "通知", content: <NotificationAdminPanel /> },
+      ]}
+    />
   );
 }
 

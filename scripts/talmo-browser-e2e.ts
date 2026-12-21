@@ -137,12 +137,20 @@ async function clickTestId(id: string) {
   await ev(`(()=>{const b=document.querySelector('[data-testid=${id}]'); b.scrollIntoView({block:'center'}); b.click(); return true;})()`);
   await sleep(250);
 }
-async function managerTab(label: string) {
-  await clickTestId("manager-menu-toggle");
+async function managementTab(label: string) {
   const list = `document.querySelector('[aria-label="管理メニュー"]')`;
+  const toggle = "document.querySelector('[data-testid=management-menu-toggle]')";
+  await waitFor(`${list}?.hidden`, "管理メニューが閉じている");
+  await clickTestId("management-menu-toggle");
   await waitFor(`${list} && !${list}.hidden`, "管理メニューが開く");
+  if (!(await ev<boolean>(`(() => {
+    const panel = ${list}.getBoundingClientRect();
+    const button = ${toggle}.getBoundingClientRect();
+    const content = document.querySelector('main h1').getBoundingClientRect();
+    return Math.abs(panel.left - button.left) <= 1 && Math.abs(button.left - content.left) <= 1 && panel.right <= innerWidth;
+  })()`))) throw new Error("管理メニューが画面の左端に揃っていない");
   await ev(`[...${list}.querySelectorAll('[role=tab]')].find(tab => tab.textContent.trim() === ${q(label)}).click()`);
-  await waitFor(`${list}.hidden && document.querySelector('[data-testid=manager-active-menu]').textContent.trim() === ${q(label)}`, "メニューが閉じて機能が切り替わる");
+  await waitFor(`${list}.hidden && document.querySelector('[data-testid=management-active-menu]').textContent.trim() === ${q(label)}`, "メニューが閉じて機能が切り替わる");
 }
 
 async function empTab(label: string) {
@@ -625,7 +633,7 @@ async function main() {
   });
   // 3b. 店長: 曜日・時間帯別の必要人数(重複の拒否・日またぎ・保存・月間表示の不足)
   await check("店長: 必要人数を曜日・時間帯で設定。重複は理由つきで保存できず、直すと保存でき、月間表示に不足が出る", async () => {
-    await managerTab("必要人数");
+    await managementTab("必要人数");
     await waitFor(`document.querySelector('[data-testid="stf-day-1"]')`, "必要人数の設定画面");
     // 月曜に時間帯を追加(既定の22:00〜翌18:00は火曜の設定と重なる → 保存前に理由が出て保存できない)
     await clickText("時間帯を追加");
@@ -641,7 +649,7 @@ async function main() {
     await waitFor(bodyHas("必要人数を保存しました"), "必要人数の保存");
     await shot("manager-staffing-saved");
     // シフト作成タブへ戻り、月間表示で不足の日が示される(必要人数 > 配置人数)
-    await managerTab("シフト作成");
+    await managementTab("シフト作成");
     await waitFor(`document.querySelector('[data-testid="shift-view-heading"]')`, "シフト表示");
     await clickText("月間");
     await waitFor(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]')`, "月間表示の不足");
@@ -654,7 +662,7 @@ async function main() {
     return "重複拒否→保存→月間・週間に不足";
   });
   await check("店長: 勤務パターン・日別予算・持ち場を設定し、シフト表で使用できる", async () => {
-    await managerTab("勤務パターン・予算");
+    await managementTab("勤務パターン・予算");
     await clickText("パターンを追加");
     await setById("pattern-name-0", "昼番");
     await setById("pattern-start-0", "10:00");
@@ -665,13 +673,13 @@ async function main() {
     await setById("planning-budget", "10000");
     await clickText("保存する", "document.querySelector('#planning-rate').form");
     await waitFor(bodyHas("勤務パターンと予算を保存しました"), "勤務パターンと予算");
-    await managerTab("持ち場別の必要人数");
+    await managementTab("持ち場別の必要人数");
     await clickText("時間帯と持ち場を追加");
     await setById("pos-name-0", "キッチン");
     await setById("pos-day-0", String(new Date(`${jstToday}T00:00:00Z`).getUTCDay()));
     await clickText("持ち場別の人数を保存");
     await waitFor(bodyHas("持ち場別の必要人数を保存しました"), "持ち場別の必要人数");
-    await managerTab("シフト作成");
+    await managementTab("シフト作成");
     await waitFor(dayCell(jstToday), "月間表示の日付");
     await ev(`${dayCell(jstToday)}.click()`);
     await waitFor(`${bodyHas("持ち場別の配置")} && ${bodyHas("予算 10,000円")}`, "日別の配置と予算");
@@ -784,24 +792,24 @@ async function main() {
   // 5. 店長: 差分確認・承認・締め
   await login("mgr-a1", "/talmo/manager");
   await check("店長: 打刻漏れ・修正申請を確認待ちとして確認", async () => {
-    await managerTab("勤怠確認");
+    await managementTab("勤怠確認");
     await waitFor(`${bodyHas("退勤の打刻漏れ")} && ${bodyHas("修正申請の確認待ち")}`, "確認待ちバッジ");
     await shot("manager-attendance-review");
-    await managerTab("勤怠締め");
+    await managementTab("勤怠締め");
     await waitFor(bodyHas("要確認 1件"), "締め不可");
     const disabled = await ev<boolean>(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes('この期間の勤怠を締める')).disabled`);
     if (!disabled) throw new Error("確認待ちがあるのに締められる");
     return "確認待ちの間は締め不可";
   });
   await check("店長: 修正申請を承認", async () => {
-    await managerTab("修正申請");
+    await managementTab("修正申請");
     await waitFor(bodyHas("退勤の押し忘れ(試験データ)"), "申請カード");
     await shot("manager-corrections");
     await clickText("承認");
     await waitFor(bodyHas("承認しました"), "承認");
   });
   await check("店長: シフトから離れた打刻があれば確認(確認するまで締められない)", async () => {
-    await managerTab("修正申請");
+    await managementTab("修正申請");
     await waitFor(bodyHas("打刻の確認"), "打刻の確認欄");
     const has = await ev<boolean>(`!!document.querySelector('[data-testid=punch-review]')`);
     if (has) {
@@ -811,7 +819,7 @@ async function main() {
     return has ? "確認待ちの打刻を確認済みにした" : "確認待ちの打刻なし(シフトの範囲内)";
   });
   await check("店長: 対象期間の勤怠を締める", async () => {
-    await managerTab("勤怠締め");
+    await managementTab("勤怠締め");
     await waitFor(bodyHas("締められます"), "締め可能");
     if (KEYBOARD) {
       // キーボードだけで操作: ボタンへフォーカス→Enter
@@ -843,7 +851,7 @@ async function main() {
       await waitFor(`${shiftEditor}?.contains(document.activeElement)`, "勤務入力にフォーカス");
       for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await waitFor(`!${shiftEditor} && document.activeElement === (${add})`, "元のボタンにフォーカスが戻る");
-      const menuToggle = "document.querySelector('[data-testid=manager-menu-toggle]')";
+      const menuToggle = "document.querySelector('[data-testid=management-menu-toggle]')";
       const menuShown = `${menuToggle}.getAttribute('aria-expanded') === 'true'`;
       const key = async (key: string, windowsVirtualKeyCode: number) => {
         for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", {
@@ -857,7 +865,7 @@ async function main() {
       await key("ArrowDown", 40);
       await waitFor("document.activeElement.textContent.trim() === '勤怠確認'", "矢印キーで別機能へ");
       await key("Enter", 13);
-      await waitFor(`!(${menuShown}) && document.querySelector('[data-testid=manager-active-menu]').textContent.trim() === '勤怠確認'`, "Enterで選ぶとメニューが閉じる");
+      await waitFor(`!(${menuShown}) && document.querySelector('[data-testid=management-active-menu]').textContent.trim() === '勤怠確認'`, "Enterで選ぶとメニューが閉じる");
       await key("Enter", 13);
       await waitFor(menuShown, "メニューを再度開く");
       await key("Escape", 27);
@@ -890,7 +898,7 @@ async function main() {
     return "週=月曜 / 法定休日=日曜 / 四捨五入・月内合算 / 所定休日の指定と取消";
   });
   await check("給与担当: 未設定の控除が要確認として数えられる", async () => {
-    await clickText("条件・控除");
+    await managementTab("条件・控除");
     await waitFor(`document.querySelector('[data-testid=unset-count]')`, "未設定件数");
     const n = await ev<string>(`document.querySelector('[data-testid=unset-count]').innerText`);
     if (Number(n) < 1) throw new Error("未設定が0件");
@@ -914,7 +922,7 @@ async function main() {
   });
   let screen = { count: "", total: "", net: "", transfer: "" };
   await check("給与担当: 承認済み勤怠で計算→要確認なし→確定", async () => {
-    await clickText("給与計算");
+    await managementTab("給与計算");
     await clickText("計算する(下書き)");
     await waitFor(bodyHas("計算しました(下書き・未確定)"), "計算");
     await waitFor(bodyHas("要確認なし"), "要確認なし");
@@ -935,7 +943,7 @@ async function main() {
     return `件数${screen.count} 総支給${screen.total} 差引${screen.net}`;
   });
   await check("給与担当: 同一確定版から明細ZIP・振込一覧・CSVを出力し件数・金額が画面と一致", async () => {
-    await clickText("出力");
+    await managementTab("出力");
     await waitFor(`document.querySelector('[data-testid=transfer-total]')`, "振込一覧");
     await shot("payroll-output");
     const runId = await ev<string>(`document.getElementById('out-run').value`);
@@ -1102,7 +1110,7 @@ async function main() {
     await clickText("引き受ける", "document.querySelector('#employee-cover ul')");
     await waitFor(bodyHas("店長の承認をお待ちください"), "引き受け成立");
     await login("mgr-a1", "/talmo/manager");
-    await managerTab("代打の承認");
+    await managementTab("代打の承認");
     await clickText("承認して勤務を変更");
     await waitFor(bodyHas("代打を承認し、勤務を更新しました"), "店長が承認");
     await login("emp-a2", "/talmo/employee");
@@ -1156,13 +1164,13 @@ async function main() {
 
     await login("mgr-a1", "/talmo/manager");
     await selectOptionText("mgr-period", `${from} 〜 ${date}`);
-    await managerTab("修正申請");
+    await managementTab("修正申請");
     await waitFor(`${bodyHas("1枠目の退勤を押し忘れた")} && ${bodyHas("退勤 追加")}`, "対象勤務枠と追加打刻を確認");
     await clickText("承認", "__h.section('打刻の確認・修正申請')");
     await waitFor(bodyHas("承認しました"), "勤務枠の修正を承認");
     await stageRecordedPunch("clock_in", "17:00");
     await stageRecordedPunch("clock_out", "20:00");
-    await managerTab("勤怠締め");
+    await managementTab("勤怠締め");
     await waitFor(bodyHas("締められます"), "打刻確認後は締められる");
     await clickText("この期間の勤怠を締める");
     await waitFor(bodyHas("勤怠を締めました"), "試験店舗の期間を締める");
@@ -1180,11 +1188,12 @@ async function main() {
   for (const [who, id, landing] of [["employee", "emp-a1", "/talmo/employee"], ["manager", "mgr-a1", "/talmo/manager"], ["payroll", "pay-a", "/talmo/payroll"]] as const) {
     await login(id, landing);
     await check(`画面幅確認: ${who}`, async () => {
+      if (who !== "employee") await waitFor("document.querySelector('[aria-label=管理メニュー] [role=tab]')", "管理メニューの項目");
       const labels = who === "employee" && MOBILE
         ? ["ホーム", "シフト", "打刻", "希望提出", "修正申請", "給与明細", "個人情報・振込口座"] // スマホ幅は下部ナビ(その他の下を含む)
         : await ev<string[]>(`[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent.trim())`);
       for (const t of labels) {
-        if (who === "employee") await empTab(t); else if (who === "manager") await managerTab(t); else await clickText(t);
+        if (who === "employee") await empTab(t); else await managementTab(t);
         await sleep(400);
         const m = await ev<{ s: number; i: number }>("({s: document.documentElement.scrollWidth, i: window.innerWidth})");
         if (m.s > m.i) throw new Error(`${t}タブで横スクロール ${m.s}>${m.i}`);

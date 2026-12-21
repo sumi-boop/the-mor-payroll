@@ -1,11 +1,17 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Check, Menu } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 
-export function ManagerMenu({ tabs }: { tabs: { value: string; label: string; content: React.ReactNode }[] }) {
+export function ManagementMenu({
+  filters,
+  tabs,
+}: {
+  filters: ReactNode;
+  tabs: { value: string; label: string; content: ReactNode }[];
+}) {
   const [value, setValue] = useState(tabs[0].value);
   const [open, setOpen] = useState(false);
   const menuId = useId();
@@ -37,17 +43,17 @@ export function ManagerMenu({ tabs }: { tabs: { value: string; label: string; co
 
   return (
     <Tabs.Root value={value} orientation="vertical" activationMode="manual"
-      onValueChange={setValue} className="flex min-w-0 flex-col gap-4">
-      <div ref={menu} className="relative flex items-center justify-between gap-3 rounded-lg border border-talmo-divider bg-card px-3 py-1.5"
+      className="flex min-w-0 flex-col gap-5">
+      <div ref={menu} className="relative flex min-w-0 items-center gap-3 border-b border-talmo-divider pb-2"
         onKeyDown={(e) => { if (open && e.key === "Escape") { e.stopPropagation(); close(); } }}
         onBlur={(e) => { if (open && e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
-        <p className="text-sm font-semibold" data-testid="manager-active-menu">{tabs.find((t) => t.value === value)?.label}</p>
-        <button ref={toggle} type="button" className={buttonVariants({ variant: "ghost", className: "min-h-11 text-primary" })} aria-expanded={open}
-          aria-controls={menuId} data-testid="manager-menu-toggle" onClick={() => setOpen((cur) => !cur)}>
+        <button ref={toggle} type="button" className={buttonVariants({ variant: "outline", className: "min-h-11 shrink-0 text-primary aria-expanded:bg-talmo-leaf" })} aria-expanded={open}
+          aria-controls={menuId} data-testid="management-menu-toggle" onClick={() => setOpen((cur) => !cur)}>
           <Menu aria-hidden="true" />メニュー
         </button>
+        <p className="min-w-0 text-sm font-semibold" data-testid="management-active-menu">{tabs.find((t) => t.value === value)?.label}</p>
         <Tabs.List id={menuId} aria-label="管理メニュー" hidden={!open}
-          className="absolute top-full right-0 z-30 mt-1 w-56 max-w-[calc(100vw-2rem)] rounded-lg border border-talmo-divider bg-card p-1 shadow-md">
+          className="absolute top-full left-0 z-30 max-h-[55dvh] w-64 max-w-full overflow-y-auto overscroll-contain rounded-lg border border-talmo-divider bg-card p-1 shadow-md">
           {tabs.map((tab) => (
             <Tabs.Trigger key={tab.value} value={tab.value} onClick={() => selectFeature(tab.value)}
               onKeyDown={(e) => {
@@ -63,6 +69,7 @@ export function ManagerMenu({ tabs }: { tabs: { value: string; label: string; co
           ))}
         </Tabs.List>
       </div>
+      {filters}
       {tabs.map((tab) => (
         <Tabs.Content key={tab.value} value={tab.value} className="flex min-w-0 flex-col gap-3 focus-visible:outline-none">
           {tab.content}
