@@ -419,6 +419,12 @@ async function main() {
     } else {
       if (!(await ev<boolean>(`document.querySelector('[role=tablist]')?.querySelector('[role=tab]')?.textContent.trim() === 'ホーム'`))) throw new Error("PC幅の先頭タブがホームでない");
       if (await ev<boolean>(`!!document.querySelector('nav[aria-label=メインメニュー]')`)) throw new Error("PC幅に下部ナビが出ている");
+      if (SIDEBAR && !(await ev<boolean>(`(() => {
+        const list = document.querySelector('[role=tablist]');
+        const heading = document.querySelector('main h1');
+        return list.getAttribute('aria-orientation') === 'vertical' &&
+          list.getBoundingClientRect().right < heading.getBoundingClientRect().left;
+      })()`))) throw new Error("個人ページのタブが左側に並んでいない");
     }
     await shot("employee-home");
     await waitFor("document.querySelector('[data-testid=home-month-hours]') && document.querySelector('[data-testid=home-month-days]') && document.querySelector('[data-testid=home-wage-value]')", "当月の実績と本人の時給");
@@ -441,7 +447,7 @@ async function main() {
     await waitFor(`document.querySelector('[data-testid=employee-home]')`, "未知のtabはホーム");
     const stored = await ev<number>(`localStorage.length + sessionStorage.length`);
     if (stored !== 0) throw new Error(`ブラウザーの永続・セッション保存に値がある: ${stored}`);
-    return MOBILE ? "ホーム既定 / 下部ナビ4項目 / その他の階層 / 未登録→フォーム" : "ホーム既定 / 上部タブ(ホーム先頭) / 未登録→フォーム";
+    return `ホーム既定 / ${MOBILE ? "下部ナビ4項目 / その他の階層" : SIDEBAR ? "左側のタブ" : "上部タブ"} / 未登録→フォーム`;
   });
   await check("ホーム画面追加: manifest(standalone)・アイコンは未ログインでも取得でき、サービスワーカーは無い", async () => {
     await cdp.send("Network.clearBrowserCookies"); // 未ログインの状態で確認する

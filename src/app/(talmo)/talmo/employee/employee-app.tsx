@@ -40,7 +40,7 @@ const MORE_ITEMS = [
 const TITLES: Record<string, string> = {
   home: "ホーム", punch: "打刻", prefs: "希望提出", shifts: "シフト", fix: "修正申請", slips: "給与明細", private: "個人情報・振込口座", more: "その他",
 };
-/** PCの上部タブの並び(ホームを先頭に、従来の並びを維持) */
+/** PCのタブの並び */
 const DESKTOP_TABS = ["home", "punch", "prefs", "shifts", "fix", "slips", "private"];
 /** スマホの下部ナビ */
 const BOTTOM_NAV = [
@@ -51,14 +51,14 @@ const BOTTOM_NAV = [
 ] as const;
 
 const MOBILE_QUERY = "(max-width: 767px)";
-function subscribeMobile(cb: () => void) {
-  const m = window.matchMedia(MOBILE_QUERY);
-  m.addEventListener("change", cb);
-  return () => m.removeEventListener("change", cb);
-}
-/** サーバー描画ではPC表示。ブラウザーで画面幅を見て切り替える */
-function useIsMobile() {
-  return useSyncExternalStore(subscribeMobile, () => window.matchMedia(MOBILE_QUERY).matches, () => false);
+const SIDEBAR_QUERY = "(min-width: 64rem)";
+function useMediaQuery(query: string) {
+  const subscribe = useCallback((callback: () => void) => {
+    const media = window.matchMedia(query);
+    media.addEventListener("change", callback);
+    return () => media.removeEventListener("change", callback);
+  }, [query]);
+  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => false);
 }
 function subscribeOnline(cb: () => void) {
   window.addEventListener("online", cb);
@@ -75,7 +75,8 @@ export function EmployeeApp() {
   const requestedTab = useSearchParams().get("tab");
   const tab = requestedTab && TAB_KEYS.includes(requestedTab) ? requestedTab : "home";
   const pendingFocus = useRef<string | null>(null);
-  const mobile = useIsMobile();
+  const mobile = useMediaQuery(MOBILE_QUERY);
+  const sidebar = useMediaQuery(SIDEBAR_QUERY);
   const online = useOnline();
   const current = !mobile && tab === "more" ? "home" : tab;
 
@@ -122,20 +123,20 @@ export function EmployeeApp() {
   const activeNav = inMore ? "more" : current;
 
   return (
-    <Tabs.Root value={current} onValueChange={(v) => go(v)} className={cn("flex flex-col gap-4", mobile && "pb-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom)+1rem)]")}>
-      {identity.s.status === "ok" && <p className="break-words text-sm font-medium text-muted-foreground" data-testid="employee-company">{identity.s.data.companyName}</p>}
+    <Tabs.Root value={current} onValueChange={(v) => go(v)} orientation={sidebar ? "vertical" : "horizontal"} className={cn("flex min-w-0 flex-col gap-4 lg:contents", mobile && "pb-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom)+1rem)]")}>
+      {identity.s.status === "ok" && <p className="break-words text-sm font-medium text-muted-foreground lg:col-start-2" data-testid="employee-company">{identity.s.data.companyName}</p>}
       {!online && (
-        <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
+        <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text lg:col-start-2">
           オフラインです。打刻や保存はできません。電波の良い場所で開き直してください。
         </p>
       )}
       {!mobile && (
-        <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6">
+        <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6 lg:sticky lg:top-6 lg:col-start-1 lg:row-span-4 lg:row-start-1 lg:flex-col lg:gap-y-1 lg:self-start lg:overflow-visible lg:border-b-0">
           {DESKTOP_TABS.map((v) => (
             <Tabs.Trigger
               key={v}
               value={v}
-              className={tabTriggerClass}
+              className={cn(tabTriggerClass, "lg:w-full lg:rounded-md lg:border-b-0 lg:px-3 lg:text-left lg:whitespace-normal lg:data-[state=active]:bg-talmo-leaf")}
             >
               {TITLES[v]}
             </Tabs.Trigger>
@@ -155,7 +156,7 @@ export function EmployeeApp() {
           key={v}
           value={v}
           {...(mobile ? { "aria-labelledby": undefined, "aria-label": TITLES[v] } : {})}
-          className="flex flex-col gap-3 focus-visible:outline-none"
+          className="flex min-w-0 flex-col gap-3 focus-visible:outline-none lg:col-start-2 lg:w-full lg:max-w-3xl"
         >
           {node}
         </Tabs.Content>
