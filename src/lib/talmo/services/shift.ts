@@ -28,6 +28,7 @@ import { type PlannedBreak, plannedBreakInterval, plannedWork } from "../shiftWo
 import { tenantDb } from "../tenant";
 import { readPositionStaffing } from "../shiftPositions";
 import { readShiftPatterns } from "../shiftPatterns";
+import { type DesignatedDays, loadDesignatedDays } from "./legalHoliday";
 import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
 import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
@@ -143,7 +144,8 @@ export type PreferenceInput = {
 type DraftPreference = { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; draftSuppressed: boolean };
 
 async function syncPreferenceDraft(
-  db: Db, actor: Actor, period: { id: string; storeId: string; publishedVersion: number }, preference: DraftPreference
+  db: Db, actor: Actor, period: { id: string; storeId: string; publishedVersion: number }, preference: DraftPreference,
+  designated: DesignatedDays | null = null,
 ) {
   if (preference.draftSuppressed) return false;
   const { employeeId, date, startTime, endTime } = preference;
@@ -152,6 +154,8 @@ async function syncPreferenceDraft(
   const previous = await db.shiftAssignment.findUnique({ where });
   if (previous && !previous.fromPreference) return false;
   const interval = preference.kind === "work" && startTime && endTime ? shiftInstants(date, startTime, endTime) : null;
+  // 店長が指定した法定休日にかかる勤務希望は、希望として残すだけで下書きには入れない
+  if (interval && designated?.hits(employeeId, interval.startAt, interval.endAt)) return false;
   if (interval && previous
     && previous.startAt.getTime() === interval.startAt.getTime()
     && previous.endAt.getTime() === interval.endAt.getTime()) return false;
@@ -224,6 +228,9 @@ async function submitPreferencesImpl(
   }
 
   await atomic(db, async (t) => {
+    // 下書きへ自動反映する勤務希望があるときだけ、法定休日の指定と同時にならないよう確認する(期間のロックの後)
+    const dates = input.items.filter((it) => it.kind === "work").map((it) => it.date).sort();
+    const designated = dates.length ? await loadDesignatedDays(t, actor.companyId, { from: dates[0], to: dates[dates.length - 1] }, [employeeId]) : null;
     for (const it of input.items) {
       const previous = it.kind === "standby" ? await t.shiftPreference.findUnique({
         where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
@@ -249,7 +256,7 @@ async function submitPreferencesImpl(
         },
       });
       if (previous?.kind === "standby" && previous.startTime === it.startTime && previous.endTime === it.endTime) continue;
-      await syncPreferenceDraft(t, actor, { ...period, publishedVersion: current.publishedVersion }, preference);
+      await syncPreferenceDraft(t, actor, { ...period, publishedVersion: current.publishedVersion }, preference, designated);
     }
   });
   await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", period.id, `count=${input.items.length}`);
@@ -615,12 +622,14 @@ async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: str
   const existing = await db.shiftAssignment.findMany({ where: { periodId: period.id, companyId: actor.companyId } });
   const off = new Set(prefs.map((p) => `${p.employeeId}|${p.date}`));
   const have = new Set(existing.map((a) => `${a.employeeId}|${a.date}`));
+  const designated = await loadDesignatedDays(db, actor.companyId, { from: period.startDate, to: period.endDate }, [...new Set(fixed.map((f) => f.employeeId))]);
   let created = 0;
   for (const date of eachDate(period.startDate, period.endDate)) {
     for (const f of fixed.filter((x) => x.weekday === weekdayOf(date))) {
       const key = `${f.employeeId}|${date}`;
       if (off.has(key) || have.has(key)) continue;
       const { startAt, endAt } = shiftInstants(date, f.startTime, f.endTime);
+      if (designated.hits(f.employeeId, startAt, endAt)) continue;
       await db.shiftAssignment.create({
         data: {
           companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: f.employeeId, date, startAt, endAt,
@@ -643,9 +652,10 @@ async function reflectExistingPreferencesImpl(db: Db, actor: Actor, input: { per
   const allowed = new Set((await db.employeeStore.findMany({
     where: { storeId: period.storeId, companyId: actor.companyId }, select: { employeeId: true },
   })).map((m) => m.employeeId));
+  const designated = await loadDesignatedDays(db, actor.companyId, { from: period.startDate, to: period.endDate }, [...allowed]);
   let saved = 0;
   for (const pref of prefs) {
-    if (allowed.has(pref.employeeId) && await syncPreferenceDraft(db, actor, period, pref)) saved++;
+    if (allowed.has(pref.employeeId) && await syncPreferenceDraft(db, actor, period, pref, designated)) saved++;
   }
   await auditLog(db, actor, "shift_preferences_reflected", "ShiftPeriod", period.id, `count=${saved}`);
   return { saved };
@@ -678,6 +688,13 @@ async function fillStaffingGapsImpl(db: Db, actor: Actor, input: { periodId: str
     where: { companyId: actor.companyId, employeeId: { in: preferences.map((p) => p.employeeId) }, ...sameDay },
     select: { employeeId: true, startAt: true, endAt: true },
   });
+  // 指定された法定休日の暦日(日またぎの翌日も)は、その人の勤務できない時間として扱う
+  const designated = await loadDesignatedDays(db, actor.companyId, { from: date, to: date }, preferences.map((p) => p.employeeId));
+  for (const { employeeId } of preferences) {
+    for (const d of [date, addDays(date, 1)]) {
+      if (designated.has(employeeId, d)) busy.push({ employeeId, startAt: parseJst(d, "00:00"), endAt: parseJst(addDays(d, 1), "00:00") });
+    }
+  }
   const hours = preferenceHoursFromStore(period.store);
   let available = preferences.flatMap(({ employeeId, startTime, endTime }) => {
     if (!startTime || !endTime || preferenceHoursError(hours, startTime, endTime)) return [];
@@ -755,12 +772,14 @@ async function copyPreviousWeekImpl(db: Db, actor: Actor, input: { periodId: str
     orderBy: [{ period: { startDate: "desc" } }, { id: "asc" }],
   });
   const weekMillis = 7 * 24 * 60 * 60 * 1000;
+  const designated = await loadDesignatedDays(db, actor.companyId, { from: start, to: addDays(end, 1) }, [...new Set(source.map((s) => s.employeeId))]);
   const rows = [];
   const copied = new Set<string>();
   for (const shift of source) {
     const date = addDays(shift.date, 7);
     const key = identity(shift.employeeId, date);
     if (!members.has(shift.employeeId) || unavailable.has(key)) continue;
+    if (designated.hits(shift.employeeId, new Date(shift.startAt.getTime() + 7 * 86_400_000), new Date(shift.endAt.getTime() + 7 * 86_400_000))) continue;
     const slotKey = JSON.stringify([key, shift.slot]);
     if (copied.has(slotKey)) continue;
     copied.add(slotKey);

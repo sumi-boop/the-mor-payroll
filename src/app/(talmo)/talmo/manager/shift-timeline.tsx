@@ -10,6 +10,8 @@ import { dayLabel, minutesLabel } from "../kit";
 import type { BoardDay, BoardView } from "./shift-views";
 import type { ShiftTarget } from "./shift-editor";
 import { DraggableShift, timelineTime } from "./draggable-shift";
+import { HolidayRowAction } from "./holiday-row-action";
+import type { LegalHolidays } from "./use-legal-holidays";
 
 export type TimelineRow = {
   member: BoardView["members"][number];
@@ -21,7 +23,8 @@ export type TimelineRow = {
 const MINUTE_MS = 60_000;
 const HOUR = 60;
 
-export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
+export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holidays }: {
+  holidays?: LegalHolidays;
   date: string;
   day: BoardDay | undefined;
   rows: TimelineRow[];
@@ -129,6 +132,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published }: {
                     {preference?.kind === "off" && <p className="text-xs text-muted-foreground">休み希望</p>}
                     {scheduled.length > 0 && <button type="button" disabled={drag !== null} className="mt-1 self-start text-xs text-primary hover:underline" onClick={() => onEdit({ employeeId: member.employeeId, date, addSlot: true })}>勤務枠を追加</button>}
                     {wish && <p className="text-xs text-muted-foreground">希望 {timelineTime(minutes(wish.startAt))}〜{timelineTime(minutes(wish.endAt))}</p>}
+                    <HolidayRowAction holidays={holidays} employeeId={member.employeeId} name={member.name} date={date} hasShift={scheduled.length > 0} className="mt-1" />
                   </div>
                   <div className="relative" style={lineStyle}>
                     {scheduled.length ? scheduled.map(({ shift: row, range }) => (

@@ -1,48 +1,24 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { Field, StateBadge, StatusLine, api, dayLabel, useAction } from "../kit";
-
-type Data = {
-  payrollApplies: boolean;
-  members: { employeeId: string; canEdit: boolean }[];
-  dates: { employeeId: string; date: string }[];
-};
+import { Field, StateBadge, StatusLine, dayLabel } from "../kit";
+import type { LegalHolidays } from "./use-legal-holidays";
 
 /**
  * スタッフごとに法定休日を指定する。日付は専用の日付選択で選ぶ(既定はシフト表で選んでいる日)。
  * 週によって曜日を変えられ、指定した日の勤務に休日割増が自動で付く。
  * 期間の最初・最後の週の休日が期間の外(例: 1月の期間の12/30)にあっても指定できるよう、選べる範囲は min〜max(期間の前後の週を含む)。
+ * 一覧の取得と指定・取り消しは、シフト表の行と共有する(holidays)。
  */
-export function LegalHolidayPanel({ storeId, defaultDate, min, max, members, onChanged }: {
-  storeId: string; defaultDate: string; min: string; max: string;
+export function LegalHolidayPanel({ holidays, defaultDate, min, max, members }: {
+  holidays: LegalHolidays; defaultDate: string; min: string; max: string;
   members: { employeeId: string; name: string }[];
-  onChanged?: () => void;
 }) {
   const [picked, setPicked] = useState(defaultDate);
   const date = picked >= min && picked <= max ? picked : defaultDate;
-  const [data, setData] = useState<Data | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const act = useAction();
-  const load = useCallback(async () => {
-    const r = await api<Data>(`manager/legal-holidays?storeId=${storeId}&from=${min}&to=${max}`);
-    if (r.ok) setData(r.data);
-    setLoadError(r.ok ? "" : r.error);
-  }, [storeId, min, max]);
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
-  }, [load]);
-
-  async function toggle(employeeId: string, name: string, legal: boolean) {
-    const r = await act.run(
-      () => api("manager/legal-holidays", { method: "POST", body: { storeId, employeeId, date, legal } }),
-      legal ? `${name}の${dayLabel(date)}を法定休日に指定しました` : `${name}の${dayLabel(date)}の法定休日の指定を取り消しました`,
-    );
-    if (r.ok) { await load(); onChanged?.(); }
-  }
+  const { data, loadError, act } = holidays;
 
   return (
     <section aria-labelledby="legal-holiday-title" className="mt-4 border-t border-talmo-divider pt-3">
@@ -58,8 +34,8 @@ export function LegalHolidayPanel({ storeId, defaultDate, min, max, members, onC
       {data && (
         <ul className="mt-2 divide-y divide-talmo-divider text-sm">
           {members.map((m) => {
-            const info = data.members.find((x) => x.employeeId === m.employeeId);
-            if (!info) return null;
+            if (!holidays.isMember(m.employeeId)) return null;
+            const canEdit = holidays.canEdit(m.employeeId);
             const mine = data.dates.filter((d) => d.employeeId === m.employeeId).map((d) => d.date);
             const marked = mine.includes(date);
             const id = `legal-holiday-${m.employeeId}`;
@@ -67,10 +43,11 @@ export function LegalHolidayPanel({ storeId, defaultDate, min, max, members, onC
               <li key={m.employeeId} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
                 <div className="min-w-0">
                   <label htmlFor={id} className="flex min-h-11 items-center gap-2">
-                    <Checkbox id={id} checked={marked} disabled={!info.canEdit || act.phase === "saving"} aria-label={`${m.name}の${dayLabel(date)}を法定休日にする`} onCheckedChange={(v) => void toggle(m.employeeId, m.name, v === true)} />
+                    <Checkbox id={id} checked={marked} disabled={!canEdit || holidays.busy} aria-label={`${m.name}の${dayLabel(date)}を法定休日にする`}
+                      onCheckedChange={(v) => void holidays.set({ employeeId: m.employeeId, name: m.name, date, legal: v === true, from: "panel" })} />
                     <span className="break-words font-medium">{m.name}</span>
                   </label>
-                  {!info.canEdit && <p className="text-xs text-muted-foreground">主な所属店舗の店長か給与担当が指定します</p>}
+                  {!canEdit && <p className="text-xs text-muted-foreground">主な所属店舗の店長か給与担当が指定します</p>}
                 </div>
                 <div className="flex flex-wrap gap-1" role="group" aria-label={`${m.name}の指定済みの法定休日`}>
                   {mine.length === 0 ? <span className="text-xs text-muted-foreground">この期間の指定なし</span>
@@ -81,7 +58,7 @@ export function LegalHolidayPanel({ storeId, defaultDate, min, max, members, onC
           })}
         </ul>
       )}
-      <StatusLine phase={act.phase} message={act.message} />
+      {holidays.source === "panel" && <StatusLine phase={act.phase} message={act.message} />}
     </section>
   );
 }

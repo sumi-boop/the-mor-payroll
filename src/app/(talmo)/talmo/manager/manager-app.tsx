@@ -15,6 +15,7 @@ import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardView } from "./shift-views";
 import { LegalHolidayPanel } from "./legal-holiday-panel";
+import { useLegalHolidays } from "./use-legal-holidays";
 import { addDays } from "@/lib/talmo/time";
 import { ShiftEditor, type ProposedTimes, type ShiftTarget } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
@@ -169,6 +170,8 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
+  // 法定休日の一覧は、シフト表の行と下の指定欄で1回の取得・同じ更新を共有する(日付の移動では読み直さない)
+  const holidays = useLegalHolidays(board ? { storeId: board.period.storeId, min: addDays(board.period.startDate, -6), max: addDays(board.period.endDate, 6) } : null, () => void load());
 
   if (!board) return loadError ? (
     <div className="flex flex-wrap items-center gap-3" role="alert">
@@ -298,7 +301,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         )}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
         {!publishOpen && <StatusLine phase={act.phase} message={act.message} />}
-        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag}
+        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag} holidays={holidays}
           dragNotice={(
             <>
               {published && drag && (
@@ -315,7 +318,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
               <StatusLine phase={dragAct.phase} message={dragAct.message} />
             </>
           )} />
-        <LegalHolidayPanel key={selectedDate ?? initialDate} storeId={board.period.storeId} defaultDate={selectedDate ?? initialDate} min={addDays(startDate, -6)} max={addDays(endDate, 6)} members={board.members.map((m) => ({ employeeId: m.employeeId, name: m.name }))} />
+        <LegalHolidayPanel key={selectedDate ?? initialDate} holidays={holidays} defaultDate={selectedDate ?? initialDate} min={addDays(startDate, -6)} max={addDays(endDate, 6)} members={board.members.map((m) => ({ employeeId: m.employeeId, name: m.name }))} />
       </section>
       <details className="group border-t border-talmo-divider">
         <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">

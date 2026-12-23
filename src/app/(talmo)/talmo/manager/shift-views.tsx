@@ -10,8 +10,10 @@ import { Button } from "@/components/ui/button";
 import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
 import { type PlannedBreak, sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
-import { dayLabel, hhmm, jstDay, minutesLabel, yen } from "../kit";
+import { StatusLine, dayLabel, hhmm, jstDay, minutesLabel, yen } from "../kit";
 import { ShiftTimeline } from "./shift-timeline";
+import { HolidayRowAction } from "./holiday-row-action";
+import type { LegalHolidays } from "./use-legal-holidays";
 import type { ShiftTarget } from "./shift-editor";
 
 export type BoardDay = { date: string; weekday: number; assigned: number; required: number; shortage: number; unplacedBreaks?: number; gaps: CoverageSegment[]; segments: CoverageSegment[] };
@@ -66,7 +68,9 @@ export function ShiftViews({
   onEdit,
   drag,
   dragNotice,
+  holidays,
 }: {
+  holidays?: LegalHolidays;
   board: BoardView;
   date: string;
   onDateChange: (date: string) => void;
@@ -165,7 +169,7 @@ export function ShiftViews({
       )}
       {view === "day" && (
         <div data-testid="shift-day">
-          <DayBlock date={anchor} day={byDate.get(anchor)} board={board} onEdit={onEdit} headingRef={dayHeading} drag={drag} />
+          <DayBlock date={anchor} day={byDate.get(anchor)} board={board} onEdit={onEdit} headingRef={dayHeading} drag={drag} holidays={holidays} />
         </div>
       )}
     </div>
@@ -213,7 +217,8 @@ function shiftHours(shift: BoardView["assignments"][number]) {
   return `${hhmm(shift.startAt)} 〜 ${jstDay(shift.endAt) > shift.date ? "翌" : ""}${hhmm(shift.endAt)}`;
 }
 
-function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
+function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
+  holidays?: LegalHolidays;
   date: string;
   day: BoardDay | undefined;
   board: BoardView;
@@ -249,6 +254,8 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
           </span>
         )}
       </div>
+      {holidays?.ready && <p className="mt-2 text-xs text-muted-foreground">法定休日は、「法定休日にする」を押した日だけに付きます。</p>}
+      {holidays && holidays.source === "row" && <StatusLine phase={holidays.act.phase} message={holidays.act.message} />}
       {unplacedBreaks > 0 && <p className="mt-2 text-xs text-warn-text">休憩開始が未設定の勤務が{unplacedBreaks}件あり、その休憩は配置人数に反映されていません。</p>}
       {board.planningCost && <PlanningCost cost={board.planningCost} date={date} />}
       {positionSlots.length > 0 && (
@@ -278,7 +285,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
         </details>
       )}
       {members.length === 0 && <p className="py-4 text-sm text-muted-foreground">この店舗にスタッフが登録されていません。</p>}
-      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} published={board.period.status === "published"}
+      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} holidays={holidays} published={board.period.status === "published"}
         rows={members.map((member) => {
           const shifts = assignments.get(member.employeeId) ?? [];
           return { member, shifts, preference: preferences.get(member.employeeId), conflicting: shifts.some((shift) => conflicts.has(shift.id)) };
@@ -300,6 +307,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag }: {
                 {shift && conflicts.has(shift.id) && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
                 {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
                 {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+                <HolidayRowAction holidays={holidays} employeeId={m.employeeId} name={m.name} date={date} hasShift={shifts.length > 0} className="my-0.5" />
                 {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
                 {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && (
                   <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
