@@ -192,6 +192,7 @@ model Store {
   positionStaffing        Json @default("[]")
   planningHourlyRate      Int?
   planningDailyBudget      Int?
+  shiftTimeStepMinutes     Int? // 勤務時間の刻み(分): 5|10|15|30。null=未設定(画面は15分、APIは従来どおり)。DBのCHECK制約で強制
   createdAt         DateTime @default(now())
 
   staffingRequirements StoreStaffingRequirement[]

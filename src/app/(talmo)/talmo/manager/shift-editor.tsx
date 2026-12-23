@@ -6,8 +6,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { plannedWork, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
+import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { Field, StatusLine, api, dayLabel, hhmm, minutesLabel, selectCls, useAction } from "../kit";
 import type { BoardView } from "./shift-views";
+import { TimeSelect } from "./time-select";
 
 export type ProposedTimes = { startTime: string; endTime: string; breakOffsetMinutes: number; source: "drag" | "preference" };
 export type ShiftTarget = {
@@ -22,13 +24,16 @@ export type ShiftTarget = {
 function shiftFields(board: BoardView, target: ShiftTarget) {
   const existing = !target.addSlot ? board.assignments.find((a) => a.employeeId === target.employeeId && a.date === target.date && a.slot === (target.slot ?? 1)) : undefined;
   const preference = board.preferences.find((p) => p.employeeId === target.employeeId && p.date === target.date && p.kind === "work");
+  // 刻みに合わない希望の時刻は、勤務の時刻として自動では入れない(丸めもしない)。参考として希望の表示に残す
+  const step = board.shiftTimeStepMinutes ?? DEFAULT_SHIFT_TIME_STEP;
+  const wish = preference && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) ? preference : undefined;
   return {
     employeeId: target.employeeId,
     date: target.date,
     slot: existing?.slot,
     addSlot: target.addSlot,
-    startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? (target.addSlot ? "" : preference?.startTime ?? ""),
-    endTime: existing ? hhmm(existing.endAt) : target.suggestedStart || target.addSlot ? "" : preference?.endTime ?? "",
+    startTime: existing ? hhmm(existing.startAt) : target.suggestedStart ?? (target.addSlot ? "" : wish?.startTime ?? ""),
+    endTime: existing ? hhmm(existing.endAt) : target.suggestedStart || target.addSlot ? "" : wish?.endTime ?? "",
     breakMinutes: existing?.plannedBreakMinutes?.toString() ?? "",
     breakStart: existing?.plannedBreakStartTime ?? "",
     reason: "",
@@ -50,6 +55,8 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   const existing = board.assignments.find((a) => a.employeeId === f.employeeId && a.date === f.date && a.slot === f.slot);
   const preference = board.preferences.find((p) => p.employeeId === f.employeeId && p.date === f.date);
   const published = board.period.status === "published";
+  const step = board.shiftTimeStepMinutes ?? DEFAULT_SHIFT_TIME_STEP;
+  const wishOnGrid = !preference || allOnShiftTimeGrid(step, preference.startTime, preference.endTime);
   const plan = { plannedBreakMinutes: f.breakMinutes === "" ? null : Number(f.breakMinutes), plannedBreakStartTime: f.breakStart || null };
   const interval = isValidDate(f.date) && isValidTime(f.startTime) && isValidTime(f.endTime) ? shiftInstants(f.date, f.startTime, f.endTime) : null;
   const work = interval ? plannedWork(interval.startAt, interval.endAt, plan) : null;
@@ -108,8 +115,11 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
               </div>
               {preference && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-talmo-leaf px-3 py-1.5 text-sm">
-                  <span>{preference.kind === "off" ? "休み希望" : `勤務希望 ${preference.startTime}〜${preference.endTime}`}</span>
-                  {preference.kind === "work" && preference.startTime && preference.endTime && (f.startTime !== preference.startTime || f.endTime !== preference.endTime) &&
+                  <span>
+                    {preference.kind === "off" ? "休み希望" : `勤務希望 ${preference.startTime}〜${preference.endTime}`}
+                    {preference.kind === "work" && !wishOnGrid && <span className="block text-xs text-warn-text" data-testid="shift-preference-off-grid">希望の時刻は{step}分刻みではないため、自動では入力しません。下で開始と終了を選んでください。</span>}
+                  </span>
+                  {preference.kind === "work" && wishOnGrid && preference.startTime && preference.endTime && (f.startTime !== preference.startTime || f.endTime !== preference.endTime) &&
                     <Button type="button" variant="ghost" className="min-h-11 px-2 text-primary" disabled={busy} onClick={() => setF({ ...f, startTime: preference.startTime!, endTime: preference.endTime! })}>希望時間を使う</Button>}
                 </div>
               )}
@@ -121,7 +131,11 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                       breakMinutes: pattern.breakMinutes?.toString() ?? "", breakStart: pattern.breakStartTime ?? "" });
                   }}>
                     <option value="">パターンから入力する</option>
-                    {board.patterns.map((pattern) => <option key={pattern.name} value={pattern.name}>{pattern.name} {pattern.startTime}〜{pattern.endTime}</option>)}
+                    {board.patterns.map((pattern) => {
+                      // 刻み外のパターンは丸めずに選べなくする(時刻は設定画面で直す)
+                      const usable = allOnShiftTimeGrid(step, pattern.startTime, pattern.endTime);
+                      return <option key={pattern.name} value={pattern.name} disabled={!usable}>{pattern.name} {pattern.startTime}〜{pattern.endTime}{usable ? "" : `（${step}分刻み外・設定で修正）`}</option>;
+                    })}
                   </select>
                 </Field>
               )}
@@ -136,10 +150,10 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
               )}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="開始" htmlFor="sh-start">
-                  <Input id="sh-start" type="time" value={f.startTime} onChange={(e) => setF({ ...f, startTime: e.target.value })} required disabled={busy} />
+                  <TimeSelect id="sh-start" value={f.startTime} step={step} keep={existing ? hhmm(existing.startAt) : null} onChange={(startTime) => setF({ ...f, startTime })} required disabled={busy} />
                 </Field>
                 <Field label="終了" htmlFor="sh-end">
-                  <Input id="sh-end" type="time" value={f.endTime} onChange={(e) => setF({ ...f, endTime: e.target.value })} required disabled={busy} />
+                  <TimeSelect id="sh-end" value={f.endTime} step={step} keep={existing ? hhmm(existing.endAt) : null} onChange={(endTime) => setF({ ...f, endTime })} required disabled={busy} />
                 </Field>
               </div>
               {interval && f.endTime <= f.startTime && <p className="text-xs text-muted-foreground">終了は翌日です。</p>}

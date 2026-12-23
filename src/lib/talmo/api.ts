@@ -9,6 +9,7 @@ import * as shift from "./services/shift";
 import * as shiftPlanning from "./services/shiftPlanning";
 import { positionRowsSchema } from "./shiftPositions";
 import { shiftPatternsSchema } from "./shiftPatterns";
+import { shiftTimeStepSchema } from "./shiftTimeStep";
 import * as staffing from "./services/staffing";
 import * as visibility from "./services/shiftVisibility";
 import * as punch from "./services/punch";
@@ -202,7 +203,7 @@ export const ROUTES: Record<string, Route> = {
   ),
   "POST manager/shift-planning": route(
     ["manager"],
-    z.object({ storeId: id, patterns: shiftPatternsSchema, hourlyRate: z.number().int().min(0).max(100000).nullable(), dailyBudget: z.number().int().min(0).max(100000000).nullable() }),
+    z.object({ storeId: id, patterns: shiftPatternsSchema, hourlyRate: z.number().int().min(0).max(100000).nullable(), dailyBudget: z.number().int().min(0).max(100000000).nullable(), shiftTimeStepMinutes: shiftTimeStepSchema.optional() }),
     ({ db, actor }, input) => shiftPlanning.savePlanningSettings(db, actor, input)
   ),
   "POST manager/position-staffing": route(

@@ -54,6 +54,18 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    // 勤務時間の刻み: 列とCHECK制約はロールバックで外れ、再適用で戻る(4値以外は拒否、nullは許可)
+    const stepRollback = sql("prisma/rollback/20261224000100_store_shift_time_step.down.sql");
+    const stepColumn = () => query(adminUrl, `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'stores' AND column_name = 'shiftTimeStepMinutes'`);
+    const stepCheck = () => query(adminUrl, `SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'stores_shift_time_step_check'`);
+    expect([(await stepColumn())[0], (await stepCheck())[0]]).toEqual([{ n: 1 }, { n: 1 }]);
+    await exec(adminUrl, stepRollback);
+    await exec(adminUrl, stepRollback);
+    expect([(await stepColumn())[0], (await stepCheck())[0]]).toEqual([{ n: 0 }, { n: 0 }]);
+    await exec(adminUrl, sql("prisma/migrations/20261224000100_store_shift_time_step/migration.sql"));
+    expect([(await stepColumn())[0], (await stepCheck())[0]]).toEqual([{ n: 1 }, { n: 1 }]);
+    await exec(adminUrl, stepRollback);
+
     const holidayRollback = sql("prisma/rollback/20261223000100_employee_legal_holidays.down.sql");
     const holidayExists = () => query(adminUrl, "SELECT to_regclass('public.employee_legal_holidays') IS NOT NULL AS present");
     expect((await holidayExists())[0]).toEqual({ present: true });

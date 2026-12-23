@@ -17,6 +17,7 @@ import {
   addDays,
   daysBetween,
   eachDate,
+  formatJstLocal,
   isValidDate,
   isValidTime,
   parseJst,
@@ -29,6 +30,7 @@ import { tenantDb } from "../tenant";
 import { readPositionStaffing } from "../shiftPositions";
 import { readShiftPatterns } from "../shiftPatterns";
 import { type DesignatedDays, loadDesignatedDays } from "./legalHoliday";
+import { effectiveShiftTimeStep, offGridShiftBoundary } from "../shiftTimeStep";
 import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
 import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
@@ -388,6 +390,7 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   return {
     period: { id: period.id, storeId: period.storeId, storeName: period.store.name, startDate: period.startDate, endDate: period.endDate, status: period.status, publishedVersion: period.publishedVersion },
     patterns: readShiftPatterns(period.store.shiftPatterns),
+    shiftTimeStepMinutes: effectiveShiftTimeStep(period.store.shiftTimeStepMinutes),
     positions: positions.map((p) => p.name),
     positionsByDay,
     planningCost: buildPlanningCost(period.store, assignments),
@@ -521,6 +524,11 @@ async function saveAssignmentImpl(
     if (!slot) throw new HttpError(409, "その日の勤務枠が上限に達しています");
     const before = current.find((row) => row.slot === slot);
     if (input.slot !== undefined && !before && !input.addSlot) throw new HttpError(409, "勤務が変更されました。シフト表を読み直してください");
+    // 店舗が刻みを設定しているときだけ、新しく選んだ開始・終了を刻みに合わせる。変更していない既存の端は、刻み外でもそのまま保存できる。
+    const offGrid = offGridShiftBoundary(period.store.shiftTimeStepMinutes, input, before && {
+      startTime: formatJstLocal(before.startAt).slice(11), endTime: formatJstLocal(before.endAt).slice(11),
+    });
+    if (offGrid) throw new HttpError(400, `${offGrid === "start" ? "開始" : "終了"}は${period.store.shiftTimeStepMinutes}分刻みの時刻にしてください`);
     const overlap = await t.shiftAssignment.findFirst({
       where: {
         companyId: actor.companyId, storeId: period.storeId, employeeId: input.employeeId,
@@ -1009,6 +1017,7 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
     positionStaffing: readPositionStaffing(s.positionStaffing),
     planningHourlyRate: s.planningHourlyRate,
     planningDailyBudget: s.planningDailyBudget,
+    shiftTimeStepMinutes: s.shiftTimeStepMinutes,
     staffingSlotCount: slotCounts.get(s.id) ?? 0,
     periods: periods
       .filter((p) => p.storeId === s.id)

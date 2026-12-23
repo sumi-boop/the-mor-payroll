@@ -30,7 +30,7 @@ import { PreferenceHoursEditor } from "./preference-hours-editor";
 
 type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null };
 type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
-type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
+type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; shiftTimeStepMinutes: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
 type Board = BoardView & {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
 };

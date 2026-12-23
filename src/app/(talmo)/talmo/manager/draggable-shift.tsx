@@ -3,7 +3,8 @@
 import { useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { DAY_MINUTES, fromMinutes } from "@/lib/talmo/staffing";
 import { cn } from "@/lib/utils";
-import { shiftDragRange, type DragMode, type ShiftInterval } from "./shift-drag";
+import { DEFAULT_SHIFT_TIME_STEP } from "@/lib/talmo/shiftTimeStep";
+import { isIntervalOnGrid, shiftDragRange, type DragMode, type ShiftInterval } from "./shift-drag";
 
 type Gesture = {
   pointerId: number;
@@ -16,11 +17,13 @@ type Gesture = {
 
 export const timelineTime = (minutes: number) => minutes >= DAY_MINUTES ? `翌${fromMinutes(minutes)}` : fromMinutes(minutes);
 
-export function DraggableShift({ range, axis, label, disabled, onEdit }: {
+export function DraggableShift({ range, axis, label, disabled, step = DEFAULT_SHIFT_TIME_STEP, onEdit }: {
   range: ShiftInterval;
   axis: ShiftInterval;
   label: string;
   disabled: boolean;
+  /** ドラッグの刻み(分)。店舗の「勤務時間の刻み」 */
+  step?: number;
   onEdit: (times?: ShiftInterval, mode?: DragMode) => void;
 }) {
   const gesture = useRef<Gesture | null>(null);
@@ -29,13 +32,15 @@ export function DraggableShift({ range, axis, label, disabled, onEdit }: {
   const shown = preview ?? range;
   const span = axis.end - axis.start;
   const time = `${timelineTime(shown.start)}〜${timelineTime(shown.end)}`;
+  // 刻み外の既存の勤務は、クリック・キーボードで編集画面を開く操作だけにする(ドラッグすると刻み外の時刻が増えるため)
+  const draggable = isIntervalOnGrid(range, step);
   const position: CSSProperties = {
     insetInlineStart: `${((shown.start - axis.start) / span) * 100}%`,
     width: `${((shown.end - shown.start) / span) * 100}%`,
   };
 
   function begin(e: PointerEvent<HTMLButtonElement>) {
-    if (!e.isPrimary || e.button !== 0) return;
+    if (!draggable || !e.isPrimary || e.button !== 0) return;
     skipPointerClick.current = false;
     const track = e.currentTarget.parentElement;
     if (!track) return;
@@ -57,7 +62,7 @@ export function DraggableShift({ range, axis, label, disabled, onEdit }: {
   function proposed(e: PointerEvent<HTMLButtonElement>, active: Gesture) {
     const pixels = e.clientX - active.track.getBoundingClientRect().left - active.origin;
     if (Math.abs(pixels) >= 4) active.dragged = true;
-    return active.dragged ? shiftDragRange(range, axis, active.mode, pixels * active.minutesPerPixel) : undefined;
+    return active.dragged ? shiftDragRange(range, axis, active.mode, pixels * active.minutesPerPixel, step) : undefined;
   }
 
   function move(e: PointerEvent<HTMLButtonElement>) {
@@ -84,9 +89,10 @@ export function DraggableShift({ range, axis, label, disabled, onEdit }: {
 
   return (
     <button type="button" style={position} disabled={disabled}
-      className={cn("group absolute top-2.5 grid h-9 min-w-2 touch-none cursor-grab place-items-center overflow-hidden rounded-md bg-primary text-xs font-semibold whitespace-nowrap text-primary-foreground select-none hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary", preview && "cursor-grabbing brightness-110")}
-      aria-label={`${label} ${time}`}
-      title={time}
+      className={cn("group absolute top-2.5 grid h-9 min-w-2 touch-none place-items-center overflow-hidden rounded-md bg-primary text-xs font-semibold whitespace-nowrap text-primary-foreground select-none hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary", draggable ? "cursor-grab" : "cursor-pointer border border-dashed border-primary-foreground/70", preview && "cursor-grabbing brightness-110")}
+      aria-label={draggable ? `${label} ${time}` : `${label} ${time}（${step}分刻み外のためドラッグ不可。選ぶと編集画面で時刻を選び直せます）`}
+      title={draggable ? time : `${time}　${step}分刻み外のためドラッグできません。クリックして編集してください。`}
+      data-off-grid={draggable ? undefined : "true"}
       data-testid="shift-edit"
       onPointerDown={begin}
       onPointerMove={move}

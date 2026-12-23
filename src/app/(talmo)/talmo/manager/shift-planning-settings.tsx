@@ -5,22 +5,32 @@ import { Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
-import { Field, Section, StatusLine, api, useAction } from "../kit";
+import { DEFAULT_SHIFT_TIME_STEP, SHIFT_TIME_STEPS, shiftTimeStepLabel } from "@/lib/talmo/shiftTimeStep";
+import { Field, Section, StatusLine, api, selectCls, useAction } from "../kit";
+import { TimeSelect } from "./time-select";
 
-type PlanningSettings = { patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null };
-type PatternRow = ShiftPattern & { key: number };
+const UNSET = "unset";
+type PlanningSettings = { patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; shiftTimeStepMinutes?: number | null };
+/** saved は保存済みの同名パターン。刻み外の保存済みの時刻は、選び直さなければそのまま保てる */
+type PatternRow = ShiftPattern & { key: number; saved?: ShiftPattern };
 
 export function ShiftPlanningSettings({ storeId, current, onSaved }: {
   storeId: string;
   current: PlanningSettings;
   onSaved: () => Promise<void>;
 }) {
-  const [rows, setRows] = useState<PatternRow[]>(() => current.patterns.map((p, key) => ({ ...p, key })));
+  const [rows, setRows] = useState<PatternRow[]>(() => current.patterns.map((p, key) => ({ ...p, key, saved: p })));
+  // 未設定の店舗は15分で表示する。操作するまで(または既に設定済みでなければ)保存では送らず、従来どおりの扱いのままにする
+  const [step, setStep] = useState<number>(current.shiftTimeStepMinutes ?? DEFAULT_SHIFT_TIME_STEP);
+  const [stepChosen, setStepChosen] = useState(current.shiftTimeStepMinutes != null);
   const nextKey = useRef(current.patterns.length);
   const [rate, setRate] = useState(current.planningHourlyRate?.toString() ?? "");
   const [budget, setBudget] = useState(current.planningDailyBudget?.toString() ?? "");
   const act = useAction();
   const saving = act.phase === "saving";
+
+  // 名前を変えたパターンは別のパターン扱い(サーバーも同名の保存済みパターンとだけ比べる)
+  const savedOf = (row: PatternRow) => row.saved?.name === row.name ? row.saved : undefined;
 
   function update(key: number, changes: Partial<ShiftPattern>) {
     setRows((all) => all.map((row) => row.key === key ? { ...row, ...changes } : row));
@@ -30,10 +40,10 @@ export function ShiftPlanningSettings({ storeId, current, onSaved }: {
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (saving) return;
-    const patterns = rows.map(({ key: _key, ...row }) => { void _key; return row; });
+    const patterns = rows.map(({ key: _key, saved: _saved, ...row }) => { void _key; void _saved; return row; });
     const result = await act.run(() => api("manager/shift-planning", {
       method: "POST",
-      body: { storeId, patterns, hourlyRate: rate === "" ? null : Number(rate), dailyBudget: budget === "" ? null : Number(budget) },
+      body: { storeId, patterns, hourlyRate: rate === "" ? null : Number(rate), dailyBudget: budget === "" ? null : Number(budget), ...(stepChosen ? { shiftTimeStepMinutes: step } : {}) },
     }), "勤務パターンと予算を保存しました");
     if (result.ok) await onSaved();
   }
@@ -41,6 +51,19 @@ export function ShiftPlanningSettings({ storeId, current, onSaved }: {
   return (
     <form onSubmit={save} className="space-y-6">
       <fieldset disabled={saving} className="space-y-6">
+        <Section title="勤務時間の刻み">
+          <p className="mb-3 text-sm text-muted-foreground">
+            シフトと勤務パターンの開始・終了、時間軸のドラッグで選べる時刻の間隔です。休憩開始は対象外です。保存済みの勤務や従業員の希望は変更しません。
+            {!stepChosen && "未設定の間は15分刻みで表示します。"}
+          </p>
+          <Field label="勤務時間の刻み" htmlFor="shift-time-step" className="max-w-48">
+            <select id="shift-time-step" className={selectCls} value={stepChosen ? step : UNSET}
+              onChange={(e) => { setStep(Number(e.target.value)); setStepChosen(true); act.markUnsaved(); }}>
+              {!stepChosen && <option value={UNSET} disabled>未設定（{DEFAULT_SHIFT_TIME_STEP}分）</option>}
+              {SHIFT_TIME_STEPS.map((minutes) => <option key={minutes} value={minutes}>{shiftTimeStepLabel(minutes)}</option>)}
+            </select>
+          </Field>
+        </Section>
         <Section title="勤務パターン">
           <div className="divide-y divide-talmo-divider">
             {rows.map((row) => (
@@ -49,10 +72,10 @@ export function ShiftPlanningSettings({ storeId, current, onSaved }: {
                   <Input id={`pattern-name-${row.key}`} value={row.name} required maxLength={24} placeholder="例　早番" onChange={(e) => update(row.key, { name: e.target.value })} />
                 </Field>
                 <Field label="開始" htmlFor={`pattern-start-${row.key}`}>
-                  <Input id={`pattern-start-${row.key}`} type="time" required value={row.startTime} onChange={(e) => update(row.key, { startTime: e.target.value })} />
+                  <TimeSelect id={`pattern-start-${row.key}`} required value={row.startTime} step={step} keep={savedOf(row)?.startTime} onChange={(startTime) => update(row.key, { startTime })} />
                 </Field>
                 <Field label="終了" htmlFor={`pattern-end-${row.key}`}>
-                  <Input id={`pattern-end-${row.key}`} type="time" required value={row.endTime} onChange={(e) => update(row.key, { endTime: e.target.value })} />
+                  <TimeSelect id={`pattern-end-${row.key}`} required value={row.endTime} step={step} keep={savedOf(row)?.endTime} onChange={(endTime) => update(row.key, { endTime })} />
                 </Field>
                 <Field label="休憩分数" htmlFor={`pattern-break-${row.key}`}>
                   <Input id={`pattern-break-${row.key}`} type="number" min={0} max={1439} value={row.breakMinutes ?? ""}

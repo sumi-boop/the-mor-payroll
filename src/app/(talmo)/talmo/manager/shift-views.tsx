@@ -9,6 +9,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
+import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { type PlannedBreak, sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { StatusLine, dayLabel, hhmm, jstDay, minutesLabel, yen } from "../kit";
 import { ShiftTimeline } from "./shift-timeline";
@@ -22,6 +23,8 @@ export type BoardView = {
   staffingBasis: "weekday_time" | "legacy_store" | "none";
   days: BoardDay[];
   patterns: ShiftPattern[];
+  /** 店舗の勤務時間の刻み(分)。未設定の店舗は15 */
+  shiftTimeStepMinutes?: number;
   positions: string[];
   positionsByDay: { name: string; days: BoardDay[] }[];
   conflicts: { shiftId: string; startAt: string; endAt: string }[];
@@ -232,6 +235,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
     rows.push(shift);
     assignments.set(shift.employeeId, rows);
   }
+  const step = board.shiftTimeStepMinutes ?? DEFAULT_SHIFT_TIME_STEP;
   const preferences = new Map(board.preferences.filter((p) => p.date === date).map((p) => [p.employeeId, p]));
   const conflicts = new Set(board.conflicts.map((conflict) => conflict.shiftId));
   const positionSlots = board.positionsByDay.flatMap((position) => {
@@ -285,7 +289,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
         </details>
       )}
       {members.length === 0 && <p className="py-4 text-sm text-muted-foreground">この店舗にスタッフが登録されていません。</p>}
-      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} holidays={holidays} published={board.period.status === "published"}
+      {members.length > 0 && <ShiftTimeline date={date} day={day} onEdit={onEdit} drag={drag} holidays={holidays} step={step} published={board.period.status === "published"}
         rows={members.map((member) => {
           const shifts = assignments.get(member.employeeId) ?? [];
           return { member, shifts, preference: preferences.get(member.employeeId), conflicting: shifts.some((shift) => conflicts.has(shift.id)) };
@@ -309,7 +313,11 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
                 {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
                 <HolidayRowAction holidays={holidays} employeeId={m.employeeId} name={m.name} date={date} hasShift={shifts.length > 0} className="my-0.5" />
                 {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
-                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && (
+                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && !allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
+                  // 希望は丸めずそのまま見せ、反映はしない。刻みに合う時刻を選んで勤務を追加してもらう
+                  <p className="text-xs text-warn-text" data-testid="shift-preference-off-grid">希望の時刻は{step}分刻みではないため、自動では反映できません。勤務を追加して時刻を選んでください。</p>
+                )}
+                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
                   <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
                     disabled={drag !== null} data-testid="shift-apply-preference"
                     onClick={() => onEdit({ employeeId: m.employeeId, date, proposedTimes: {

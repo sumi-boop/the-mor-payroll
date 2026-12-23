@@ -9,9 +9,11 @@ import { sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
 import { dayLabel, minutesLabel } from "../kit";
 import type { BoardDay, BoardView } from "./shift-views";
 import type { ShiftTarget } from "./shift-editor";
+import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { DraggableShift, timelineTime } from "./draggable-shift";
 import { HolidayRowAction } from "./holiday-row-action";
 import type { LegalHolidays } from "./use-legal-holidays";
+import { isIntervalOnGrid } from "./shift-drag";
 
 export type TimelineRow = {
   member: BoardView["members"][number];
@@ -23,7 +25,7 @@ export type TimelineRow = {
 const MINUTE_MS = 60_000;
 const HOUR = 60;
 
-export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holidays }: {
+export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holidays, step = DEFAULT_SHIFT_TIME_STEP }: {
   holidays?: LegalHolidays;
   date: string;
   day: BoardDay | undefined;
@@ -31,6 +33,8 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
   onEdit: (target: ShiftTarget) => void;
   drag: ShiftTarget | null;
   published: boolean;
+  /** 勤務時間の刻み(分)。ドラッグと空き枠の開始時刻の候補に使う */
+  step?: number;
 }) {
   const [fullDay, setFullDay] = useState(false);
   const midnight = parseJst(date, "00:00").getTime();
@@ -70,14 +74,18 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
     const rect = e.currentTarget.getBoundingClientRect();
     const pointerMinute = start + ((e.clientX - rect.left) / rect.width) * (DAY_MINUTES - start);
     const time = e.detail && pointerMinute >= 0 && pointerMinute < DAY_MINUTES
-      ? fromMinutes(Math.floor(pointerMinute / 30) * 30) : undefined;
+      ? fromMinutes(Math.floor(pointerMinute / step) * step) : undefined;
     onEdit({ employeeId, date, suggestedStart: time });
   }
 
   return (
     <div className="mt-3 hidden min-w-0 md:block" data-testid="shift-timeline">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>{published ? "バーをドラッグして時刻を変更できます。" : "バーをドラッグして時刻を変更。点線の希望バーを押すと下書きに反映します。"}</span>
+        <span>
+          {published ? `バーをドラッグして${step}分刻みで時刻を変更できます。` : `バーをドラッグして${step}分刻みで時刻を変更。点線の希望バーを押すと下書きに反映します。`}
+          {entries.some(({ scheduled }) => scheduled.some(({ range }) => !isIntervalOnGrid(range, step))) &&
+            <span className="block text-warn-text" data-testid="shift-off-grid-note">{step}分刻み外の勤務は点線で表示します。ドラッグできないため、クリックして編集画面で時刻を選び直してください。</span>}
+        </span>
         <span className="flex flex-wrap items-center gap-x-4">
           <button type="button" className="min-h-9 text-xs text-primary underline-offset-4 hover:underline" aria-pressed={fullDay} onClick={() => setFullDay((cur) => !cur)}>
             {fullDay ? "表示時間を戻す" : "深夜・早朝を表示"}
@@ -133,6 +141,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                     {scheduled.length > 0 && <button type="button" disabled={drag !== null} className="mt-1 self-start text-xs text-primary hover:underline" onClick={() => onEdit({ employeeId: member.employeeId, date, addSlot: true })}>勤務枠を追加</button>}
                     {wish && <p className="text-xs text-muted-foreground">希望 {timelineTime(minutes(wish.startAt))}〜{timelineTime(minutes(wish.endAt))}</p>}
                     <HolidayRowAction holidays={holidays} employeeId={member.employeeId} name={member.name} date={date} hasShift={scheduled.length > 0} className="mt-1" />
+                    {wish && !allOnShiftTimeGrid(step, preference?.startTime, preference?.endTime) && <p className="text-xs text-warn-text" data-testid="shift-preference-off-grid">{step}分刻み外の希望のため反映不可。勤務を追加して時刻を選んでください</p>}
                   </div>
                   <div className="relative" style={lineStyle}>
                     {scheduled.length ? scheduled.map(({ shift: row, range }) => (
@@ -140,6 +149,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                         range={range}
                         disabled={drag !== null}
                         axis={{ start, end }}
+                        step={step}
                         label={`${member.name} ${dayLabel(date)}の勤務を編集`}
                         onEdit={(times, mode) => onEdit({
                           employeeId: member.employeeId,
@@ -160,7 +170,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                         className="absolute inset-y-0 h-full hover:bg-talmo-leaf/30 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                         data-testid="shift-timeline-slot" />
                     )}
-                    {wish && (published ? (
+                    {wish && (published || !allOnShiftTimeGrid(step, preference?.startTime, preference?.endTime) ? (
                       <span aria-hidden="true" style={position(minutes(wish.startAt), minutes(wish.endAt))}
                         className="pointer-events-none absolute bottom-1.5 h-4 rounded-sm border border-dashed border-primary bg-talmo-leaf/25" />
                     ) : (
