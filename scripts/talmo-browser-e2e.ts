@@ -149,9 +149,12 @@ async function managementTab(label: string) {
     const button = ${toggle}.getBoundingClientRect();
     const main = document.querySelector("main");
     const heading = main.querySelector("h1").getBoundingClientRect();
+    const mainLeft = main.getBoundingClientRect().left + parseFloat(getComputedStyle(main).paddingLeft);
     const aligned = ${SIDEBAR}
       ? panel.right < heading.left && Math.abs(button.left - parseFloat(getComputedStyle(main).paddingLeft)) <= 1
-      : Math.abs(button.left - heading.left) <= 1;
+      : ${MOBILE}
+        ? Math.abs(button.left - mainLeft) <= 1
+        : Math.abs(button.left - heading.left) <= 1;
     return aligned && Math.abs(panel.left - button.left) <= 1 && panel.right <= innerWidth;
   })()`))) throw new Error("管理メニューが画面の左端に揃っていない");
   await ev(`[...${list}.querySelectorAll('[role=tab]')].find(tab => tab.textContent.trim() === ${q(label)}).click()`);
@@ -348,6 +351,7 @@ async function main() {
     return `${first}〜${lastDay}`;
   });
   const configureHours = async (mode: "within" | "fixed", opening: string, closing: string) => {
+    await managementTab("営業時間と提出ルール");
     await clickText("営業時間と提出ルールを設定");
     await setById("ph-mode", mode);
     await setById("ph-open", opening);
@@ -511,9 +515,20 @@ async function main() {
   });
   // 3. 店長: シフト作成・公開
   await login("mgr-a1", "/talmo/manager");
-  const dayCell = (date: string) => `document.querySelector('[data-date=${q(date)}]')`;
+  // スマホは月間のマス(data-date)、PCは表の日付見出し(data-grid-date)。表示されているほうを返す。スマホの初期表示は日別なので、探す前に月間へ切り替える
+  const dayCell = (date: string) => `[...document.querySelectorAll('[data-date],[data-grid-date]')].find(e => e.getClientRects().length && (e.dataset.date || e.dataset.gridDate) === ${q(date)})`;
+  const monthView = () => clickText("月間");
+  const openBulk = () => ev(`(() => { const d = [...document.querySelectorAll('summary')].find(s => s.textContent.trim() === '一括操作').parentElement; d.open = true; return true; })()`);
+  // スマホの店舗・期間は「変更」で開く。PCは常に出ている
+  const openContext = async () => {
+    if (!MOBILE) return;
+    await ev(`(() => { const t = document.querySelector('[data-testid=manager-context-toggle]'); if (t && t.getAttribute('aria-expanded') !== 'true') t.click(); return true; })()`);
+    await sleep(150);
+  };
   const shiftEditor = "document.querySelector('[data-testid=shift-editor]')";
   const staffShiftAction = async (kind: "add" | "edit", name: string) => {
+    // スマホの日別では、勤務のないスタッフは閉じた一覧の中にある
+    await ev(`document.querySelectorAll('[data-testid=shift-idle-staff]').forEach(d => { d.open = true; })`);
     const button = `[...document.querySelectorAll('[data-testid=shift-${kind}]')].find(b => b.getClientRects().length && !b.disabled && b.getAttribute('aria-label')?.startsWith(${q(name + " ")}))`;
     await waitFor(button, `${name}の勤務`);
     await ev(`(${button}).click()`);
@@ -541,6 +556,7 @@ async function main() {
     await waitFor(`!${shiftEditor} && ${bodyHas(message)}`, message);
   };
   await check("店長: 希望を見てシフト作成・固定勤務反映・公開", async () => {
+    await monthView();
     await waitFor(dayCell(prefWork), "月間表示の日付");
     await ev(`${dayCell(prefWork)}.click()`);
     await waitFor(bodyHas("希望 10:00"), "従業員の希望");
@@ -561,7 +577,8 @@ async function main() {
     await waitFor(`${shiftEditor}.querySelector('h2')?.textContent === '勤務を削除'`, "削除の確認");
     await clickText("削除する", shiftEditor);
     await savedShift("勤務を削除しました");
-    await clickText("月間");
+    await monthView();
+    await waitFor(dayCell(jstToday), "月間表示の今日");
     await ev(`${dayCell(jstToday)}.click()`);
     if (MOBILE) {
       await staffShiftAction("add", "試験 二郎");
@@ -609,6 +626,7 @@ async function main() {
       await clickText("下書きを保存", shiftEditor);
       await savedShift("下書きを保存しました");
     }
+    await openBulk();
     await clickText("固定勤務を反映");
     await waitFor(bodyHas("固定勤務を反映しました"), "固定勤務");
     await shot("manager-shift-draft");
@@ -662,13 +680,17 @@ async function main() {
     // シフト作成タブへ戻り、月間表示で不足の日が示される(必要人数 > 配置人数)
     await managementTab("シフト作成");
     await waitFor(`document.querySelector('[data-testid="shift-view-heading"]')`, "シフト表示");
-    await clickText("月間");
-    await waitFor(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]')`, "月間表示の不足");
-    const label = await ev<string>(`document.querySelector('[data-testid="shift-month"] [data-shortage="1"]').getAttribute('aria-label')`);
+    await monthView();
+    // 表示されている月間(スマホ=マス、PC=表の日付見出し)の不足の日
+    const shortDay = `[...document.querySelectorAll('[data-shortage="1"]')].find(e => e.getClientRects().length)`;
+    await waitFor(shortDay, "月間表示の不足");
+    const label = await ev<string>(`(${shortDay}).getAttribute('aria-label')`);
     if (!/不足\d+人/.test(label)) throw new Error(`不足の表示がない: ${label}`);
     await shot("manager-month-shortage");
     await clickText("週間");
-    await waitFor(`document.querySelector('[data-testid="shift-week"]')?.innerText.includes('試験 一郎') && document.querySelector('[data-testid="shift-week"]')?.innerText.includes('09:30')`, "週間表示に出勤者と時間");
+    // 表示されている週間(スマホ=一覧、PC=表)
+    const weekView = `[...document.querySelectorAll('[data-testid="shift-week"],[data-testid="shift-grid"]')].find(e => e.getClientRects().length)`;
+    await waitFor(`(${weekView})?.innerText.includes('試験 一郎') && (${weekView})?.innerText.includes('09:30')`, "週間表示に出勤者と時間");
     await shot("manager-week");
     return "重複拒否→保存→月間・週間に不足";
   });
@@ -691,6 +713,7 @@ async function main() {
     await clickText("持ち場別の人数を保存");
     await waitFor(bodyHas("持ち場別の必要人数を保存しました"), "持ち場別の必要人数");
     await managementTab("シフト作成");
+    await monthView();
     await waitFor(dayCell(jstToday), "月間表示の日付");
     await ev(`${dayCell(jstToday)}.click()`);
     await waitFor(`${bodyHas("持ち場別の配置")} && ${bodyHas("予算 10,000円")}`, "日別の配置と予算");
@@ -846,6 +869,7 @@ async function main() {
     await check("店長: Tabキーだけで主要操作へ到達できる", async () => {
       await nav("/talmo/manager");
       await waitFor(bodyHas("架空・本店"), "店長画面");
+      await openContext(); // スマホでは店舗・期間の入力欄は閉じているので、先に開く
       const seen = new Set<string>();
       for (let i = 0; i < 40; i++) {
         for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
@@ -1075,6 +1099,7 @@ async function main() {
       body: JSON.stringify({ storeId, slots: [{ weekday: storeWeekday, startTime: "12:00", endTime: "14:00", headcount: 1 }] }),
     });
     if (requirements.status !== 200) throw new Error("試験日の必要人数を保存できない");
+    await openContext();
     await clickText("期間を追加");
     await setById("np-start", date);
     await setById("np-end", date);
@@ -1093,9 +1118,10 @@ async function main() {
 
     await login("mgr-a1", "/talmo/manager");
     await selectOptionText("mgr-period", date);
+    await monthView();
     await waitFor(dayCell(date), "シフト表の日付");
     await ev(`${dayCell(date)}.click()`);
-    await ev(`[...document.querySelectorAll('summary')].find(s => s.textContent.trim() === '一括操作').click()`);
+    await openBulk();
     await clickText("選択日の不足枠を埋める");
     await waitFor(bodyHas("1件を下書きに追加"), "不足枠の下書きが入る");
     await clickText("勤務枠を追加");

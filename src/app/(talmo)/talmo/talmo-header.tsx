@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { Bell } from "lucide-react";
+import { Bell, ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { LogoutButton } from "@/app/(app)/logout-button";
 import { homePathFor } from "@/lib/talmo/home";
@@ -16,6 +16,8 @@ const LINKS: Record<string, { href: string; label: string }[]> = {
   ],
   payroll: [{ href: "/talmo/payroll", label: "給与管理" }],
 };
+
+const MOBILE_LABELS: Record<string, string> = { "/talmo/employee": "打刻・申請" };
 
 /** お知らせの未読件数(30秒ごと・画面移動時・既読化の通知で更新)。0件のときは数を出さない */
 function useUnreadCount(pathname: string) {
@@ -42,6 +44,8 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
   const pathname = usePathname();
   const unread = useUnreadCount(pathname);
   const employeeHome = role === "employee" && pathname === "/talmo/employee";
+  // 店舗管理画面のみ、スマホ幅でナビを短い表記+アイコンにして全リンクを収める(md以上は従来表示)
+  const managerCompact = role === "manager" && pathname === "/talmo/manager";
   return (
     <header className="border-b border-talmo-divider bg-card pt-[env(safe-area-inset-top)] text-foreground">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2 focus:text-primary">
@@ -69,25 +73,48 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
             <Link
               key={l.href}
               href={l.href}
+              aria-label={managerCompact ? l.label : undefined}
               aria-current={pathname === l.href ? "page" : undefined}
               className={cn("inline-flex min-h-11 shrink-0 items-center border-b-2 px-3 py-2 text-sm", pathname === l.href ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
             >
-              {l.label}
+              {managerCompact ? (
+                <>
+                  <span aria-hidden="true" className="md:hidden">{MOBILE_LABELS[l.href] ?? l.label}</span>
+                  <span aria-hidden="true" className="hidden md:inline">{l.label}</span>
+                </>
+              ) : l.label}
             </Link>
           ))}
           <Link
             href="/account/two-factor"
-            className="ml-auto inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent px-3 py-2 text-sm hover:text-primary"
+            aria-label={managerCompact ? "セキュリティ設定" : undefined}
+            className={cn("ml-auto inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent px-3 py-2 text-sm hover:text-primary", managerCompact && "min-w-11 justify-center px-2 md:px-3")}
           >
-            セキュリティ設定
+            {managerCompact ? (
+              <>
+                <ShieldCheck className="size-5 md:hidden" strokeWidth={1.75} aria-hidden="true" />
+                <span aria-hidden="true" className="hidden md:inline">セキュリティ設定</span>
+              </>
+            ) : "セキュリティ設定"}
           </Link>
           <Link
             href="/talmo/notifications"
+            aria-label={managerCompact ? (unread > 0 ? `お知らせ、未読${unread}件` : "お知らせ") : undefined}
             aria-current={pathname === "/talmo/notifications" ? "page" : undefined}
-            className={cn("flex min-h-11 shrink-0 items-center gap-1 border-b-2 px-3 py-2 text-sm", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
+            className={cn("flex min-h-11 shrink-0 items-center gap-1 border-b-2 px-3 py-2 text-sm", managerCompact && "relative min-w-11 justify-center px-2 md:px-3", pathname === "/talmo/notifications" ? "border-primary font-semibold text-primary" : "border-transparent hover:text-primary")}
           >
-            お知らせ
-            {unread > 0 && <span className="rounded-sm bg-accent px-1.5 text-xs font-bold text-accent-foreground" aria-label={`未読${unread}件`}>{unread > 99 ? "99+" : unread}</span>}
+            {managerCompact ? (
+              <>
+                <Bell className="size-5 md:hidden" strokeWidth={1.75} aria-hidden="true" />
+                <span aria-hidden="true" className="hidden md:inline">お知らせ</span>
+                {unread > 0 && <span className="absolute right-0 top-1 min-w-4 rounded-sm bg-accent px-1 text-center text-[0.65rem] leading-4 font-bold text-accent-foreground md:static md:min-w-0 md:px-1.5 md:text-xs md:leading-normal" aria-hidden="true">{unread > 99 ? "99+" : unread}</span>}
+              </>
+            ) : (
+              <>
+                お知らせ
+                {unread > 0 && <span className="rounded-sm bg-accent px-1.5 text-xs font-bold text-accent-foreground" aria-label={`未読${unread}件`}>{unread > 99 ? "99+" : unread}</span>}
+              </>
+            )}
           </Link>
         </div>
       </nav>

@@ -9,12 +9,14 @@ export function ManagementMenu({
   filters,
   tabs,
 }: {
-  filters: ReactNode;
+  /** 全機能で共通の絞り込み。関数にすると、開いている機能に応じて出し分けられる(null なら何も出さない) */
+  filters?: ReactNode | ((activeTab: string) => ReactNode);
   tabs: { value: string; label: string; content: ReactNode }[];
 }) {
   const [value, setValue] = useState(tabs[0].value);
   const [open, setOpen] = useState(false);
   const menuId = useId();
+  const filterNode = typeof filters === "function" ? filters(value) : filters;
   const menu = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
 
@@ -69,9 +71,9 @@ export function ManagementMenu({
           ))}
         </Tabs.List>
       </div>
-      <div className="min-w-0 lg:col-start-2 lg:row-start-2">{filters}</div>
+      {filterNode ? <div className="min-w-0 lg:col-start-2 lg:row-start-2">{filterNode}</div> : null}
       {tabs.map((tab) => (
-        <Tabs.Content key={tab.value} value={tab.value} className="flex min-w-0 flex-col gap-3 focus-visible:outline-none lg:col-start-2 lg:row-start-3">
+        <Tabs.Content key={tab.value} value={tab.value} className={`flex min-w-0 flex-col gap-3 focus-visible:outline-none lg:col-start-2 ${filterNode ? "lg:row-start-3" : "lg:row-start-2"}`}>
           {tab.content}
         </Tabs.Content>
       ))}

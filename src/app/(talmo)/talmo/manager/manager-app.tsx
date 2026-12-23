@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, Plus } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { ChevronDown, Plus, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { fromMinutes, toMinutes } from "@/lib/talmo/staffing";
@@ -71,6 +71,12 @@ export function ManagerApp() {
     void loadStores();
   }, [loadStores]);
 
+  useEffect(() => {
+    if (!created) return;
+    const timer = setTimeout(() => setCreated(false), 6000);
+    return () => clearTimeout(timer);
+  }, [created]);
+
   const store = stores?.find((s) => s.id === storeId);
   const period = store?.periods.find((p) => p.id === periodId) ?? store?.periods[0];
 
@@ -81,27 +87,21 @@ export function ManagerApp() {
     </div>
   ) : <p className="text-sm lg:col-start-2">読み込み中…</p>;
   if (stores.length === 0) return <p className="text-sm text-muted-foreground lg:col-start-2">担当店舗がありません</p>;
-  const filters = (
-    <section aria-label="店舗とシフト期間">
-      <div className="grid items-end gap-3 sm:grid-cols-[minmax(9rem,1fr)_minmax(13rem,1.5fr)_auto]">
-        <Field label="店舗" htmlFor="mgr-store">
-          <select id="mgr-store" className={selectCls} value={storeId} onChange={(e) => { setStoreId(e.target.value); setPeriodId(""); setNewPeriod(false); setCreated(false); }}>
-            {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-        </Field>
-        <Field label="シフト期間" htmlFor="mgr-period">
-          <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => { setPeriodId(e.target.value); setCreated(false); }} disabled={!store?.periods.length}>
-            {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
-          </select>
-        </Field>
-        {period && <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={() => { setNewPeriod((open) => !open); setCreated(false); }}><Plus aria-hidden="true" />期間を追加</Button>}
-      </div>
-      {store && <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} />}
-      {period?.submitDeadline && <p className="mt-2 text-xs text-muted-foreground">希望提出の目安 {new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
-      {created && <p role="status" className="mt-2 text-sm text-primary">期間を作成しました</p>}
-      {(!period || newPeriod) && <NewPeriod key={storeId} storeId={storeId} onCreated={async (id) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); }} />}
-    </section>
-  );
+  const deadlineText = period?.submitDeadline ? new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  const onCreated = async (id: string) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); };
+  // 機能ごとに必要な絞り込みだけを出す。period: 店舗+期間 / store: 店舗のみ / それ以外(店舗に依存しない機能)は何も出さない
+  const SCOPE: Record<string, "period" | "store"> = { shift: "period", att: "period", fix: "period", close: "period", cover: "store", commute: "store", planning: "store", positions: "store", hours: "store", periods: "store" };
+  const filters = (active: string) => {
+    const scope = SCOPE[active];
+    if (!scope) return null;
+    return (
+      <ManagerContext key={active} scope={scope} stores={stores} store={store} period={scope === "period" ? period : undefined} deadlineText={deadlineText} created={created} newPeriod={newPeriod}
+        onStore={(id) => { setStoreId(id); setPeriodId(""); setNewPeriod(false); setCreated(false); }}
+        onPeriod={(id) => { setPeriodId(id); setCreated(false); }}
+        onToggleNewPeriod={() => { setNewPeriod((open) => !open); setCreated(false); }}
+        newPeriodForm={<NewPeriod key={storeId} storeId={storeId} onCreated={onCreated} />} />
+    );
+  };
   return (
     <ManagementMenu
       key={period ? "with-period" : "no-period"}
@@ -116,6 +116,13 @@ export function ManagerApp() {
               { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
             ]
           : []),
+        ...(store ? [{ value: "periods", label: "シフト期間の追加", content: (
+          <Section title="シフト期間の追加">
+            {deadlineText && <p className="mb-2 text-sm text-muted-foreground">表示中の期間の希望提出の目安 {deadlineText}</p>}
+            <NewPeriod key={storeId} storeId={storeId} onCreated={onCreated} />
+          </Section>
+        ) }] : []),
+        ...(store ? [{ value: "hours", label: "営業時間と提出ルール", content: <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} /> }] : []),
         ...(store ? [{ value: "planning", label: "勤務パターン・予算", content: <ShiftPlanningSettings key={store.id} storeId={store.id} current={store} onSaved={loadStores} /> }] : []),
         ...(store ? [{ value: "positions", label: "持ち場別の必要人数", content: <PositionStaffingEditor key={store.id} storeId={store.id} positions={store.positionStaffing} onSaved={loadStores} /> }] : []),
         { value: "staffing", label: "必要人数", content: <StaffingEditor key={`st${storeId}`} onSaved={loadStores} /> },
@@ -125,6 +132,67 @@ export function ManagerApp() {
         { value: "accounts", label: "メンバー招待", content: <AccountsPanel isPayroll={false} /> },
       ]}
     />
+  );
+}
+
+const md = (date: string) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+
+/**
+ * 店舗・期間の文脈。スマホは「店舗名 ・ 期間」の1行と「変更」ボタンだけ。押すと同じ入力欄がその場で開く(入力欄は1組だけで、CSSで出し分けるだけ)。
+ * PCは同じ入力欄を1行に並べて常に出す。
+ */
+function ManagerContext({ scope, stores, store, period, deadlineText, created, newPeriod, onStore, onPeriod, onToggleNewPeriod, newPeriodForm }: {
+  scope: "period" | "store";
+  stores: StoreInfo[];
+  store: StoreInfo | undefined;
+  period: PeriodInfo | undefined;
+  deadlineText: string;
+  created: boolean;
+  newPeriod: boolean;
+  onStore: (id: string) => void;
+  onPeriod: (id: string) => void;
+  onToggleNewPeriod: () => void;
+  newPeriodForm: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const summary = [store?.name, scope === "period" && period ? `${md(period.startDate)}〜${md(period.endDate)}` : null].filter(Boolean).join(" ・ ");
+  return (
+    <section aria-label="店舗とシフト期間" onKeyDown={(e) => { if (open && e.key === "Escape") { setOpen(false); toggle.current?.focus(); } }}>
+      <div className="flex min-h-11 items-center justify-between gap-2 rounded-lg bg-talmo-leaf px-3 md:hidden">
+        <p className="min-w-0 truncate text-sm font-bold text-primary" data-testid="manager-context-summary">
+          {summary}
+          {scope === "period" && period && <span className="ml-2 text-xs font-medium">{period.status === "published" ? "公開済み" : "下書き"}</span>}
+        </p>
+        <button ref={toggle} type="button" aria-expanded={open} aria-controls={panelId} data-testid="manager-context-toggle"
+          aria-label={scope === "period" ? "店舗とシフト期間を変更する" : "店舗を変更する"}
+          onClick={() => setOpen((cur) => !cur)}
+          className="flex min-h-11 shrink-0 items-center gap-1 px-2 text-sm font-bold text-primary focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none">
+          <SlidersHorizontal className="size-4" aria-hidden="true" />変更
+        </button>
+      </div>
+      <div id={panelId} className={open ? "mt-3 grid gap-3" : "hidden md:flex md:flex-wrap md:items-end md:gap-3"}>
+        <Field label="店舗" htmlFor="mgr-store" className="md:w-56">
+          <select id="mgr-store" className={selectCls} value={store?.id ?? ""} onChange={(e) => onStore(e.target.value)}>
+            {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </Field>
+        {scope === "period" && (
+          <>
+            <Field label="シフト期間" htmlFor="mgr-period" className="md:w-72">
+              <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => onPeriod(e.target.value)} disabled={!store?.periods.length}>
+                {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
+              </select>
+            </Field>
+            <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={onToggleNewPeriod}><Plus aria-hidden="true" />期間を追加</Button>
+            {deadlineText && <p className="text-xs text-muted-foreground md:pb-3">希望提出の目安 {deadlineText}</p>}
+          </>
+        )}
+      </div>
+      {created && <p role="status" className="mt-2 text-sm font-medium text-primary">期間を作成しました</p>}
+      {scope === "period" && newPeriod && newPeriodForm}
+    </section>
   );
 }
 
@@ -282,7 +350,6 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
             <span className="text-sm text-muted-foreground">{published ? `公開済み 第${board.period.publishedVersion}版` : "下書き"}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {!published && <Button type="button" variant="ghost" className="min-h-11 px-2" disabled={act.phase === "saving"} onClick={applyFixed}>固定勤務を反映</Button>}
             <Button type="button" id="shift-add-button" variant="outline" className="min-h-11" disabled={board.members.length === 0 || act.phase === "saving"} onClick={() => openEditor({ employeeId: board.members[0].employeeId, date: selectedDate ?? initialDate })}><Plus aria-hidden="true" />勤務を追加</Button>
             {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>公開する</Button>}
           </div>
@@ -291,6 +358,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
           <details className="mb-3 rounded-md border border-talmo-divider px-3 py-2">
             <summary className="cursor-pointer text-sm font-medium">一括操作</summary>
             <div className="mt-2 flex flex-wrap gap-2">
+              <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={applyFixed}>固定勤務を反映</Button>
               <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("reflect-preferences")}>既存の希望を反映</Button>
               <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("copy-previous-week")}>前週をコピー</Button>
               <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void bulkDraft("fill-staffing-gaps")}>選択日の不足枠を埋める</Button>
@@ -318,7 +386,10 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
               <StatusLine phase={dragAct.phase} message={dragAct.message} />
             </>
           )} />
-        <LegalHolidayPanel key={selectedDate ?? initialDate} holidays={holidays} defaultDate={selectedDate ?? initialDate} min={addDays(startDate, -6)} max={addDays(endDate, 6)} members={board.members.map((m) => ({ employeeId: m.employeeId, name: m.name }))} />
+        <details className="mt-4 border-t border-talmo-divider">
+          <summary className="flex min-h-11 cursor-pointer items-center text-sm font-semibold">法定休日をまとめて指定</summary>
+          <LegalHolidayPanel key={selectedDate ?? initialDate} holidays={holidays} defaultDate={selectedDate ?? initialDate} min={addDays(startDate, -6)} max={addDays(endDate, 6)} members={board.members.map((m) => ({ employeeId: m.employeeId, name: m.name }))} />
+        </details>
       </section>
       <details className="group border-t border-talmo-divider">
         <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">

@@ -11,8 +11,9 @@ import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
 import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { type PlannedBreak, sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
-import { StatusLine, dayLabel, hhmm, jstDay, minutesLabel, yen } from "../kit";
+import { StatusLine, dayLabel, hhmm, jstDay, yen } from "../kit";
 import { ShiftTimeline } from "./shift-timeline";
+import { ShiftGrid } from "./shift-grid";
 import { HolidayRowAction } from "./holiday-row-action";
 import type { LegalHolidays } from "./use-legal-holidays";
 import type { ShiftTarget } from "./shift-editor";
@@ -61,7 +62,7 @@ function countText(day: BoardDay, basis: BoardView["staffingBasis"]) {
 /** 不足の表示(色だけに頼らず「不足」の文字と記号を付ける) */
 function StaffingStatus({ day }: { day: BoardDay }) {
   if (day.required === 0) return null;
-  return day.shortage > 0 ? <span className="font-semibold text-warn-text">不足{day.shortage}人</span> : <span className="text-primary">充足</span>;
+  return day.shortage > 0 ? <span className="rounded-sm bg-[#c0392b] px-1.5 py-0.5 font-bold text-white">不足{day.shortage}人</span> : <span className="font-medium text-primary">充足</span>;
 }
 
 export function ShiftViews({
@@ -82,7 +83,8 @@ export function ShiftViews({
   dragNotice: React.ReactNode;
 }) {
   const { startDate, endDate } = board.period;
-  const [view, setView] = useState<ViewKind>("month");
+  // スマホは日別の確認が主。この画面は店長の取得後にだけ描画されるので、初回描画で画面幅(CSSと同じ768px)を読んでよい
+  const [view, setView] = useState<ViewKind>(() => (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches ? "day" : "month"));
   const dayHeading = useRef<HTMLHeadingElement>(null);
   const byDate = useMemo(() => new Map(board.days.map((d) => [d.date, d])), [board.days]);
   const assignmentsByDate = useMemo(() => {
@@ -120,14 +122,14 @@ export function ShiftViews({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div role="group" aria-label="表示の切り替え" className="flex gap-4 border-b border-talmo-divider">
+        <div role="group" aria-label="表示の切り替え" className="inline-flex rounded-lg bg-talmo-paper p-1">
           {(Object.keys(VIEW_LABEL) as ViewKind[]).map((k) => (
             <button
               key={k}
               type="button"
               aria-pressed={view === k}
               onClick={() => setView(k)}
-              className={`-mb-px min-h-11 border-b-2 px-1 text-sm font-medium ${view === k ? "border-primary font-bold text-primary" : "border-transparent hover:text-primary"}`}
+              className={`min-h-9 min-w-16 rounded-md px-3 text-sm font-bold focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none ${view === k ? "bg-primary text-white shadow-sm" : "text-muted-foreground hover:text-primary"}`}
             >
               {VIEW_LABEL[k]}
             </button>
@@ -143,9 +145,15 @@ export function ShiftViews({
       {board.conflicts.length > 0 && <p className="text-sm text-warn-text">他店舗との勤務時間の重複 {new Set(board.conflicts.map((c) => c.shiftId)).size}件</p>}
       {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">期間内の人員不足　{total}日</p>}
 
-      {view === "month" && <MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} />}
+      {view !== "day" && (
+        <div className="hidden md:block">
+          <ShiftGrid board={board} label={heading} selected={anchor} byDate={byDate} inPeriod={inPeriod} holidays={holidays} drag={drag} onEdit={onEdit} onOpenDay={openDay}
+            dates={view === "month" ? monthDays(monthOf(anchor)) : Array.from({ length: 7 }, (_, i) => addDays(addDays(anchor, -weekdayNo(anchor)), i))} />
+        </div>
+      )}
+      {view === "month" && <div className="md:hidden"><MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} /></div>}
       {view === "week" && (
-        <ul className="divide-y divide-talmo-divider" data-testid="shift-week">
+        <ul className="divide-y divide-talmo-divider md:hidden" data-testid="shift-week">
           {Array.from({ length: 7 }, (_, i) => addDays(addDays(anchor, -weekdayNo(anchor)), i)).map((date) => {
             const day = byDate.get(date);
             const shifts = assignmentsByDate.get(date) ?? [];
@@ -160,7 +168,7 @@ export function ShiftViews({
                     {shifts.map((shift) => (
                       <span key={shift.id} className="flex flex-wrap items-baseline gap-x-2">
                         <span className="font-medium">{staffNames.get(shift.employeeId) ?? "担当店舗から外れたスタッフ"}</span>
-                        <span className="tabular-nums">{shiftHours(shift)}</span>
+                        <span className={`rounded px-1.5 font-bold tabular-nums ${board.period.status === "published" ? "bg-[#1b3f8f] text-white" : "border border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a]"}`}>{shiftHours(shift)}</span>
                       </span>
                     ))}
                   </span>}
@@ -247,6 +255,59 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
   for (const employeeId of assignments.keys()) {
     if (!members.some((m) => m.employeeId === employeeId)) members.push({ employeeId, name: "担当店舗から外れたスタッフ", kind: "" });
   }
+  const published = board.period.status === "published";
+  const renderRow = (m: (typeof members)[number]) => {
+    const shifts = assignments.get(m.employeeId) ?? [];
+    const shift = shifts[0];
+    const preference = preferences.get(m.employeeId);
+    const planned = sumPlannedShifts(shifts.map((row) => ({ ...row, startAt: new Date(row.startAt), endAt: new Date(row.endAt) })));
+    const plannedBreak = shifts.reduce((sum, row) => sum + (row.plannedBreakMinutes ?? 0), 0);
+    const shortage = planned.unspecified ? 0 : Math.max(0, statutoryBreakMinutes(planned.minutes) - plannedBreak);
+    return (
+      <li key={m.employeeId} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-2.5">
+        <div className="min-w-0 break-words">
+          <p className={`text-sm ${shifts.length ? "font-bold" : "font-medium"}`}>{m.name}{m.kind === "support" && <span className="ml-1 text-xs font-normal text-muted-foreground">応援</span>}</p>
+          {shift && conflicts.has(shift.id) && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
+          {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
+          {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+          <HolidayRowAction holidays={holidays} employeeId={m.employeeId} name={m.name} date={date} hasShift={shifts.length > 0} className="my-0.5" />
+          {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
+          {!published && preference?.kind === "work" && preference.startTime && preference.endTime && !allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
+            // 希望は丸めずそのまま見せ、反映はしない。刻みに合う時刻を選んで勤務を追加してもらう
+            <p className="text-xs text-warn-text" data-testid="shift-preference-off-grid">希望の時刻は{step}分刻みではないため、自動では反映できません。勤務を追加して時刻を選んでください。</p>
+          )}
+          {!published && preference?.kind === "work" && preference.startTime && preference.endTime && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && !(holidays?.data?.payrollApplies && holidays.isMarked(m.employeeId, date)) && (
+            <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
+              disabled={drag !== null} data-testid="shift-apply-preference"
+              onClick={() => onEdit({ employeeId: m.employeeId, date, proposedTimes: {
+                startTime: preference.startTime!, endTime: preference.endTime!, breakOffsetMinutes: 0, source: "preference",
+              } })}>希望を下書きに反映</Button>
+          )}
+        </div>
+        <div className="grid justify-items-end gap-1 text-right">
+          {(shifts.length ? shifts : [undefined]).map((row) => <Button key={row?.id ?? "add"} type="button" variant={row ? "ghost" : "outline"}
+            className={`min-h-11 tabular-nums ${row ? `px-3 text-base font-bold ${published ? "bg-[#1b3f8f] text-white hover:bg-[#15337a] hover:text-white" : "border-2 border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a] hover:bg-[#dbe6fb]"}` : ""}`}
+            disabled={drag !== null}
+            aria-label={`${m.name} ${dayLabel(date)}の勤務を${row ? "編集" : "追加"}`}
+            data-testid={row ? "shift-edit" : "shift-add"}
+            onClick={() => onEdit({ employeeId: m.employeeId, date, slot: row?.slot })}>
+            {row ? shiftHours(row) : <><Plus aria-hidden="true" />追加</>}
+          </Button>)}
+          {shifts.length > 0 && <Button type="button" variant="ghost" className="min-h-10 text-xs" disabled={drag !== null}
+            onClick={() => onEdit({ employeeId: m.employeeId, date, addSlot: true })}>勤務枠を追加</Button>}
+          {shifts.length === 1 && shift && shift.plannedBreakMinutes === null && <p className="text-xs text-muted-foreground">休憩未設定</p>}
+          {shifts.length > 1 && planned.unspecified && <p className="text-xs text-muted-foreground">休憩未設定</p>}
+          {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
+        </div>
+      </li>
+    );
+  };
+  // 勤務(または希望)のある人を上に。勤務のない人は閉じた一覧にまとめ、追加と法定休日はそこから押せる
+  const working = members.filter((m) => assignments.has(m.employeeId));
+  // 勤務のない人は、希望や法定休日の印がある人を先に(並びは元の順のまま)
+  const hasNote = (m: (typeof members)[number]) => preferences.has(m.employeeId) || (!!holidays?.ready && holidays.isMarked(m.employeeId, date));
+  const rest = members.filter((m) => !assignments.has(m.employeeId));
+  const idle = [...rest.filter(hasNote), ...rest.filter((m) => !hasNote(m))];
   return (
     <section aria-labelledby="shift-day-title">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-talmo-divider pb-2">
@@ -258,7 +319,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
           </span>
         )}
       </div>
-      {holidays?.ready && <p className="mt-2 text-xs text-muted-foreground">法定休日は、「法定休日にする」を押した日だけに付きます。{!holidays.data?.payrollApplies && "従業員の法定休日は無効のため、印は給与計算に使われません。"}</p>}
+      {holidays?.ready && !holidays.data?.payrollApplies && <p className="mt-2 hidden text-xs text-muted-foreground md:block">従業員の法定休日は無効のため、印は給与計算に使われません。</p>}
       {holidays && holidays.source === "row" && <StatusLine phase={holidays.act.phase} message={holidays.act.message} />}
       {unplacedBreaks > 0 && <p className="mt-2 text-xs text-warn-text">休憩開始が未設定の勤務が{unplacedBreaks}件あり、その休憩は配置人数に反映されていません。</p>}
       {board.planningCost && <PlanningCost cost={board.planningCost} date={date} />}
@@ -294,55 +355,18 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
           const shifts = assignments.get(member.employeeId) ?? [];
           return { member, shifts, preference: preferences.get(member.employeeId), conflicting: shifts.some((shift) => conflicts.has(shift.id)) };
         })} />}
-      <ul className="divide-y divide-talmo-divider md:hidden" aria-label={`${dayLabel(date)}のスタッフ`}>
-        {members.map((m) => {
-          const shifts = assignments.get(m.employeeId) ?? [];
-          const shift = shifts[0];
-          const preference = preferences.get(m.employeeId);
-          const planned = sumPlannedShifts(shifts.map((row) => ({
-            ...row, startAt: new Date(row.startAt), endAt: new Date(row.endAt),
-          })));
-          const plannedBreak = shifts.reduce((sum, row) => sum + (row.plannedBreakMinutes ?? 0), 0);
-          const shortage = planned.unspecified ? 0 : Math.max(0, statutoryBreakMinutes(planned.minutes) - plannedBreak);
-          return (
-            <li key={m.employeeId} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-3">
-              <div className="min-w-0 break-words">
-                <p className="text-sm font-semibold">{m.name}{m.kind === "support" && <span className="ml-1 text-xs font-normal text-muted-foreground">応援</span>}</p>
-                {shift && conflicts.has(shift.id) && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
-                {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
-                {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
-                <HolidayRowAction holidays={holidays} employeeId={m.employeeId} name={m.name} date={date} hasShift={shifts.length > 0} className="my-0.5" />
-                {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
-                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && !allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
-                  // 希望は丸めずそのまま見せ、反映はしない。刻みに合う時刻を選んで勤務を追加してもらう
-                  <p className="text-xs text-warn-text" data-testid="shift-preference-off-grid">希望の時刻は{step}分刻みではないため、自動では反映できません。勤務を追加して時刻を選んでください。</p>
-                )}
-                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && !(holidays?.data?.payrollApplies && holidays.isMarked(m.employeeId, date)) && (
-                  <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
-                    disabled={drag !== null} data-testid="shift-apply-preference"
-                    onClick={() => onEdit({ employeeId: m.employeeId, date, proposedTimes: {
-                      startTime: preference.startTime!, endTime: preference.endTime!, breakOffsetMinutes: 0, source: "preference",
-                    } })}>希望を下書きに反映</Button>
-                )}
-              </div>
-              <div className="grid justify-items-end gap-1 text-right">
-                {(shifts.length ? shifts : [undefined]).map((row) => <Button key={row?.id ?? "add"} type="button" variant={row ? "ghost" : "outline"} className={`min-h-11 tabular-nums ${row ? "px-2 text-primary" : ""}`}
-                  disabled={drag !== null}
-                  aria-label={`${m.name} ${dayLabel(date)}の勤務を${row ? "編集" : "追加"}`}
-                  data-testid={row ? "shift-edit" : "shift-add"}
-                  onClick={() => onEdit({ employeeId: m.employeeId, date, slot: row?.slot })}>
-                  {row ? shiftHours(row) : <><Plus aria-hidden="true" />追加</>}
-                </Button>)}
-                {shifts.length > 0 && <Button type="button" variant="ghost" className="min-h-10 text-xs" disabled={drag !== null}
-                  onClick={() => onEdit({ employeeId: m.employeeId, date, addSlot: true })}>勤務枠を追加</Button>}
-                {shifts.length === 1 && shift && <p className="text-xs text-muted-foreground">{shift.plannedBreakMinutes === null ? "休憩未設定" : `休憩 ${shift.plannedBreakMinutes}分`}</p>}
-                {shifts.length > 1 && <p className="text-xs text-muted-foreground">{planned.unspecified ? "休憩未設定" : `予定実働 ${minutesLabel(planned.minutes)}`}</p>}
-                {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
-              </div>
-            </li>
-          );
-        })}
-      </ul>
+      <div className="md:hidden" role="group" aria-label={`${dayLabel(date)}のスタッフ`}>
+        <ul className="divide-y divide-talmo-divider">{working.map(renderRow)}</ul>
+        {idle.length > 0 && (
+          <details className="group mt-2 border-t border-talmo-divider" data-testid="shift-idle-staff">
+            <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">
+              <span>勤務のないスタッフ <span className="ml-1 rounded-full bg-talmo-paper px-2 text-xs tabular-nums">{idle.length}</span></span>
+              <ChevronDown className="size-4 text-muted-foreground group-open:rotate-180" aria-hidden="true" />
+            </summary>
+            <ul className="divide-y divide-talmo-divider">{idle.map(renderRow)}</ul>
+          </details>
+        )}
+      </div>
       {day && day.segments.length > 0 && (
         <details className="group mt-2 border-t border-talmo-divider">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
