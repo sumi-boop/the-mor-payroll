@@ -27,6 +27,7 @@ import { CommuteApprovals } from "../commute-panel";
 import { PositionStaffingEditor } from "./position-staffing-editor";
 import { ShiftPlanningSettings } from "./shift-planning-settings";
 import { PreferenceHoursEditor } from "./preference-hours-editor";
+import { PublishedArchive } from "./published-archive";
 
 type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null };
 type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
@@ -90,7 +91,8 @@ export function ManagerApp() {
   const deadlineText = period?.submitDeadline ? new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
   const onCreated = async (id: string) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); };
   // 機能ごとに必要な絞り込みだけを出す。period: 店舗+期間 / store: 店舗のみ / それ以外(店舗に依存しない機能)は何も出さない
-  const SCOPE: Record<string, "period" | "store"> = { shift: "period", att: "period", fix: "period", close: "period", cover: "store", commute: "store", planning: "store", positions: "store", hours: "store", periods: "store" };
+  const SCOPE: Record<string, "period" | "store"> = { shift: "period", att: "period", fix: "period", close: "period", archive: "store", cover: "store", commute: "store", planning: "store", positions: "store", hours: "store", periods: "store" };
+  const archiveTab = { value: "archive", label: "公開シフト", content: <PublishedArchive key={storeId} storeId={storeId} /> };
   const filters = (active: string) => {
     const scope = SCOPE[active];
     if (!scope) return null;
@@ -107,9 +109,11 @@ export function ManagerApp() {
       key={period ? "with-period" : "no-period"}
       filters={filters}
       tabs={[
+        ...(period ? [{ value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> }] : []),
+        // 期間が1つもない店舗でも公開シフトの履歴は見られる
+        ...(period || store ? [archiveTab] : []),
         ...(period
           ? [
-              { value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> },
               { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
               { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
               { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
@@ -374,12 +378,12 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
             <>
               {published && drag && (
                 <form className="flex flex-wrap items-end gap-2 rounded-md border border-talmo-divider bg-talmo-paper p-3"
-                  onSubmit={(e) => { e.preventDefault(); if (dragReason.trim()) void saveDrag(drag, dragReason.trim()); }}>
+                  onSubmit={(e) => { e.preventDefault(); void saveDrag(drag, dragReason.trim() || undefined); }}>
                   <Field label={`公開済みの勤務を変更 ${drag.proposedTimes.startTime}〜${drag.proposedTimes.endTime < drag.proposedTimes.startTime ? "翌" : ""}${drag.proposedTimes.endTime}`} htmlFor="sh-drag-reason" className="min-w-48 flex-1">
-                    <Input id="sh-drag-reason" placeholder="変更理由" aria-label="変更理由" value={dragReason} onChange={(e) => setDragReason(e.target.value)}
-                      required maxLength={200} disabled={dragAct.phase === "saving"} />
+                    <Input id="sh-drag-reason" placeholder="変更理由(任意)" aria-label="変更理由(任意)" value={dragReason} onChange={(e) => setDragReason(e.target.value)}
+                      maxLength={200} disabled={dragAct.phase === "saving"} />
                   </Field>
-                  <Button type="submit" disabled={!dragReason.trim() || dragAct.phase === "saving"}>保存して通知</Button>
+                  <Button type="submit" disabled={dragAct.phase === "saving"}>保存して通知</Button>
                   <Button type="button" variant="outline" disabled={dragAct.phase === "saving"} onClick={() => { setDrag(null); dragAct.setPhase("idle"); }}>取り消す</Button>
                 </form>
               )}
@@ -415,6 +419,8 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
       </details>
       {target && <ShiftEditor
         board={board}
+        holidays={holidays}
+        onHolidaySaved={(date) => setSelectedDate(date)}
         periodId={periodId}
         target={target}
         onClose={() => { setTarget(null); requestAnimationFrame(() => returnFocus.current?.focus()); }}

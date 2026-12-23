@@ -119,18 +119,26 @@ describe("C03 店長のシフト作成・公開", () => {
 });
 
 describe("C04 公開後変更と履歴", () => {
-  it("公開後の変更は理由必須。履歴(前後・版・理由)が残り、版が進む", async () => {
+  it("公開後の変更の理由は任意。空白だけの理由はnullで残り、版・履歴・公開記録は理由の有無によらず進む。長すぎる理由は拒否", async () => {
     const p = await publishedPeriod();
     await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "10:00", endTime: "18:00" });
     await shift.publishPeriod(db, w.mgr1, { periodId: p.id });
-    await rejects(shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "12:00", endTime: "20:00" }), 400);
+    await rejects(shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "12:00", endTime: "20:00", reason: "あ".repeat(201) }), 400);
+    const blank = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "11:00", endTime: "19:00", reason: "   " });
+    expect(blank.version).toBe(2);
+    const added = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-08", startTime: "10:00", endTime: "15:00" });
+    expect(added.version).toBe(3);
+    expect((await shift.deleteAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-08" })).version).toBe(4);
+    const blankLogs = await shift.listChangeLogs(db, w.mgr1, p.id);
+    expect(blankLogs.filter((l) => l.version >= 2).map((l) => l.reason ?? null)).toEqual([null, null, null]);
+    expect(await admin.shiftPublication.count({ where: { periodId: p.id } })).toBe(4);
     const r = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "12:00", endTime: "20:00", reason: "人員調整" });
-    expect(r.version).toBe(2);
+    expect(r.version).toBe(5);
     const logs = await shift.listChangeLogs(db, w.mgr1, p.id);
-    const upd = logs.find((l) => l.action === "update")!;
-    expect(upd).toMatchObject({ version: 2, reason: "人員調整", date: "2026-12-07" });
+    const upd = logs.find((l) => l.action === "update" && l.version === 5)!;
+    expect(upd).toMatchObject({ version: 5, reason: "人員調整", date: "2026-12-07" });
     expect(upd.before.startAt).not.toBe(upd.after.startAt);
-    expect(await admin.shiftPublication.count({ where: { periodId: p.id } })).toBe(2);
+    expect(await admin.shiftPublication.count({ where: { periodId: p.id } })).toBe(5);
   });
 });
 

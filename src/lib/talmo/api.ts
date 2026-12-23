@@ -138,6 +138,10 @@ export const ROUTES: Record<string, Route> = {
   "GET employee/team-shifts": route(["employee", "manager"], null, ({ db, actor, query }) =>
     visibility.getTeamShifts(db, actor, { from: query.get("from") ?? "", to: query.get("to") ?? "", storeId: query.get("storeId") ?? undefined })
   ),
+  // 店長: 担当店舗の公開済みシフトの月次履歴(過去・未来とも保存どおり。閲覧専用)。従業員用の team-shifts は店長の権限では広げない
+  "GET manager/published-shifts": route(["manager"], null, ({ db, actor, query }) =>
+    visibility.getManagerPublishedShifts(db, actor, { storeId: query.get("storeId") ?? "", from: query.get("from") ?? "", to: query.get("to") ?? "" })
+  ),
   "GET employee/punch": route(["employee", "manager"], null, ({ db, actor }) => punch.getPunchState(db, actor)),
   // QRを使わない直接打刻は停止(サーバー側で常に拒否。DBも表示セッションのない打刻を拒否する)。打刻は下の preview → confirm だけ
   "POST employee/punch": route(["employee", "manager"], z.object({}).passthrough(), async () => {

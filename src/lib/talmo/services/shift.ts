@@ -496,6 +496,15 @@ async function publishSnapshot(db: Db, companyId: string, periodId: string, acto
   return period.publishedVersion;
 }
 
+const MAX_REASON_LENGTH = 200;
+
+/** 変更理由は任意。前後の空白を除き、空なら null(履歴・通知・版の記録は理由の有無によらず行う) */
+function normalizeReason(raw: string | undefined): string | null {
+  const reason = raw?.trim() || null;
+  if (reason && reason.length > MAX_REASON_LENGTH) throw new HttpError(400, `変更理由は${MAX_REASON_LENGTH}文字以内にしてください`);
+  return reason;
+}
+
 /** シフトの追加・変更。公開後の変更は履歴に残し、新しい版として再公開する */
 async function saveAssignmentImpl(
   db: Db,
@@ -509,8 +518,7 @@ async function saveAssignmentImpl(
   if (!isValidTime(input.startTime) || !isValidTime(input.endTime)) throw new HttpError(400, "時刻が正しくありません");
   await assertEmployeeInStore(db, actor.companyId, input.employeeId, period.storeId);
   const published = period.status === "published";
-  const reason = input.reason?.trim();
-  if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
+  const reason = normalizeReason(input.reason);
 
   const { startAt, endAt } = shiftInstants(input.date, input.startTime, input.endTime);
   return atomic(db, async (t) => {
@@ -571,7 +579,7 @@ async function saveAssignmentImpl(
         beforeJson: before ? JSON.stringify(snapshotOf(before)) : null,
         afterJson: JSON.stringify(snapshotOf(saved)),
         version,
-        reason: reason ?? null,
+        reason,
       },
     });
     // 公開後の変更は、対象の従業員へ通知(一意キー = 期間 + 公開版 + 従業員)
@@ -585,8 +593,7 @@ async function saveAssignmentImpl(
 async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string; slot?: number }) {
   const period = await managerPeriod(db, actor, input.periodId, true);
   const published = period.status === "published";
-  const reason = input.reason?.trim();
-  if (published && !reason) throw new HttpError(400, "公開後の変更には理由が必要です");
+  const reason = normalizeReason(input.reason);
   return atomic(db, async (t) => {
     const before = await t.shiftAssignment.findUnique({
       where: { periodId_employeeId_date_slot: { periodId: period.id, employeeId: input.employeeId, date: input.date, slot: input.slot ?? 1 } },
@@ -611,7 +618,7 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
         date: input.date,
         beforeJson: JSON.stringify(snapshotOf(before)),
         version,
-        reason: reason ?? null,
+        reason,
       },
     });
     if (published) {

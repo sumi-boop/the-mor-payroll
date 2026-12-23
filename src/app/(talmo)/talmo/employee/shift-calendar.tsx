@@ -4,12 +4,13 @@
  * 従業員の「シフト」画面: 月カレンダー。公開済みのシフトだけを、店舗ごとの公開範囲の設定に従って表示する。
  *   own_only: 自分の勤務のみ / counts_only: 出勤人数+自分の勤務 / team_names: 出勤者の名前と時間(自分も分かる)
  * 他人の情報は、サーバー(employee/team-shifts)が設定に応じて返したものだけを表示する(画面側で隠しているのではない)。
+ * 過去の月にも期間の指定なしで移動できる(前後の月・年月の指定。直近だけに限らない)。1回に取得するのは表示中の1か月だけ。
  */
 import { useEffect, useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SHIFT_VISIBILITY_LABELS, dayHeadcount, type ShiftVisibility } from "@/lib/talmo/shiftVisibility";
 import { Section, StateBadge, api, hhmm, jstDay, selectCls, todayJst } from "../kit";
+import { DayCell, MonthGrid, MonthNav, longDay, monthRange } from "../month-calendar";
 
 type StoreInfo = { id: string; name: string; visibility: ShiftVisibility };
 type Mine = { id: string; date: string; startAt: string; endAt: string; storeId: string; storeName: string; version: number };
@@ -17,20 +18,6 @@ type Count = { storeId: string; date: string; count: number };
 type Team = { date: string; startAt: string; endAt: string; storeId: string; storeName: string; version: number; name: string };
 type TeamShifts = { from: string; to: string; stores: StoreInfo[]; mine: Mine[]; counts: Count[]; team: Team[] };
 type Loaded = { month: string; res: { ok: true; data: TeamShifts } | { ok: false; error: string } };
-
-const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
-const pad = (n: number) => String(n).padStart(2, "0");
-const lastDayOf = (month: string) => {
-  const [y, m] = month.split("-").map(Number);
-  return new Date(Date.UTC(y, m, 0)).getUTCDate();
-};
-const shiftMonth = (month: string, delta: number) => {
-  const [y, m] = month.split("-").map(Number);
-  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
-};
-const monthLabel = (month: string) => `${month.slice(0, 4)}年${Number(month.slice(5, 7))}月`;
-const longDay = (date: string) => `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日(${WEEK[new Date(`${date}T00:00:00Z`).getUTCDay()]})`;
 
 export function ShiftCalendar() {
   const today = todayJst();
@@ -42,7 +29,8 @@ export function ShiftCalendar() {
 
   useEffect(() => {
     let alive = true;
-    void api<TeamShifts>(`employee/team-shifts?from=${month}-01&to=${month}-${pad(lastDayOf(month))}`).then((r) => {
+    const { from, to } = monthRange(month);
+    void api<TeamShifts>(`employee/team-shifts?from=${from}&to=${to}`).then((r) => {
       if (alive) setLoaded({ month, res: r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error } });
     });
     return () => {
@@ -64,14 +52,10 @@ export function ShiftCalendar() {
     return { mine, counts, team, stores };
   }, [data, storeId]);
 
-  const go = (delta: number) => {
-    const next = shiftMonth(month, delta);
+  const goMonth = (next: string) => {
     setMonth(next);
     setSelected(next === today.slice(0, 7) ? today : `${next}-01`);
   };
-
-  const days = Array.from({ length: lastDayOf(month) }, (_, i) => `${month}-${pad(i + 1)}`);
-  const offset = new Date(`${month}-01T00:00:00Z`).getUTCDay();
 
   return (
     <Section title="公開シフト">
@@ -85,11 +69,7 @@ export function ShiftCalendar() {
         </div>
       )}
 
-      <div className="mb-2 flex items-center justify-between gap-2 border-b border-talmo-divider pb-2">
-        <Button type="button" variant="ghost" className="h-11 w-11 p-0 text-primary" onClick={() => go(-1)} aria-label="前の月へ"><ChevronLeft className="size-5" aria-hidden="true" /></Button>
-        <h3 className="text-base font-bold tabular-nums" aria-live="polite">{monthLabel(month)}</h3>
-        <Button type="button" variant="ghost" className="h-11 w-11 p-0 text-primary" onClick={() => go(1)} aria-label="次の月へ"><ChevronRight className="size-5" aria-hidden="true" /></Button>
-      </div>
+      <MonthNav month={month} onMonth={goMonth} />
 
       {loading && <p role="status" className="py-6 text-center text-sm">読み込み中…</p>}
       {error && (
@@ -101,36 +81,21 @@ export function ShiftCalendar() {
 
       {view && data && (
         <>
-          <div className="grid grid-cols-7 gap-px text-center text-xs font-semibold text-muted-foreground" aria-hidden="true">
-            {WEEK.map((w) => <span key={w} className="py-1">{w}</span>)}
-          </div>
-          <div className="grid grid-cols-7 gap-px" role="group" aria-label={`${monthLabel(month)}のカレンダー`}>
-            {Array.from({ length: offset }, (_, i) => <span key={`b${i}`} aria-hidden="true" />)}
-            {days.map((date) => {
-              const mineN = view.mine.filter((m) => m.date === date).length;
-              const total = dayHeadcount(date, view.stores, view, storeId || undefined);
-              const isSel = selected === date;
-              const label = `${longDay(date)}${mineN > 0 ? "、自分の勤務あり" : ""}${total > 0 ? `、出勤${total}人` : ""}${isSel ? "、選択中" : ""}`;
-              return (
-                <button
-                  key={date}
-                  type="button"
-                  aria-label={label}
-                  aria-pressed={isSel}
-                  onClick={() => setSelected(date)}
-                  className={`flex min-h-11 min-w-0 flex-col items-center justify-center rounded-md px-0.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${isSel ? "bg-talmo-leaf font-bold ring-1 ring-inset ring-primary" : mineN > 0 ? "bg-talmo-paper" : ""} ${date === today ? "font-bold" : ""}`}
-                >
-                  <span className="text-sm tabular-nums">{Number(date.slice(8, 10))}</span>
-                  {(mineN > 0 || total > 0) && (
-                    <span className="flex items-center gap-0.5 text-[10px] leading-3" aria-hidden="true">
-                      {mineN > 0 && <span className="font-semibold text-primary">自分</span>}
-                      {total > 0 && <span className="tabular-nums">{total}人</span>}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          <MonthGrid month={month} renderDay={(date) => {
+            const mineN = view.mine.filter((m) => m.date === date).length;
+            const total = dayHeadcount(date, view.stores, view, storeId || undefined);
+            const isSel = selected === date;
+            const label = `${longDay(date)}${mineN > 0 ? "、自分の勤務あり" : ""}${total > 0 ? `、出勤${total}人` : ""}${isSel ? "、選択中" : ""}`;
+            return (
+              <DayCell key={date} date={date} today={today} selected={isSel} label={label} tint={mineN > 0} onSelect={() => setSelected(date)}
+                badges={mineN > 0 || total > 0 ? (
+                  <>
+                    {mineN > 0 && <span className="font-semibold text-primary">自分</span>}
+                    {total > 0 && <span className="tabular-nums">{total}人</span>}
+                  </>
+                ) : undefined} />
+            );
+          }} />
 
           {selected && selected.startsWith(month) && <DayDetail date={selected} view={view} />}
 

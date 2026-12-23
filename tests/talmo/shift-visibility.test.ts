@@ -334,3 +334,64 @@ describe("チームシフトAPI: ポリシー別の最小化と負の保証", ()
     expect(Object.keys(mine[0]).sort()).toEqual(["date", "endAt", "id", "startAt", "storeName", "version"]);
   });
 });
+
+describe("店長の公開シフト履歴(manager/published-shifts)", () => {
+  const archive = (actor: World["mgr1"], storeId: string, from: string, to: string) => vis.getManagerPublishedShifts(db, actor, { storeId, from, to });
+
+  it("2000年より前・12か月より前の月も取得できる(日付の下限なし)。過去の公開済み・退職者の勤務も保存どおり、時刻つきで返る", async () => {
+    const { companyA, store1 } = w.d;
+    const old = await period(store1.id, companyA.id, "1999-03-01", "1999-03-31", "published");
+    await assign(old, w.d.emp4.id, "1999-03-10", "09:00", "17:30");
+    await admin.employee.update({ where: { id: w.d.emp4.id }, data: { status: "resigned" } });
+    const r = await archive(w.mgr1, store1.id, "1999-03-01", "1999-03-31");
+    expect(r.shifts).toEqual([expect.objectContaining({ employeeId: w.d.emp4.id, name: "試験 四郎", date: "1999-03-10", startAt: "1999-03-10T00:00:00.000Z", endAt: "1999-03-10T08:30:00.000Z" })]);
+    expect(Object.keys(r.shifts[0]).sort()).toEqual(["date", "employeeId", "endAt", "name", "startAt"]);
+  });
+
+  it("下書きの期間は含めない。未来の公開済みは保存どおり返る", async () => {
+    await seed();
+    const jan = await archive(w.mgr1, w.d.store1.id, "2027-01-01", "2027-01-31");
+    expect(jan.shifts).toEqual([]);
+    const { companyA, store1 } = w.d;
+    const future = await period(store1.id, companyA.id, "2028-01-01", "2028-01-31", "published");
+    await assign(future, w.d.emp2.id, "2028-01-10", "10:00", "15:00");
+    expect((await archive(w.mgr1, store1.id, "2028-01-01", "2028-01-31")).shifts).toHaveLength(1);
+  });
+
+  it("店舗・法人の境界: 担当外の店舗(同法人・別法人)は403で、他店舗の勤務は混ざらない", async () => {
+    await seed();
+    const dec = await archive(w.mgr1, w.d.store1.id, "2026-12-01", "2026-12-31");
+    expect(dec.shifts.map((s) => s.date)).toEqual(["2026-12-20", "2026-12-20", "2026-12-20", "2026-12-21"]);
+    expect(JSON.stringify(dec)).not.toContain(w.d.emp3.id);
+    expect(JSON.stringify(dec)).not.toContain(w.d.empB.id);
+    expect(await status(archive(w.mgr1, w.d.store2.id, "2026-12-01", "2026-12-31"))).toBe(403);
+    expect(await status(archive(w.mgr1, w.d.storeB.id, "2026-12-01", "2026-12-31"))).toBe(403);
+    expect(await status(archive(w.mgrB, w.d.store1.id, "2026-12-01", "2026-12-31"))).toBe(403);
+  });
+
+  it("役割: 従業員・給与担当は403。従業員用の team-shifts は店長の権限では広がらない", async () => {
+    await seed();
+    const q = new URLSearchParams({ storeId: w.d.store1.id, from: "2026-12-01", to: "2026-12-31" });
+    expect(await status(dispatch(db, w.emp1, "GET", "manager/published-shifts", q, null))).toBe(403);
+    expect(await status(dispatch(db, w.payA, "GET", "manager/published-shifts", q, null))).toBe(403);
+    expect(await status(dispatch(db, w.mgr1, "GET", "employee/team-shifts", new URLSearchParams({ from: "2026-12-01", to: "2026-12-31" }), null))).toBe(403);
+    const ok = await dispatch(db, w.mgr1, "GET", "manager/published-shifts", q, null);
+    expect(ok.kind === "json" && (ok.data as { shifts: unknown[] }).shifts).toHaveLength(4);
+  });
+
+  it("日付の範囲は1回の取得の日数だけを制限する(62日まで。逆順・不正・欠落は400)", async () => {
+    await seed();
+    expect((await archive(w.mgr1, w.d.store1.id, "2026-12-01", "2027-01-31")).from).toBe("2026-12-01");
+    for (const [from, to] of [["2026-12-01", "2027-02-01"], ["2026-12-31", "2026-12-01"], ["2026-02-30", "2026-03-01"], ["", ""]]) {
+      expect(await status(archive(w.mgr1, w.d.store1.id, from, to)), `${from}..${to}`).toBe(400);
+    }
+  });
+
+  it("従業員の team-shifts も過去の公開済みを制限なく返す(12か月より前)", async () => {
+    const { companyA, store1 } = w.d;
+    const old = await period(store1.id, companyA.id, "2023-05-01", "2023-05-31", "published");
+    await assign(old, w.d.emp1.id, "2023-05-02", "09:00", "13:00");
+    const r = await team(w.emp1, "2023-05-01", "2023-05-31");
+    expect(r.mine.map((m) => m.date)).toEqual(["2023-05-02"]);
+  });
+});

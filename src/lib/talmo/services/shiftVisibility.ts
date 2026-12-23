@@ -140,6 +140,33 @@ async function getTeamShiftsImpl(db: Db, actor: Actor, input: { from: string; to
   return { from: input.from, to: input.to, stores, mine, counts, team };
 }
 
+/**
+ * 店長: 担当店舗の公開済みシフトの履歴(1回の取得は teamRangeProblem の日数まで。過去の日付の下限はない)。
+ * 閲覧専用。従業員用の getTeamShifts とは別の経路で、公開範囲のポリシーには従わず「担当店舗・自法人の公開済みの勤務」だけを返す。
+ * 退職・所属解除した従業員の勤務も、記録が残っていれば返す。下書きの期間は含めない。
+ */
+async function getManagerPublishedShiftsImpl(db: Db, actor: Actor, input: { storeId: string; from: string; to: string }) {
+  requireRole(actor, "manager");
+  assertStoreManager(actor, input.storeId);
+  const problem = teamRangeProblem(input.from, input.to);
+  if (problem) throw new HttpError(400, problem);
+  const store = await tenantDb(db, actor).stores.get(input.storeId);
+  if (!store) throw new HttpError(403, FORBIDDEN);
+  const rows = await db.shiftAssignment.findMany({
+    where: {
+      companyId: actor.companyId, storeId: input.storeId, date: { gte: input.from, lte: input.to },
+      period: { status: "published", companyId: actor.companyId },
+    },
+    select: { employeeId: true, date: true, startAt: true, endAt: true, employee: { select: { name: true } } },
+    orderBy: [{ date: "asc" }, { startAt: "asc" }, { id: "asc" }],
+  });
+  return {
+    from: input.from, to: input.to, storeId: store.id, storeName: store.name,
+    shifts: rows.map((r) => ({ employeeId: r.employeeId, name: r.employee.name, date: r.date, startAt: r.startAt.toISOString(), endAt: r.endAt.toISOString() })),
+  };
+}
+
+export const getManagerPublishedShifts = scoped(getManagerPublishedShiftsImpl);
 export const listShiftVisibility = scoped(listShiftVisibilityImpl);
 export const setShiftVisibility = scoped(setShiftVisibilityImpl);
 export const getTeamShifts = scoped(getTeamShiftsImpl);

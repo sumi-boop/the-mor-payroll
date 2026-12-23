@@ -635,19 +635,17 @@ async function main() {
     await waitFor(bodyHas("公開済み 第1版"), "公開");
     return "第1版";
   });
-  await check("店長: 公開後の変更は理由必須で履歴に残る", async () => {
+  await check("店長: 公開後の変更の理由は任意。入力すれば履歴に残る", async () => {
     if (MOBILE) {
       await staffShiftAction("edit", "試験 一郎");
       await setById("sh-start", "09:30");
-      await clickText("保存して通知", shiftEditor);
-      await waitFor(bodyHas("公開後の変更には理由が必要です"), "理由必須エラー");
       await setById("sh-reason", "試験: 開始時刻の調整");
       await clickText("保存して通知", shiftEditor);
     } else {
       await dragShift("試験 一郎", "start", 30);
       await waitFor(`!${shiftEditor} && document.getElementById('sh-drag-reason')`, "公開後のドラッグは表内で理由を入力");
       const reason = "document.getElementById('sh-drag-reason').form";
-      await waitFor(`${reason}.querySelector('button[type=submit]').disabled`, "理由の入力を求める");
+      await waitFor(`!${reason}.querySelector('button[type=submit]').disabled`, "理由が空でも保存できる(任意)");
       await setById("sh-drag-reason", "試験: 開始時刻の調整");
       await clickText("保存して通知", reason);
     }

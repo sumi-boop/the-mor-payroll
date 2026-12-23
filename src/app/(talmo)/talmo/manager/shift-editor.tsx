@@ -9,6 +9,7 @@ import { isValidDate, isValidTime, shiftInstants } from "@/lib/talmo/time";
 import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { Field, StatusLine, api, dayLabel, hhmm, minutesLabel, selectCls, useAction } from "../kit";
 import type { BoardView } from "./shift-views";
+import type { LegalHolidays } from "./use-legal-holidays";
 import { TimeSelect } from "./time-select";
 
 export type ProposedTimes = { startTime: string; endTime: string; breakOffsetMinutes: number; source: "drag" | "preference" };
@@ -41,14 +42,19 @@ function shiftFields(board: BoardView, target: ShiftTarget) {
   };
 }
 
-export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
+export function ShiftEditor({ board, periodId, target, onClose, onSaved, holidays, onHolidaySaved }: {
   board: BoardView;
   periodId: string;
   target: ShiftTarget;
   onClose: () => void;
   onSaved: (message: string) => Promise<void>;
+  /** 法定休日の一覧と指定(シフト表の行・下の指定欄と共有)。渡されたときだけ「法定休日」の選択を出す */
+  holidays?: LegalHolidays;
+  /** 法定休日を指定して閉じるとき、シフト表で選んでいる日をその日にそろえる */
+  onHolidaySaved?: (date: string) => void;
 }) {
   const [f, setF] = useState(() => shiftFields(board, target));
+  const [mode, setMode] = useState<"shift" | "holiday">("shift");
   const [deleting, setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const act = useAction();
@@ -68,15 +74,45 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
     act.setPhase("idle");
   }
 
+  // 法定休日の指定(その日に勤務が無いスタッフだけ。勤務の保存とは別の操作で、明示的に送信したときだけ指定する)
+  const holidayMode = mode === "holiday" && !deleting && !!holidays;
+  const employeeName = board.members.find((m) => m.employeeId === f.employeeId)?.name ?? "スタッフ";
+  const dayHasShift = board.assignments.some((a) => a.employeeId === f.employeeId && a.date === f.date);
+  const alreadyMarked = !!holidays?.ready && holidays.isMarked(f.employeeId, f.date);
+  const holidayEditable = !!holidays?.ready && holidays.isMember(f.employeeId) && holidays.canEdit(f.employeeId);
+  const dateValid = isValidDate(f.date);
+  const inPeriod = dateValid && f.date >= board.period.startDate && f.date <= board.period.endDate;
+  const holidayBlock = !dateValid ? "日付を正しく選んでください"
+    : !inPeriod ? "シフト期間外の日付は指定できません"
+    : holidays?.loadError ? `法定休日の情報の読み込みに失敗しました: ${holidays.loadError}`
+    : !holidays?.ready ? "法定休日の情報を読み込み中です"
+    : !holidayEditable ? "主な所属店舗の店長か給与担当が指定します"
+    : alreadyMarked ? "この日は既に法定休日に指定されています"
+    : dayHasShift ? "この日は勤務が入っているため指定できません。勤務を外してから指定してください" : "";
+
+  async function saveHoliday() {
+    if (!holidays || busy || holidayBlock || !dateValid || !inPeriod) return;
+    setBusy(true);
+    try {
+      const result = await holidays.set({ employeeId: f.employeeId, name: employeeName, date: f.date, legal: true, from: "row" });
+      if (!result) return;
+      if (result.ok) {
+        onHolidaySaved?.(f.date);
+        onClose();
+      } else {
+        act.setMessage(`失敗: ${result.error}`);
+        act.setPhase("error");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
+    if (holidayMode) return void saveHoliday();
     const { employeeId, date, startTime, endTime, reason, position } = f;
-    if (published && !reason.trim()) {
-      act.setMessage("公開後の変更には理由が必要です");
-      act.setPhase("error");
-      return;
-    }
     const message = deleting ? "勤務を削除しました" : published ? "変更を保存し、従業員に通知しました" : "下書きを保存しました";
     const path = deleting ? "manager/assignments/delete" : "manager/assignments";
     const body = { periodId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined, ...(deleting ? {} : { startTime, endTime, ...plan, position: position || null }) };
@@ -95,13 +131,25 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
       <DialogContent className="talmo-shift-editor w-[calc(100%-2rem)] gap-3 border-talmo-divider p-5 sm:p-6" data-testid="shift-editor">
-        <DialogTitle className="text-foreground">{deleting ? "勤務を削除" : existing ? "勤務を編集" : "勤務を追加"}</DialogTitle>
+        <DialogTitle className="text-foreground">{deleting ? "勤務を削除" : holidayMode ? "法定休日を指定" : existing ? "勤務を編集" : "勤務を追加"}</DialogTitle>
         <DialogDescription>
-          {deleting ? `${dayLabel(f.date)}の勤務を削除します。` : published ? "保存すると従業員に変更を通知します。" : "下書きは期間を公開するまで従業員に表示されません。"}
+          {deleting ? `${dayLabel(f.date)}の勤務を削除します。` : holidayMode ? "スタッフと日付を選んで、法定休日に指定します。" : published ? "保存すると従業員に変更を通知します。" : "下書きは期間を公開するまで従業員に表示されません。"}
         </DialogDescription>
         <form onSubmit={save} className="space-y-4">
           {!deleting && (
             <>
+              {holidays && (
+                <fieldset className="flex flex-wrap gap-x-5 gap-y-1" disabled={busy}>
+                  <legend className="mb-1 text-sm font-medium">登録する内容</legend>
+                  {([["shift", "勤務"], ["holiday", "法定休日"]] as const).map(([value, label]) => (
+                    <label key={value} className="flex min-h-11 items-center gap-2 text-sm">
+                      <input type="radio" name="sh-mode" value={value} checked={mode === value} className="size-4 accent-primary"
+                        onChange={() => { setMode(value); act.setPhase("idle"); }} />
+                      {label}
+                    </label>
+                  ))}
+                </fieldset>
+              )}
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="スタッフ" htmlFor="sh-emp">
                   <select id="sh-emp" className={selectCls} value={f.employeeId} onChange={(e) => selectShift({ employeeId: e.target.value, date: f.date, addSlot: f.addSlot })} disabled={busy}>
@@ -113,7 +161,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                   <Input id="sh-date" type="date" min={board.period.startDate} max={board.period.endDate} value={f.date} required disabled={busy} onChange={(e) => selectShift({ employeeId: f.employeeId, date: e.target.value, addSlot: f.addSlot })} />
                 </Field>
               </div>
-              {preference && (
+              {!holidayMode && preference && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-talmo-leaf px-3 py-1.5 text-sm">
                   <span>
                     {preference.kind === "off" ? "休み希望" : `勤務希望 ${preference.startTime}〜${preference.endTime}`}
@@ -123,7 +171,18 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                     <Button type="button" variant="ghost" className="min-h-11 px-2 text-primary" disabled={busy} onClick={() => setF({ ...f, startTime: preference.startTime!, endTime: preference.endTime! })}>希望時間を使う</Button>}
                 </div>
               )}
-              {board.patterns.length > 0 && (
+              {holidayMode && (
+                <div className="space-y-1 rounded-md border border-talmo-divider px-3 py-2 text-sm" data-testid="holiday-mode-info">
+                  <p>{employeeName}の{dayLabel(f.date)}を法定休日にします。勤務は作成されません。</p>
+                  {holidayBlock ? <p className="font-medium text-warn-text" role="note">{holidayBlock}</p>
+                    : <p className="text-xs text-muted-foreground">従業員への通知はありません。取り消しはシフト表の行か「法定休日をまとめて指定」から行えます。</p>}
+                  {holidays?.data && !holidays.data.payrollApplies && <p className="text-xs text-warn-text">給与計算ルールが「従業員ごとにシフトで指定」になるまで、指定は給与に反映されません(指定は保存されます)。</p>}
+                </div>
+              )}
+              {!holidayMode && alreadyMarked && (
+                <p className="rounded-md bg-talmo-leaf px-3 py-1.5 text-sm" role="note" data-testid="shift-marked-note">この日は法定休日に指定されています。勤務を保存すると、休日勤務として記録されます。</p>
+              )}
+              {!holidayMode && board.patterns.length > 0 && (
                 <Field label="勤務パターン" htmlFor="sh-pattern">
                   <select id="sh-pattern" value="" className={selectCls} disabled={busy} onChange={(e) => {
                     const pattern = board.patterns.find((item) => item.name === e.target.value);
@@ -139,7 +198,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                   </select>
                 </Field>
               )}
-              {(board.positions.length > 0 || f.position) && (
+              {!holidayMode && (board.positions.length > 0 || f.position) && (
                 <Field label="持ち場" htmlFor="sh-position">
                   <select id="sh-position" className={selectCls} value={f.position} disabled={busy} onChange={(e) => setF({ ...f, position: e.target.value })}>
                     <option value="">指定なし</option>
@@ -148,36 +207,40 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved }: {
                   </select>
                 </Field>
               )}
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="開始" htmlFor="sh-start">
-                  <TimeSelect id="sh-start" value={f.startTime} step={step} keep={existing ? hhmm(existing.startAt) : null} onChange={(startTime) => setF({ ...f, startTime })} required disabled={busy} />
-                </Field>
-                <Field label="終了" htmlFor="sh-end">
-                  <TimeSelect id="sh-end" value={f.endTime} step={step} keep={existing ? hhmm(existing.endAt) : null} onChange={(endTime) => setF({ ...f, endTime })} required disabled={busy} />
-                </Field>
-              </div>
-              {interval && f.endTime <= f.startTime && <p className="text-xs text-muted-foreground">終了は翌日です。</p>}
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="予定休憩（分・任意）" htmlFor="sh-break">
-                  <Input id="sh-break" type="number" inputMode="numeric" min={0} max={1439} placeholder="未設定" value={f.breakMinutes} disabled={busy}
-                    onChange={(e) => setF({ ...f, breakMinutes: e.target.value, breakStart: Number(e.target.value) > 0 ? f.breakStart : "" })} />
-                </Field>
-                <Field label="休憩開始（任意）" htmlFor="sh-break-start">
-                  <Input id="sh-break-start" type="time" value={f.breakStart} disabled={busy || Number(f.breakMinutes) <= 0} onChange={(e) => setF({ ...f, breakStart: e.target.value })} />
-                </Field>
-              </div>
-              <div className="text-sm" aria-live="polite">
-                {work && <p>予定実働 <strong className="tabular-nums">{minutesLabel(work.workMinutes)}</strong>{shortage > 0 && <span className="ml-2 font-medium text-warn-text">休憩が最低{shortage}分不足</span>}</p>}
-                {interval && !work && <p className="text-xs text-muted-foreground">{f.breakMinutes === "" ? "休憩なしの場合は0分と入力してください。" : "休憩が勤務の途中に収まるか確認してください。"}</p>}
-              </div>
+              {!holidayMode && (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="開始" htmlFor="sh-start">
+                      <TimeSelect id="sh-start" value={f.startTime} step={step} keep={existing ? hhmm(existing.startAt) : null} onChange={(startTime) => setF({ ...f, startTime })} required disabled={busy} />
+                    </Field>
+                    <Field label="終了" htmlFor="sh-end">
+                      <TimeSelect id="sh-end" value={f.endTime} step={step} keep={existing ? hhmm(existing.endAt) : null} onChange={(endTime) => setF({ ...f, endTime })} required disabled={busy} />
+                    </Field>
+                  </div>
+                  {interval && f.endTime <= f.startTime && <p className="text-xs text-muted-foreground">終了は翌日です。</p>}
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="予定休憩（分・任意）" htmlFor="sh-break">
+                      <Input id="sh-break" type="number" inputMode="numeric" min={0} max={1439} placeholder="未設定" value={f.breakMinutes} disabled={busy}
+                        onChange={(e) => setF({ ...f, breakMinutes: e.target.value, breakStart: Number(e.target.value) > 0 ? f.breakStart : "" })} />
+                    </Field>
+                    <Field label="休憩開始（任意）" htmlFor="sh-break-start">
+                      <Input id="sh-break-start" type="time" value={f.breakStart} disabled={busy || Number(f.breakMinutes) <= 0} onChange={(e) => setF({ ...f, breakStart: e.target.value })} />
+                    </Field>
+                  </div>
+                  <div className="text-sm" aria-live="polite">
+                    {work && <p>予定実働 <strong className="tabular-nums">{minutesLabel(work.workMinutes)}</strong>{shortage > 0 && <span className="ml-2 font-medium text-warn-text">休憩が最低{shortage}分不足</span>}</p>}
+                    {interval && !work && <p className="text-xs text-muted-foreground">{f.breakMinutes === "" ? "休憩なしの場合は0分と入力してください。" : "休憩が勤務の途中に収まるか確認してください。"}</p>}
+                  </div>
+                </>
+              )}
             </>
           )}
-          {published && <Field label="変更理由（必須）" htmlFor="sh-reason"><Input id="sh-reason" value={f.reason} maxLength={200} disabled={busy} onChange={(e) => setF({ ...f, reason: e.target.value })} /></Field>}
+          {published && !holidayMode && <Field label="変更理由（任意）" htmlFor="sh-reason"><Input id="sh-reason" value={f.reason} maxLength={200} disabled={busy} onChange={(e) => setF({ ...f, reason: e.target.value })} /></Field>}
           <StatusLine phase={act.phase} message={act.message} />
           <DialogFooter className="border-t border-talmo-divider pt-3">
-            {existing && !deleting && <Button type="button" variant="ghost" className="mr-auto min-h-11 text-error-text" disabled={busy} onClick={() => { setDeleting(true); act.setPhase("idle"); }}>削除</Button>}
+            {existing && !deleting && !holidayMode && <Button type="button" variant="ghost" className="mr-auto min-h-11 text-error-text" disabled={busy} onClick={() => { setDeleting(true); act.setPhase("idle"); }}>削除</Button>}
             <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => deleting ? setDeleting(false) : onClose()}>{deleting ? "戻る" : "キャンセル"}</Button>
-            <Button type="submit" className="min-h-11" variant={deleting ? "destructive" : "default"} disabled={busy}>{deleting ? "削除する" : published ? "保存して通知" : "下書きを保存"}</Button>
+            <Button type="submit" className="min-h-11" variant={deleting ? "destructive" : "default"} disabled={busy || (holidayMode && !!holidayBlock)}>{deleting ? "削除する" : holidayMode ? "法定休日にする" : published ? "保存して通知" : "下書きを保存"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
