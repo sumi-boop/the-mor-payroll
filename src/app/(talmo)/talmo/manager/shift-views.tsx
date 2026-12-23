@@ -258,7 +258,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
           </span>
         )}
       </div>
-      {holidays?.ready && <p className="mt-2 text-xs text-muted-foreground">法定休日は、「法定休日にする」を押した日だけに付きます。</p>}
+      {holidays?.ready && <p className="mt-2 text-xs text-muted-foreground">法定休日は、「法定休日にする」を押した日だけに付きます。{!holidays.data?.payrollApplies && "従業員の法定休日は無効のため、印は給与計算に使われません。"}</p>}
       {holidays && holidays.source === "row" && <StatusLine phase={holidays.act.phase} message={holidays.act.message} />}
       {unplacedBreaks > 0 && <p className="mt-2 text-xs text-warn-text">休憩開始が未設定の勤務が{unplacedBreaks}件あり、その休憩は配置人数に反映されていません。</p>}
       {board.planningCost && <PlanningCost cost={board.planningCost} date={date} />}
@@ -317,7 +317,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
                   // 希望は丸めずそのまま見せ、反映はしない。刻みに合う時刻を選んで勤務を追加してもらう
                   <p className="text-xs text-warn-text" data-testid="shift-preference-off-grid">希望の時刻は{step}分刻みではないため、自動では反映できません。勤務を追加して時刻を選んでください。</p>
                 )}
-                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
+                {board.period.status !== "published" && preference?.kind === "work" && preference.startTime && preference.endTime && allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && !(holidays?.data?.payrollApplies && holidays.isMarked(m.employeeId, date)) && (
                   <Button type="button" variant="ghost" className="min-h-11 justify-start px-1.5 text-xs text-primary"
                     disabled={drag !== null} data-testid="shift-apply-preference"
                     onClick={() => onEdit({ employeeId: m.employeeId, date, proposedTimes: {

@@ -170,7 +170,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                         className="absolute inset-y-0 h-full hover:bg-talmo-leaf/30 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                         data-testid="shift-timeline-slot" />
                     )}
-                    {wish && (published || !allOnShiftTimeGrid(step, preference?.startTime, preference?.endTime) ? (
+                    {wish && (published || !allOnShiftTimeGrid(step, preference?.startTime, preference?.endTime) || (!!holidays?.data?.payrollApplies && holidays.isMarked(member.employeeId, date)) ? (
                       <span aria-hidden="true" style={position(minutes(wish.startAt), minutes(wish.endAt))}
                         className="pointer-events-none absolute bottom-1.5 h-4 rounded-sm border border-dashed border-primary bg-talmo-leaf/25" />
                     ) : (
