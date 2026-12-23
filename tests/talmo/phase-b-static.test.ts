@@ -115,7 +115,8 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
     // 契約・課金(Billing*)は書込の経路が違う(アプリは SELECT のみ・書込は app_billing の関数だけ)ので、別のdescribe(下の「契約・課金」)で固定する
     const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
     expect(tenant.some((m) => m.name === "CommuteRequest")).toBe(true);
-    expect(tenant.length).toBe(41);
+    expect(tenant.some((m) => m.name === "EmployeeLegalHoliday")).toBe(true);
+    expect(tenant.length).toBe(42);
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);

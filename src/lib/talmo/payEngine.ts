@@ -10,11 +10,13 @@
  *               60時間の到達が1勤務の途中なら、その勤務の時間外を境界で分割する
  * - 法定休日   = 設定された法定休日の勤務は全時間を休日労働とし、割増35%。時間外・週40時間・月60時間の累計には含めない。
  *               所定休日(法定でない休み)の勤務は通常の勤務日と同じ扱い
+ * - 従業員ごと(holidayRule=employee) = 本人に指定した暦日(JST 0:00〜24:00)にある実働だけを休日労働(35%)にする。日またぎは暦日で分け、
+ *               残りは開始日の通常労働として日・週に数える。月の帰属は勤務の開始日(勤務日)のまま
  * - 日またぎ勤務は開始日の勤務として扱う(日・週・休日の判定も開始日)
  * - 丸め       = 項目(基本・時間外25%・時間外50%・休日・深夜)ごとに「賃金×分×割増率」を整数で合算し、
  *               設定された方式(四捨五入/切捨て/切上げ)で、設定された単位(月内合算後に1回 / 日ごと)で円未満を処理する
  */
-import { DAILY_REGULAR_MINUTES, weekStartOf, weekdayOf } from "./time";
+import { DAILY_REGULAR_MINUTES, addDays, eachDate, weekStartOf, weekdayOf } from "./time";
 
 export const WEEKLY_REGULAR_MINUTES = 40 * 60;
 export const MONTHLY_OT_THRESHOLD_MINUTES = 60 * 60;
@@ -30,7 +32,8 @@ export const ROUNDING_SCOPE_LABELS: Record<RoundingScope, string> = {
 };
 
 export type HolidayKind = "legal" | "scheduled";
-export type HolidayRule = "weekday" | "dates";
+/** employee: 従業員ごとに指定した暦日(EngineDay.holidayMinutes)だけが法定休日。共通の曜日・日付は使わない */
+export type HolidayRule = "weekday" | "dates" | "employee";
 
 export type PayRules = {
   /** 週の起算日(0=日 ... 6=土)。設定値であり推定しない */
@@ -67,6 +70,8 @@ export type EngineDay = {
   workMinutes: number;
   nightMinutes: number;
   wage: number;
+  /** holidayRule=employee のとき: 勤務日(workDate)の実働のうち、指定された法定休日の暦日にある分(日またぎは暦日で分けた分) */
+  holidayMinutes?: number;
   /** 前月など、週40時間の累計にだけ使う日(支給対象外) */
   lookback?: boolean;
 };
@@ -113,6 +118,7 @@ export function calcHourlyPay(daysIn: EngineDay[], rules: PayRules): HourlyPay {
     if (cur) {
       cur.workMinutes += d.workMinutes;
       cur.nightMinutes += d.nightMinutes;
+      if (d.holidayMinutes !== undefined) cur.holidayMinutes = (cur.holidayMinutes ?? 0) + d.holidayMinutes;
       cur.lookback = cur.lookback && d.lookback;
     } else byDate.set(d.workDate, { ...d });
   }
@@ -133,11 +139,16 @@ export function calcHourlyPay(daysIn: EngineDay[], rules: PayRules): HourlyPay {
   };
 
   for (const d of days) {
-    const legal = holidayKindOf(rules, d.workDate) === "legal";
+    // 従業員ごとの指定: 指定暦日にある分だけを休日労働とし、残りは開始日の通常労働として日・週に数える
+    const perEmployee = rules.holidayRule === "employee";
+    const holidayMin = perEmployee ? Math.min(Math.max(0, d.holidayMinutes ?? 0), d.workMinutes)
+      : holidayKindOf(rules, d.workDate) === "legal" ? d.workMinutes : 0;
+    const legal = holidayMin > 0 && holidayMin === d.workMinutes;
     let dailyOt = 0, weeklyOt = 0;
     if (!legal) {
-      dailyOt = Math.max(0, d.workMinutes - DAILY_REGULAR_MINUTES);
-      const regular = d.workMinutes - dailyOt;
+      const ordinary = d.workMinutes - holidayMin;
+      dailyOt = Math.max(0, ordinary - DAILY_REGULAR_MINUTES);
+      const regular = ordinary - dailyOt;
       const ws = weekStartOf(d.workDate, rules.weekStartDay);
       const prior = weekRegular.get(ws) ?? 0;
       weeklyOt = Math.max(0, prior + regular - WEEKLY_REGULAR_MINUTES) - Math.max(0, prior - WEEKLY_REGULAR_MINUTES);
@@ -149,7 +160,6 @@ export function calcHourlyPay(daysIn: EngineDay[], rules: PayRules): HourlyPay {
     const ot25 = Math.min(ot, Math.max(0, MONTHLY_OT_THRESHOLD_MINUTES - overtimeCum));
     const ot50 = ot - ot25;
     overtimeCum += ot;
-    const holidayMin = legal ? d.workMinutes : 0;
     const bucket = rules.roundingScope === "day_item" ? d.workDate : "month";
     add("base", bucket, d.wage, d.workMinutes);
     add("ot25", bucket, d.wage, ot25);
@@ -164,7 +174,7 @@ export function calcHourlyPay(daysIn: EngineDay[], rules: PayRules): HourlyPay {
     out.holidayMinutes += holidayMin;
     out.nightMinutes += d.nightMinutes;
     out.daily.push({
-      workDate: d.workDate, workMinutes: d.workMinutes, regularMinutes: legal ? 0 : d.workMinutes - ot,
+      workDate: d.workDate, workMinutes: d.workMinutes, regularMinutes: d.workMinutes - holidayMin - ot,
       dailyOvertimeMinutes: dailyOt, weeklyOvertimeMinutes: weeklyOt, overtime25Minutes: ot25, overtime50Minutes: ot50,
       holidayMinutes: holidayMin, nightMinutes: d.nightMinutes,
     });
@@ -181,6 +191,61 @@ export function calcHourlyPay(daysIn: EngineDay[], rules: PayRules): HourlyPay {
   out.holidayAllowance = amount("holiday");
   out.nightAllowance = amount("night");
   return out;
+}
+
+/** 月給者の法定休日労働の時給基準(1/100円単位の整数)の上限。DBのCHECKと同じ値 */
+export const MAX_HOLIDAY_BASIS_CENTS = 100_000_000;
+/** 休日労働の割増込みの率: 通常の休日労働の賃金100% + 休日割増35% */
+export const MONTHLY_HOLIDAY_RATE_PERCENT = 135;
+
+export type MonthlyHolidayDay = {
+  workDate: string;
+  /** 本人に指定された法定休日の暦日にある実働(休憩除く)の分 */
+  holidayMinutes: number;
+  /** そのうち深夜帯(22:00〜翌5:00)の分 */
+  holidayNightMinutes: number;
+  /** 勤務日時点の適用条件にある休日労働の時給基準(1/100円)。未設定は null */
+  basisCents: number | null;
+};
+
+/**
+ * 月給者の法定休日労働(従業員ごとの指定のとき)。月給は通常の勤務日の分なので、休日の実働に
+ * 基準時給×135%(休日の賃金100% + 休日割増35%)を加え、休日と深夜が重なる分には深夜25%を別に加える。
+ * 時間外・固定残業代とは別。丸めは時給者と同じ設定(月内合算後に1回 / 日ごと)。
+ * 基準が未設定の休日労働がある(missingBasis)場合は金額を確定できないので、呼び出し側が要確認で止める。
+ */
+export function calcMonthlyHolidayPay(days: MonthlyHolidayDay[], rules: Pick<PayRules, "roundingMode" | "roundingScope">) {
+  const acc = new Map<string, { holiday: number; night: number }>();
+  let missingBasis = false, holidayMinutes = 0, nightMinutes = 0;
+  for (const d of days) {
+    if (d.holidayMinutes <= 0) continue;
+    if (d.basisCents == null || d.basisCents <= 0) { missingBasis = true; continue; }
+    const night = Math.min(Math.max(0, d.holidayNightMinutes), d.holidayMinutes);
+    const k = rules.roundingScope === "day_item" ? d.workDate : "month";
+    const cur = acc.get(k) ?? { holiday: 0, night: 0 };
+    cur.holiday += d.basisCents * d.holidayMinutes * MONTHLY_HOLIDAY_RATE_PERCENT;
+    cur.night += d.basisCents * night * RATE.night;
+    acc.set(k, cur);
+    holidayMinutes += d.holidayMinutes;
+    nightMinutes += night;
+  }
+  let holidayAllowance = 0, nightAllowance = 0;
+  // 基準は1/100円なので分母は DEN×100
+  for (const v of acc.values()) {
+    holidayAllowance += roundDiv(v.holiday, DEN * 100, rules.roundingMode);
+    nightAllowance += roundDiv(v.night, DEN * 100, rules.roundingMode);
+  }
+  return { holidayAllowance, nightAllowance, holidayMinutes, nightMinutes, missingBasis };
+}
+
+/**
+ * holidayRule=employee で、勤務のあった週のうち法定休日の指定が1日もない週の起算日(古い順)。
+ * 勤務のない日から休日を推定しない。指定の有無だけを見る
+ */
+export function unsetHolidayWeeks(workDates: Iterable<string>, designated: ReadonlySet<string>, weekStartDay: number): string[] {
+  const weeks = new Set<string>();
+  for (const d of workDates) weeks.add(weekStartOf(d, weekStartDay));
+  return [...weeks].filter((ws) => !eachDate(ws, addDays(ws, 6)).some((d) => designated.has(d))).sort();
 }
 
 /** 月初を含む週の起算日。週40時間の累計に、前月の同じ週の勤務を含めるために読み込む範囲の開始日 */

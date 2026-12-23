@@ -54,6 +54,15 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    const holidayRollback = sql("prisma/rollback/20261223000100_employee_legal_holidays.down.sql");
+    const holidayExists = () => query(adminUrl, "SELECT to_regclass('public.employee_legal_holidays') IS NOT NULL AS present");
+    expect((await holidayExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, holidayRollback);
+    expect((await holidayExists())[0]).toEqual({ present: false });
+    await exec(adminUrl, sql("prisma/migrations/20261223000100_employee_legal_holidays/migration.sql"));
+    expect((await holidayExists())[0]).toEqual({ present: true });
+    await exec(adminUrl, holidayRollback);
+
     const commuteRollback = sql("prisma/rollback/20261221000100_commute_requests.down.sql");
     const commuteGuardRollback = sql("prisma/rollback/20261221000200_commute_company_guard.down.sql");
     const commuteExists = () => query(adminUrl, "SELECT to_regclass('public.commute_requests') IS NOT NULL AS present");

@@ -83,6 +83,7 @@ model User {
   passwordResetTokens PasswordResetToken[]
   acceptedInvitations AccountInvitation[]
   commuteDecisions CommuteRequest[]
+  legalHolidaysSet EmployeeLegalHoliday[]
 
   @@unique([id, companyId])
   @@unique([employeeId, companyId])
@@ -95,6 +96,7 @@ model Employee {
   coverRequests       ShiftCoverRequest[] @relation("CoverRequester")
   coverVolunteers     ShiftCoverRequest[] @relation("CoverVolunteer")
   commuteRequests    CommuteRequest[]
+  legalHolidays      EmployeeLegalHoliday[]
   id                 String    @id @default(cuid())
   name               String
   nameNormalized     String // 照合用に正規化した氏名
@@ -284,6 +286,23 @@ model CommuteRequest {
   @@index([companyId, storeId, status], map: "commute_requests_company_store_status_idx")
   @@index([companyId, employeeId, effectiveFrom], map: "commute_requests_company_employee_date_idx")
   @@map("commute_requests")
+  @@schema("public")
+}
+
+// 従業員ごとの法定休日(JST暦日)。店舗は持たない。取り消しは行の削除(履歴は audit_logs)
+model EmployeeLegalHoliday {
+  id          String   @id @default(cuid())
+  companyId   String
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict, map: "employee_legal_holidays_employee_fkey")
+  date        String
+  createdById String
+  createdBy   User     @relation(fields: [createdById, companyId], references: [id, companyId], onUpdate: Restrict, map: "employee_legal_holidays_creator_fkey")
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, employeeId, date], map: "employee_legal_holidays_company_employee_date_key")
+  @@index([companyId, date], map: "employee_legal_holidays_company_date_idx")
+  @@map("employee_legal_holidays")
   @@schema("public")
 }
 
@@ -598,6 +617,8 @@ model PayTerm {
   commuteAllowance Int      @default(0)
   // 月給者の固定残業代(法定時間外のみ対象)。0=設定なし
   fixedOvertimeAmount Int   @default(0)
+  // 月給者の法定休日労働の時給基準(1/100円の整数、1〜100,000,000)。null=未設定。月給から推定しない
+  holidayBasisCents Int?
   previewPaymentMethod String? // transfer | cash。本人への支給見込み表示にだけ使う
   note             String?
 

@@ -28,9 +28,10 @@ const selectRequest = {
 const lockEmployeeStore = (db: Db, companyId: string, employeeId: string, storeId: string) =>
   serializeOn(db, `commute-request:${companyId}:${employeeId}:${storeId}`);
 
-// 申請の承認と給与確定が重なるときは、どちらかを先に完了させる。
-export const lockCommutePayroll = (db: Db, companyId: string) =>
+// 申請の承認・法定休日の指定と給与確定が重なるときは、どちらかを先に完了させる。
+export const lockPayrollInputs = (db: Db, companyId: string) =>
   serializeOn(db, `commute-payroll:${companyId}`);
+export const lockCommutePayroll = lockPayrollInputs;
 
 export const listMyCommutes = scoped(async (db, actor) => {
   const employeeId = requireEmployeeId(actor);
@@ -132,7 +133,7 @@ export const decideCommute = scoped(async (db, actor, input: { id: string; appro
   if (!found) throw new HttpError(404, "通勤手当の申請が見つかりません");
   if (actor.role === "manager") assertStoreManager(actor, found.storeId);
   if (input.approved && actor.employeeId === found.employeeId) throw new HttpError(403, "自分の通勤手当は別の管理者に承認を依頼してください");
-  if (input.approved) await lockCommutePayroll(db, actor.companyId);
+  if (input.approved) await lockPayrollInputs(db, actor.companyId);
   await lockEmployeeStore(db, actor.companyId, found.employeeId, found.storeId);
   const request = await db.commuteRequest.findFirst({ where: { ...where, status: "pending" } });
   if (!request) throw new HttpError(409, "この申請は既に処理されています");

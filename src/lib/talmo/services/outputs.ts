@@ -24,7 +24,8 @@ const hm = (m: number) => `${Math.floor(m / 60)}時間${String(m % 60).padStart(
 export function payslipDataOf(line: LineRow, run: { targetMonth: string; payDate: string; version: number }, companyName: string): PayslipData {
   // 画面・確定版・振込一覧と同じ確定版の値から、割増・固定残業代の内訳を明細へ出す(総支給 = 各行の合計)
   const extraPayments: { label: string; amount: number }[] = [];
-  if (line.holidayAllowance > 0) extraPayments.push({ label: "法定休日割増(35%)", amount: line.holidayAllowance });
+  // 月給者は月給が通常の勤務日の分なので、休日の労働は賃金100%+割増35%の135%全額を手当として出す(時給者は基本賃金に100%が入っているため割増35%のみ)
+  if (line.holidayAllowance > 0) extraPayments.push({ label: line.payType === "monthly" ? "法定休日手当(135%)" : "法定休日割増(35%)", amount: line.holidayAllowance });
   if (line.fixedOvertimeAmount > 0) extraPayments.push({ label: "固定残業代(固定分)", amount: line.fixedOvertimeAmount });
   if (line.fixedOvertimeExcess > 0) extraPayments.push({ label: line.fixedOvertimeAmount > 0 ? "固定残業代 超過分" : "時間外手当(承認済み実績額)", amount: line.fixedOvertimeExcess });
   const notes: string[] = [];

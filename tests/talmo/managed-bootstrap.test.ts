@@ -321,7 +321,7 @@ describe("適用(Render相当: CREATEROLEあり・BYPASSRLSなし)", () => {
     await su(async (c) => {
       const owners = (await c.query(`SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('public','legacy','app_private')`)).rows.map((r) => r.tableowner);
       expect(owners).toEqual([ADMIN_ROLE]);
-      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(93); // 通勤手当のアプリ用3ポリシーとバッチ用1ポリシーを含む
+      expect((await c.query(`SELECT count(*)::int AS n FROM pg_policy`)).rows[0].n).toBe(97); // 通勤手当(アプリ用3+バッチ用1)と従業員ごとの法定休日(アプリ用 select/insert/delete の3+バッチ用1)を含む
       const hist = (await c.query(`SELECT migration_name FROM _prisma_migrations ORDER BY 1`)).rows.map((r) => r.migration_name);
       expect(hist).toEqual(repoMigrations().map((m) => m.name));
     }, DB);

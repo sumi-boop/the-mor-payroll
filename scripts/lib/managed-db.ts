@@ -43,7 +43,7 @@ export const TENANT_TABLES = [
   "punch_display_sessions", "punch_reviews",
   "shift_periods", "shift_preferences", "shift_assignments", "shift_publications", "shift_change_logs", "shift_cover_requests",
   "time_events", "attendance_corrections", "attendance_closes", "attendance_records",
-  "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions", "commute_requests",
+  "pay_terms", "pay_rules", "holiday_dates", "monthly_overtime_inputs", "deduction_decisions", "commute_requests", "employee_legal_holidays",
   "payroll_runs", "payroll_run_lines", "payroll_outputs", "audit_logs",
   // 契約・課金(Stripe)。アプリ通常ロールは自法人のSELECTだけ(書込は app_billing の関数だけ)。他のテナント表と同じ名前のポリシーを持つ
   "billing_accounts", "billing_checkout_sessions",
@@ -255,6 +255,7 @@ const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_b
  * 表を追加するmigrationを足したら、ここにも書く(tests/talmo/managed-bootstrap.test.ts が migration の CREATE TABLE と突き合わせる)。
  */
 export const RELATIONS_ADDED_BY: Record<string, string[]> = {
+  "20261223000100_employee_legal_holidays": ["public.employee_legal_holidays"],
   "20261221000100_commute_requests": ["public.commute_requests"],
   "20261219000800_shift_cover_requests": ["public.shift_cover_requests"],
   "20261217000100_weekday_time_staffing_requirements": ["public.store_staffing_requirements"],
@@ -490,7 +491,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
     );
     const expected: Array<[string, string, string]> = [];
     for (const t of TENANT_TABLES) {
-      if ((BATCH_BLIND_TABLES as readonly string[]).includes(t) || t === "commute_requests") continue;
+      if ((BATCH_BLIND_TABLES as readonly string[]).includes(t) || t === "commute_requests" || t === "employee_legal_holidays") continue;
       expected.push([`public.${t}`, "tenant_isolation", APP_ROLE], [`public.${t}`, "tenant_isolation_batch", BATCH_ROLE]);
     }
     for (const [t, n] of NOTIFY_ACCOUNT_POLICIES) expected.push([`public.${t}`, n, APP_ROLE]);
@@ -504,6 +505,10 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
       ["public.commute_requests", "commute_submit", APP_ROLE],
       ["public.commute_requests", "commute_decide", APP_ROLE],
       ["public.commute_requests", "tenant_isolation_batch", BATCH_ROLE],
+      ["public.employee_legal_holidays", "legal_holiday_select", APP_ROLE],
+      ["public.employee_legal_holidays", "legal_holiday_insert", APP_ROLE],
+      ["public.employee_legal_holidays", "legal_holiday_delete", APP_ROLE],
+      ["public.employee_legal_holidays", "tenant_isolation_batch", BATCH_ROLE],
     );
     expected.push(["public.companies", "tenant_isolation", APP_ROLE], ["public.companies", "tenant_isolation_batch", BATCH_ROLE]);
     for (const t of LEGACY_TABLES) expected.push([`legacy.${t}`, "legacy_only_outside_tenant", APP_ROLE], [`legacy.${t}`, "legacy_batch_outside_tenant", BATCH_ROLE]);
@@ -548,6 +553,7 @@ export async function checkPostconditions(input: PostconditionInput): Promise<Ch
             WHERE attrelid = 'public.commute_requests'::regclass AND attnum > 0 AND NOT attisdropped
               AND has_column_privilege('${APP_ROLE}', attrelid, attnum, 'UPDATE'))
           = ARRAY['decidedAt', 'decidedById', 'status']`, true],
+      ["app: 従業員ごとの法定休日は読み取り・追加・削除のみ(更新不可)", `has_table_privilege('${APP_ROLE}', 'public.employee_legal_holidays', 'SELECT,INSERT,DELETE') AND NOT has_any_column_privilege('${APP_ROLE}', 'public.employee_legal_holidays', 'UPDATE')`, true],
     );
     // 契約・課金: アプリは自法人のSELECTだけ。台帳には誰も直接触れない。関数はアプリだけが実行できる
     for (const t of BILLING_TABLES) {

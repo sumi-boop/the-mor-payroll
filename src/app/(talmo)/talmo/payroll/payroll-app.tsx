@@ -5,10 +5,11 @@ import { PayPreviewDetails } from "../pay-preview-details";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Field, Section, StateBadge, StatusLine, api, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
+import { Field, Section, StateBadge, StatusLine, api, dayLabel, downloadWithStepUp, minutesLabel, selectCls, useAction, yen } from "../kit";
 import { ManagementMenu } from "../management-menu";
 import { CommuteApprovals } from "../commute-panel";
 import { FLAG_LABELS } from "./flags";
+import { centsToYenText, parseYenToCents } from "@/lib/talmo/yenCents";
 import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
@@ -19,7 +20,7 @@ import { AccountsPanel } from "../accounts-panel";
 type Setup = {
   employeeId: string; name: string; employeeNumber: string | null; required: string[];
   monthly: boolean; fixedOvertimeAmount: number; overtimeInput: number | null;
-  payTerms: { effectiveFrom: string; payType: string; hourlyWage: number | null; monthlyAmount: number | null; commuteAllowance: number; fixedOvertimeAmount: number; previewPaymentMethod: string | null }[];
+  payTerms: { effectiveFrom: string; payType: string; hourlyWage: number | null; monthlyAmount: number | null; commuteAllowance: number; fixedOvertimeAmount: number; holidayBasisCents: number | null; previewPaymentMethod: string | null }[];
   deductions: { kind: string; label: string; status: string; amount: number }[];
 };
 type Line = {
@@ -107,7 +108,7 @@ function RulesPanel({ month }: { month: string }) {
   const canSave = form.weekStartDay !== "" && form.holidayRule !== "" && (form.holidayRule !== "weekday" || form.legalHolidayWeekday !== "");
   return (
     <>
-      <Section title="時給者の給与計算ルール(給与担当が設定。未設定のまま推定して計算しません)">
+      <Section title="給与計算ルール">
         <p className="mb-2 flex flex-wrap items-center gap-2 text-sm" data-testid="rule-status">
           {rules.configured ? <StateBadge kind="ok">設定済み</StateBadge> : <StateBadge kind="error">未設定: {rules.missing.map((m) => KIND_JA[m] ?? m).join("・")}(勤怠のある時給者は要確認で止まります)</StateBadge>}
         </p>
@@ -123,8 +124,10 @@ function RulesPanel({ month }: { month: string }) {
               <option value="">選択してください</option>
               <option value="weekday">毎週、指定した曜日が法定休日</option>
               <option value="dates">日付で指定した日だけが法定休日</option>
+              <option value="employee">従業員ごとにシフトで指定</option>
             </select>
           </Field>
+          {form.holidayRule === "employee" && <p className="text-sm text-muted-foreground sm:col-span-2">店長がシフト表で、従業員ごと・日付ごとに法定休日を指定します。その日にある勤務だけに休日割増(35%)を自動で加算し、下の共通の休日指定・曜日は使いません。勤務のあった週に指定がないと、要確認で確定できません。月給者は、給与条件に「休日労働の時給基準」を入れた勤務日だけ、その135%(+深夜の重なり25%)を月給に加えて自動計算します。基準が未設定のまま休日に働くと要確認になります。</p>}
           {form.holidayRule === "weekday" && (
             <Field label="法定休日の曜日" htmlFor="rule-holiday-wd">
               <select id="rule-holiday-wd" className={selectCls} value={form.legalHolidayWeekday} onChange={(e) => { setForm({ ...form, legalHolidayWeekday: e.target.value }); rAct.markUnsaved(); }}>
@@ -153,7 +156,7 @@ function RulesPanel({ month }: { month: string }) {
           <li>現在の丸め: {rules.rule ? `${ROUNDING_MODE_JA[rules.rule.roundingMode] ?? rules.rule.roundingMode} / ${ROUNDING_SCOPE_JA[rules.rule.roundingScope] ?? rules.rule.roundingScope}` : "未設定"}</li>
         </ul>
       </Section>
-      <Section title={`${month} の休日の個別指定(法定休日 / 所定休日)`}>
+      <Section title={`共通の休日指定(${month})`}>
         <p className="mb-2 text-sm text-muted-foreground">曜日ルールより優先されます。振替で法定休日が動いた日や、法定ではない所定休日を区別して指定します。</p>
         <div className="grid items-end gap-2 sm:grid-cols-4">
           <Field label="日付" htmlFor="hol-date"><Input id="hol-date" type="date" value={hol.date} onChange={(e) => setHol({ ...hol, date: e.target.value })} /></Field>
@@ -204,7 +207,12 @@ function SetupPanel({ month }: { month: string }) {
 function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved: () => Promise<void> }) {
   const [term, setTerm] = useState({ effectiveFrom: `${month}-01`, payType: "hourly", hourlyWage: "", monthlyAmount: "", commuteAllowance: "0", fixedOvertimeAmount: "0" });
   const [method, setMethod] = useState<string | undefined>();
-  const savedMethod = e.payTerms.find((t) => t.effectiveFrom === term.effectiveFrom)?.previewPaymentMethod ?? "";
+  const savedTerm = e.payTerms.find((t) => t.effectiveFrom === term.effectiveFrom);
+  const savedMethod = savedTerm?.previewPaymentMethod ?? "";
+  // 休日労働の時給基準(円の小数で入力、保存は1/100円の整数)。触っていなければ送らず、保存済みの値を保つ
+  const [basis, setBasis] = useState<string | undefined>();
+  const basisText = basis ?? centsToYenText(savedTerm?.holidayBasisCents);
+  const [basisError, setBasisError] = useState("");
   const [otInput, setOtInput] = useState(e.overtimeInput == null ? "" : String(e.overtimeInput));
   const oAct = useAction();
   const [ded, setDed] = useState<Record<string, { state: string; amount: string }>>({});
@@ -212,14 +220,21 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
   const dAct = useAction();
   async function saveTerm(ev: React.FormEvent) {
     ev.preventDefault();
+    let holidayBasisCents: number | null | undefined;
+    if (term.payType === "monthly" && basis !== undefined) {
+      holidayBasisCents = parseYenToCents(basis);
+      if (holidayBasisCents === undefined) { setBasisError("休日労働の時給基準は、円の小数第2位まで(1円〜100万円)で入力してください"); return; }
+    }
+    setBasisError("");
     const body = {
+      holidayBasisCents,
       employeeId: e.employeeId, effectiveFrom: term.effectiveFrom, payType: term.payType,
       hourlyWage: term.payType === "hourly" ? Number(term.hourlyWage) : null, monthlyAmount: term.payType === "monthly" ? Number(term.monthlyAmount) : null,
       commuteAllowance: Number(term.commuteAllowance || 0), fixedOvertimeAmount: term.payType === "monthly" ? Number(term.fixedOvertimeAmount || 0) : 0,
       previewPaymentMethod: method === undefined ? undefined : method || null,
     };
     const r = await tAct.run(() => api("payroll/pay-term", { method: "POST", body }), "給与条件を保存しました");
-    if (r.ok) await onSaved();
+    if (r.ok) { setBasis(undefined); await onSaved(); }
   }
   async function saveOt() {
     const r = await oAct.run(() => api("payroll/overtime-input", { method: "POST", body: { employeeId: e.employeeId, targetMonth: month, amount: Number(otInput) } }), "時間外の実績額を承認しました");
@@ -237,10 +252,10 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
       <div className="mb-2 flex flex-wrap gap-1">{needs > 0 ? <StateBadge kind="error">要確認: 控除{needs}件が未設定</StateBadge> : <StateBadge kind="ok">控除は承認済み</StateBadge>}</div>
       <h3 className="text-sm font-semibold">適用中の給与条件</h3>
       {e.payTerms.length === 0 ? <p className="text-sm text-error-text">未設定です</p> : (
-        <ul className="mb-2 text-sm">{e.payTerms.map((t) => <li key={t.effectiveFrom}>{t.effectiveFrom}〜 {t.payType === "hourly" ? `時給${yen(t.hourlyWage ?? 0)}` : `月給${yen(t.monthlyAmount ?? 0)}`} / 通勤手当{yen(t.commuteAllowance)}{t.payType === "monthly" && ` / 固定残業代${yen(t.fixedOvertimeAmount)}(法定時間外のみ対象)`}</li>)}</ul>
+        <ul className="mb-2 text-sm">{e.payTerms.map((t) => <li key={t.effectiveFrom}>{t.effectiveFrom}〜 {t.payType === "hourly" ? `時給${yen(t.hourlyWage ?? 0)}` : `月給${yen(t.monthlyAmount ?? 0)}`} / 通勤手当{yen(t.commuteAllowance)}{t.payType === "monthly" && ` / 固定残業代${yen(t.fixedOvertimeAmount)}(法定時間外のみ対象)`}{t.payType === "monthly" && ` / 休日労働の時給基準${t.holidayBasisCents == null ? "未設定" : `${centsToYenText(t.holidayBasisCents)}円`}`}</li>)}</ul>
       )}
       <form onSubmit={saveTerm} className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        <Field label="適用日" htmlFor={`t-from-${e.employeeId}`}><Input id={`t-from-${e.employeeId}`} type="date" value={term.effectiveFrom} onChange={(ev) => { setTerm({ ...term, effectiveFrom: ev.target.value }); setMethod(undefined); tAct.markUnsaved(); }} required /></Field>
+        <Field label="適用日" htmlFor={`t-from-${e.employeeId}`}><Input id={`t-from-${e.employeeId}`} type="date" value={term.effectiveFrom} onChange={(ev) => { setTerm({ ...term, effectiveFrom: ev.target.value }); setMethod(undefined); setBasis(undefined); setBasisError(""); tAct.markUnsaved(); }} required /></Field>
         <Field label="区分" htmlFor={`t-type-${e.employeeId}`}>
           <select id={`t-type-${e.employeeId}`} className={selectCls} value={term.payType} onChange={(ev) => { setTerm({ ...term, payType: ev.target.value }); tAct.markUnsaved(); }}><option value="hourly">時給</option><option value="monthly">月給</option></select>
         </Field>
@@ -249,6 +264,14 @@ function EmployeeSetup({ e, month, onSaved }: { e: Setup; month: string; onSaved
           : <Field label="月給(円)" htmlFor={`t-m-${e.employeeId}`}><Input id={`t-m-${e.employeeId}`} type="number" min={1} inputMode="numeric" value={term.monthlyAmount} onChange={(ev) => { setTerm({ ...term, monthlyAmount: ev.target.value }); tAct.markUnsaved(); }} required /></Field>}
         {term.payType === "monthly" && (
           <Field label="固定残業代(円・法定時間外のみ)" htmlFor={`t-f-${e.employeeId}`}><Input id={`t-f-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.fixedOvertimeAmount} onChange={(ev) => { setTerm({ ...term, fixedOvertimeAmount: ev.target.value }); tAct.markUnsaved(); }} /></Field>
+        )}
+        {term.payType === "monthly" && (
+          <Field label="休日労働の時給基準(円・小数第2位まで・任意)" htmlFor={`t-hb-${e.employeeId}`}>
+            <Input id={`t-hb-${e.employeeId}`} type="text" inputMode="decimal" autoComplete="off" placeholder="例 1250.50" value={basisText} aria-invalid={basisError ? true : undefined} aria-describedby={`t-hb-note-${e.employeeId}`}
+              onChange={(ev) => { setBasis(ev.target.value); setBasisError(""); tAct.markUnsaved(); }} />
+            <p id={`t-hb-note-${e.employeeId}`} className="text-xs text-muted-foreground">従業員ごとの法定休日の勤務に、この時給の135%(+深夜の重なり25%)を月給に加えて支給します。月給から推定せず、未設定のまま休日に働くと確定できません。空にして保存すると消します。</p>
+            {basisError && <p role="alert" className="text-xs text-error-text">{basisError}</p>}
+          </Field>
         )}
         <Field label="従来の通勤手当(円)" htmlFor={`t-c-${e.employeeId}`}>
           <Input id={`t-c-${e.employeeId}`} type="number" min={0} inputMode="numeric" value={term.commuteAllowance} onChange={(ev) => { setTerm({ ...term, commuteAllowance: ev.target.value }); tAct.markUnsaved(); }} />
@@ -377,7 +400,7 @@ function CalcPanel({ month }: { month: string }) {
                   <span className="font-semibold">{l.employeeName}</span>
                   <span className="flex flex-wrap gap-1">
                     <StateBadge kind="info">{l.payType === "monthly" ? "月給" : "時給"}</StateBadge>
-                    {l.flags.map((f) => <StateBadge key={f.code} kind={f.code === "no_attendance" ? "warn" : "error"}>要確認: {FLAG_LABELS[f.code] ?? f.code}{f.kinds ? `(${f.kinds.map((k) => KIND_JA[k]).join("・")})` : ""}</StateBadge>)}
+                    {l.flags.map((f) => <StateBadge key={f.code} kind={f.code === "no_attendance" ? "warn" : "error"}>要確認: {FLAG_LABELS[f.code] ?? f.code}{f.kinds ? `(${f.kinds.map((k) => KIND_JA[k] ?? (f.code === "legal_holiday_unset" ? `${dayLabel(k)}からの週` : k)).join("・")})` : ""}</StateBadge>)}
                   </span>
                 </div>
                 <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1 text-xs sm:grid-cols-4">
@@ -403,7 +426,7 @@ function PayBreakdown({ l }: { l: Line }) {
   const rows: [string, number][] = [
     [l.payType === "monthly" ? "基本給(月給)" : "基本賃金(時給×全実働時間)", l.baseSalary],
     ["法定時間外割増" + (l.overtimeOver60Allowance > 0 ? `(うち月60時間超50%分 ${yen(l.overtimeOver60Allowance)})` : "(25%)"), l.overtimeAllowance],
-    ["法定休日割増(35%)", l.holidayAllowance],
+    [l.payType === "monthly" ? "法定休日手当(135%)" : "法定休日割増(35%)", l.holidayAllowance],
     ["深夜割増(25%)", l.nightAllowance],
     [l.fixedOvertimeAmount > 0 ? "固定残業代(固定分)" : "時間外手当(承認済み実績額)", l.fixedOvertimeAmount > 0 ? l.fixedOvertimeAmount : l.fixedOvertimeExcess],
     ["固定残業代 超過分", l.fixedOvertimeAmount > 0 ? l.fixedOvertimeExcess : 0],

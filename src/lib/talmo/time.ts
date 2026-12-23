@@ -186,6 +186,52 @@ export function workBreakdown(seg: WorkSegment): WorkBreakdown {
   return { grossMinutes, workMinutes: grossMinutes - breakMinutes, nightMinutes, breakPositionAssumed: assumed };
 }
 
+/**
+ * 指定したJST暦日(0:00〜24:00)の中にある実働分(休憩を除く)。日またぎの勤務は暦日で分けて数える。
+ * 区間・休憩ごとに分へ丸めず、重なりをミリ秒で合計してから1回だけ丸める。
+ * nightMinutes は、そのうち深夜帯(22:00〜翌5:00)にある分(月給者の休日労働に付く深夜25%用)。
+ * 休憩の時間帯が不明で、休憩をどこに置くかで休日の分が変わる場合(休日の境をまたぐ勤務)は推定せず ambiguous を返す。
+ * 休日の分は決まっても、そのうちの深夜の分が休憩の置き方で変わる場合は nightAmbiguous を返す。
+ */
+export function holidayWork(seg: WorkSegment, dates: ReadonlySet<string>): { minutes: number; ambiguous: boolean; nightMinutes: number; nightAmbiguous: boolean } {
+  const none = { minutes: 0, ambiguous: false, nightMinutes: 0, nightAmbiguous: false };
+  if (dates.size === 0) return none;
+  const holidays = [...dates].map((d) => [parseJst(d, "00:00").getTime(), parseJst(addDays(d, 1), "00:00").getTime()] as [number, number]);
+  const holidayNight: [number, number][] = [];
+  for (const [hs, he] of holidays) {
+    for (const [ns, ne] of nightWindows(jstDateOf(seg.startAt), jstDateOf(seg.endAt))) {
+      const s = Math.max(hs, ns), e = Math.min(he, ne);
+      if (e > s) holidayNight.push([s, e]);
+    }
+  }
+  const within = (spans: [number, number][], windows: [number, number][]) =>
+    spans.reduce((sum, [a, b]) => sum + windows.reduce((s, [ws, we]) => s + overlapMs(a, b, ws, we), 0), 0);
+  const duty = onDutySpans(seg);
+  const gross = Math.round(duty.reduce((sum, [a, b]) => sum + b - a, 0) / MIN);
+  const holidayMs = within(duty, holidays);
+  if (holidayMs === 0) return none;
+  const nightMs = within(duty, holidayNight);
+  if (seg.breaks) {
+    const breaks = duty.flatMap(([a, b]) => mergeBreaks(seg.breaks!, a, b));
+    const minutes = Math.min(gross, Math.max(0, Math.round((holidayMs - within(breaks, holidays)) / MIN)));
+    const night = Math.min(minutes, Math.max(0, Math.round((nightMs - within(breaks, holidayNight)) / MIN)));
+    return { minutes, ambiguous: false, nightMinutes: night, nightAmbiguous: false };
+  }
+  // 休憩の位置が不明: 休憩を勤務のどこに置いても同じ結果になるときだけ確定する
+  const holiday = Math.min(gross, Math.round(holidayMs / MIN));
+  const night = Math.min(holiday, Math.round(nightMs / MIN));
+  const breakMinutes = Math.min(Math.max(0, Math.trunc(seg.breakMinutes)), gross);
+  const removedLow = Math.max(0, breakMinutes - (gross - holiday)); // 休日の分から引かれる量の最小
+  const removedHigh = Math.min(breakMinutes, holiday); // 最大
+  const ambiguous = removedLow !== removedHigh;
+  const nightRemovedLow = Math.max(0, removedLow - (holiday - night)); // 休日の分から引かれる量が決まるとき、深夜側から引かれる量の範囲
+  const nightRemovedHigh = Math.min(night, removedLow);
+  return {
+    minutes: holiday - removedHigh, ambiguous,
+    nightMinutes: night - nightRemovedHigh, nightAmbiguous: ambiguous || nightRemovedLow !== nightRemovedHigh,
+  };
+}
+
 export type DayTotal = { workDate: string; workMinutes: number; nightMinutes: number };
 
 /** 同じ暦日の勤務(店舗応援を含む)を本人単位で合算する。時間外の判定は payEngine が行う */

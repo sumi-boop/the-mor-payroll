@@ -33,11 +33,14 @@ import {
   ROUNDING_SCOPES,
   calcFixedOvertime,
   calcHourlyPay,
+  calcMonthlyHolidayPay,
+  MAX_HOLIDAY_BASIS_CENTS,
   lookbackStart,
+  unsetHolidayWeeks,
 } from "../payEngine";
-import { MONTH_RE, isValidDate, jstDateOf, monthRange, sumByDate, workBreakdown } from "../time";
+import { MONTH_RE, addDays, holidayWork, isValidDate, jstDateOf, monthRange, sumByDate, workBreakdown } from "../time";
 import { collectWork, parseBreaks, readWorkEvidence } from "./attendance";
-import { calculateCommute, loadApprovedCommutes, lockCommutePayroll, MAX_COMMUTE_ALLOWANCE } from "./commute";
+import { calculateCommute, loadApprovedCommutes, lockPayrollInputs, MAX_COMMUTE_ALLOWANCE } from "./commute";
 import { type PayPreview, previewWork } from "../payPreview";
 import { findEmployeePublishedShifts } from "./shift";
 import { maskDigitRuns } from "../privateProfile";
@@ -57,6 +60,9 @@ export const FLAG_DEFS: Record<string, { label: string; blocking: boolean }> = {
   bank_unreadable: { label: "本人の振込口座を読み出せません(管理者へお問い合わせください)", blocking: true },
   pay_rule_missing: { label: "給与計算ルール(週の起算日・法定休日)が未設定です。設定してから再計算してください", blocking: true },
   overtime_target_unset: { label: "固定残業代の対象となる、月次の法定時間外の実績額が未承認です", blocking: true },
+  legal_holiday_unset: { label: "従業員ごとの法定休日が未指定の週があります。シフト表で法定休日を指定してから再計算してください", blocking: true },
+  legal_holiday_break_unknown: { label: "法定休日の境をまたぐ勤務で休憩の時間帯が不明のため、休日割増の対象時間が決まりません。勤怠を修正してください", blocking: true },
+  legal_holiday_monthly_basis: { label: "月給者の法定休日の労働です。その勤務日に適用される給与条件に休日労働の時給基準が未設定のため計算できません。給与担当が設定してください", blocking: true },
   break_position_unknown: { label: "休憩の時間帯が不明のため、深夜時間は通常時間帯から先に休憩を差し引いて計算しました", blocking: false },
   no_attendance: { label: "承認済みの勤怠がありません", blocking: false },
   commute_allowance_conflict: { label: "承認済みの申請があります。給与条件の従来の通勤手当を0円にして再計算してください", blocking: true },
@@ -129,7 +135,7 @@ async function companyEmployee(db: Db, actor: Actor, employeeId: string) {
 async function setPayTermImpl(
   db: Db,
   actor: Actor,
-  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number; previewPaymentMethod?: "transfer" | "cash" | null }
+  input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number; holidayBasisCents?: number | null; previewPaymentMethod?: "transfer" | "cash" | null }
 ) {
   requireRole(actor, "payroll");
   await companyEmployee(db, actor, input.employeeId);
@@ -145,8 +151,15 @@ async function setPayTermImpl(
   const fixedOvertime = input.fixedOvertimeAmount ?? 0;
   if (!okInt(fixedOvertime)) throw new HttpError(400, "固定残業代が正しくありません");
   if (input.payType !== "monthly" && fixedOvertime > 0) throw new HttpError(400, "固定残業代は月給者のみ設定できます");
+  // 休日労働の時給基準(1/100円の整数)。月給者だけ。省略=既存の値を保つ / null=消す。月給から推定しない
+  const basis = input.holidayBasisCents;
+  if (basis != null && (input.payType !== "monthly" || !Number.isSafeInteger(basis) || basis < 1 || basis > MAX_HOLIDAY_BASIS_CENTS)) {
+    throw new HttpError(400, "休日労働の時給基準が正しくありません(月給者のみ。円の小数第2位までで、上限は100万円)");
+  }
+  await lockPayrollInputs(db, actor.companyId);
   const data = {
     payType: input.payType,
+    ...(input.payType === "hourly" ? { holidayBasisCents: null } : basis === undefined ? {} : { holidayBasisCents: basis }),
     hourlyWage: input.payType === "hourly" ? input.hourlyWage! : null,
     monthlyAmount: input.payType === "monthly" ? input.monthlyAmount! : null,
     commuteAllowance: commute,
@@ -155,7 +168,7 @@ async function setPayTermImpl(
   };
   const row = await db.payTerm.upsert({
     where: { employeeId_effectiveFrom: { employeeId: input.employeeId, effectiveFrom: input.effectiveFrom } },
-    create: { companyId: actor.companyId, employeeId: input.employeeId, effectiveFrom: input.effectiveFrom, ...data },
+    create: { companyId: actor.companyId, employeeId: input.employeeId, effectiveFrom: input.effectiveFrom, ...data, holidayBasisCents: basis ?? null },
     update: data,
   });
   await auditLog(db, actor, "pay_term_set", "PayTerm", row.id);
@@ -187,16 +200,17 @@ async function loadRuleSetIn(db: Db, companyId: string): Promise<RuleSet> {
   const missing: string[] = [];
   if (!row || row.weekStartDay == null || row.weekStartDay < 0 || row.weekStartDay > 6) missing.push("week_start");
   const hr = row?.holidayRule;
-  const holidayOk = hr === "dates" || (hr === "weekday" && row?.legalHolidayWeekday != null && row.legalHolidayWeekday >= 0 && row.legalHolidayWeekday <= 6);
+  const holidayOk = hr === "dates" || hr === "employee" || (hr === "weekday" && row?.legalHolidayWeekday != null && row.legalHolidayWeekday >= 0 && row.legalHolidayWeekday <= 6);
   if (!holidayOk) missing.push("holiday_rule");
   const roundingMode = row?.roundingMode as RoundingMode | undefined;
   const roundingScope = row?.roundingScope as RoundingScope | undefined;
   if (!roundingMode || !ROUNDING_MODES.includes(roundingMode) || !roundingScope || !ROUNDING_SCOPES.includes(roundingScope)) missing.push("rounding");
-  const holidays = new Map<string, HolidayKind>(holidayRows.filter((h) => h.kind === "legal" || h.kind === "scheduled").map((h) => [h.date, h.kind as HolidayKind]));
+  // 従業員ごとの指定では共通の休日日付は使わない
+  const holidays = new Map<string, HolidayKind>(holidayRows.filter((h) => hr !== "employee" && (h.kind === "legal" || h.kind === "scheduled")).map((h) => [h.date, h.kind as HolidayKind]));
   const snapshot = {
     weekStartDay: row?.weekStartDay ?? null,
     holidayRule: row?.holidayRule ?? null,
-    legalHolidayWeekday: row?.legalHolidayWeekday ?? null,
+    legalHolidayWeekday: hr === "employee" ? null : row?.legalHolidayWeekday ?? null, // 従業員ごとの指定では使わない(保持している曜日は計算に影響しない)
     roundingMode: row?.roundingMode ?? null,
     roundingScope: row?.roundingScope ?? null,
     holidays: Object.fromEntries(holidays),
@@ -241,20 +255,26 @@ async function setPayRuleImpl(
   requireRole(actor, "payroll");
   const dayOk = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 6;
   if (!dayOk(input.weekStartDay)) throw new HttpError(400, "週の起算日が正しくありません");
-  if (input.holidayRule !== "weekday" && input.holidayRule !== "dates") throw new HttpError(400, "法定休日の決め方が正しくありません");
+  if (input.holidayRule !== "weekday" && input.holidayRule !== "dates" && input.holidayRule !== "employee") throw new HttpError(400, "法定休日の決め方が正しくありません");
   if (input.holidayRule === "weekday" && !dayOk(input.legalHolidayWeekday)) throw new HttpError(400, "法定休日の曜日を選んでください");
   if (!ROUNDING_MODES.includes(input.roundingMode as RoundingMode)) throw new HttpError(400, "丸めの方式が正しくありません");
   if (!ROUNDING_SCOPES.includes(input.roundingScope as RoundingScope)) throw new HttpError(400, "丸めの単位が正しくありません");
+  await lockPayrollInputs(db, actor.companyId);
   const data = {
     weekStartDay: input.weekStartDay,
     holidayRule: input.holidayRule,
-    legalHolidayWeekday: input.holidayRule === "weekday" ? (input.legalHolidayWeekday as number) : null,
     roundingMode: input.roundingMode,
     roundingScope: input.roundingScope,
     updatedById: actor.userId,
   };
-  const row = await db.payRule.upsert({ where: { companyId: actor.companyId }, create: { companyId: actor.companyId, ...data }, update: data });
-  await auditLog(db, actor, "pay_rule_set", "PayRule", row.id, `week=${data.weekStartDay} holiday=${data.holidayRule}/${data.legalHolidayWeekday} rounding=${data.roundingMode}/${data.roundingScope}`);
+  // 従業員ごとの指定では曜日を使わないが、従来の設定(曜日・共通の休日日付)は消さず、元に戻したときに使えるよう保つ
+  const weekday = input.holidayRule === "weekday" ? (input.legalHolidayWeekday as number) : null;
+  const row = await db.payRule.upsert({
+    where: { companyId: actor.companyId },
+    create: { companyId: actor.companyId, ...data, legalHolidayWeekday: weekday },
+    update: input.holidayRule === "employee" ? data : { ...data, legalHolidayWeekday: weekday },
+  });
+  await auditLog(db, actor, "pay_rule_set", "PayRule", row.id, `week=${data.weekStartDay} holiday=${data.holidayRule}/${row.legalHolidayWeekday} rounding=${data.roundingMode}/${data.roundingScope}`);
   return { id: row.id };
 }
 
@@ -338,7 +358,7 @@ async function listDeductionSetupImpl(db: Db, actor: Actor, targetMonth: string)
       required: requiredDeductionKinds(e),
       payTerms: e.payTerms.map((t) => ({
         effectiveFrom: t.effectiveFrom, payType: t.payType, hourlyWage: t.hourlyWage, monthlyAmount: t.monthlyAmount,
-        commuteAllowance: t.commuteAllowance, fixedOvertimeAmount: t.fixedOvertimeAmount, previewPaymentMethod: t.previewPaymentMethod,
+        commuteAllowance: t.commuteAllowance, fixedOvertimeAmount: t.fixedOvertimeAmount, holidayBasisCents: t.holidayBasisCents, previewPaymentMethod: t.previewPaymentMethod,
       })),
       /** 月末時点で月給者(月次の時間外対象額の入力対象) */
       monthly: atEnd?.payType === "monthly",
@@ -376,6 +396,11 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
   // 振込先の原本は本人の暗号化口座(暗号文は給与担当の接続でだけ読める)。復号は支払いのある人だけ、下で行う
   const bankSources = await loadBankSources(db, companyId, ids);
   const approvedCommutes = await loadApprovedCommutes(db, companyId, ids, last);
+  // 従業員ごとの法定休日。月初を含む週・月末を含む週・月末の日またぎ勤務が届く範囲まで読む
+  const perEmployee = rs.rules?.holidayRule === "employee";
+  const holidayRows = perEmployee
+    ? await db.employeeLegalHoliday.findMany({ where: { companyId, employeeId: { in: ids }, date: { gte: from, lte: addDays(last, 7) } }, select: { employeeId: true, date: true } })
+    : [];
 
   const lines: LineDraft[] = [];
   for (const e of employees) {
@@ -396,11 +421,27 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
     let hourlyWage = 0, baseSalary = 0, overtimeAllowance = 0, overtimeOver60Allowance = 0, holidayAllowance = 0, nightAllowance = 0, commuteAllowance = 0;
     let fixedOvertimeAmount = 0, overtimeTargetAmount = 0, fixedOvertimeExcess = 0, fixedOvertimePay = 0;
 
+    const myHolidays = new Set(holidayRows.filter((h) => h.employeeId === e.id).map((h) => h.date));
     const shifts = all.map((r) => {
-      const w = workBreakdown({ startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson), offDuty: parseBreaks(r.offDutyJson) ?? [] });
-      return { storeId: r.storeId, workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed };
+      const seg = { startAt: r.startAt, endAt: r.endAt, breakMinutes: r.breakMinutes, breaks: parseBreaks(r.breaksJson), offDuty: parseBreaks(r.offDutyJson) ?? [] };
+      const w = workBreakdown(seg);
+      const h = holidayWork(seg, myHolidays);
+      return {
+        storeId: r.storeId, workDate: r.workDate, workMinutes: w.workMinutes, nightMinutes: w.nightMinutes, assumed: w.breakPositionAssumed,
+        legalHolidayMinutes: Math.min(h.minutes, w.workMinutes), legalHolidayNightMinutes: Math.min(h.nightMinutes, h.minutes, w.workMinutes),
+        // 月給者の休日労働は深夜25%の重なりまで正確に決める必要がある(時給者は休日の分だけ)
+        legalHolidayAmbiguous: h.ambiguous || (h.nightAmbiguous && termAt(terms, r.workDate)?.payType === "monthly"),
+      };
     });
     if (shifts.some((x) => x.assumed && x.workDate >= first)) flags.push({ code: "break_position_unknown" });
+    // 休日の境をまたぐ勤務の休憩位置が不明なら、休日割増(週の通常労働にも影響)が決まらないので確定させない。前月の勤務も週の累計に使うため対象
+    if (shifts.some((x) => x.legalHolidayAmbiguous)) flags.push({ code: "legal_holiday_break_unknown" });
+    if (rs.rules && perEmployee) {
+      const unset = unsetHolidayWeeks(shifts.filter((x) => x.workDate >= first && x.workMinutes > 0).map((x) => x.workDate), myHolidays, rs.rules.weekStartDay);
+      if (unset.length > 0) flags.push({ code: "legal_holiday_unset", kinds: unset });
+    }
+    const legalHolidayByDate = new Map<string, number>();
+    for (const x of shifts) legalHolidayByDate.set(x.workDate, (legalHolidayByDate.get(x.workDate) ?? 0) + x.legalHolidayMinutes);
     const monthDays = sumByDate(shifts.filter((x) => x.workDate >= first));
     workDays = monthDays.filter((d) => d.workMinutes > 0).length;
 
@@ -414,6 +455,25 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
         workMinutes = monthDays.reduce((s, d) => s + d.workMinutes, 0);
         nightMinutes = monthDays.reduce((s, d) => s + d.nightMinutes, 0);
         if (m.midMonthChange) flags.push({ code: "monthly_term_changed" });
+        // 従業員ごとの法定休日の労働: 勤務日の適用条件にある休日労働の時給基準(月給から推定しない)×135% + 深夜の重なり25%。未設定は確定させない
+        if (perEmployee && rs.rules) {
+          const byDay = new Map<string, { holidayMinutes: number; holidayNightMinutes: number }>();
+          for (const x of shifts) {
+            if (x.workDate < first || x.legalHolidayMinutes <= 0) continue;
+            const cur = byDay.get(x.workDate) ?? { holidayMinutes: 0, holidayNightMinutes: 0 };
+            cur.holidayMinutes += x.legalHolidayMinutes;
+            cur.holidayNightMinutes += x.legalHolidayNightMinutes;
+            byDay.set(x.workDate, cur);
+          }
+          const hp = calcMonthlyHolidayPay([...byDay].map(([workDate, v]) => {
+            const t = termAt(terms, workDate);
+            return { workDate, ...v, basisCents: t?.payType === "monthly" ? t.holidayBasisCents ?? null : null };
+          }), rs.rules);
+          if (hp.missingBasis) flags.push({ code: "legal_holiday_monthly_basis" });
+          holidayAllowance = hp.holidayAllowance;
+          nightAllowance = hp.nightAllowance;
+          holidayMinutes = hp.holidayMinutes;
+        }
         // 固定残業代(法定時間外のみ対象)。実績額は承認済みの月次入力。未承認は0円で確定せず止める
         const input = e.overtimeInputs[0] ?? null;
         if (m.fixedOvertimeAmount > 0 && !input) flags.push({ code: "overtime_target_unset" });
@@ -427,13 +487,14 @@ async function buildLinesIn(db: Db, companyId: string, targetMonth: string, rule
       const engineDays: EngineDay[] = [];
       let missingTerm = false;
       for (const d of sumByDate(shifts)) {
+        const holidayMinutes = perEmployee ? legalHolidayByDate.get(d.workDate) ?? 0 : undefined;
         if (d.workDate < first) {
-          engineDays.push({ ...d, wage: 0, lookback: true });
+          engineDays.push({ ...d, wage: 0, lookback: true, holidayMinutes });
           continue;
         }
         const t = termAt(terms, d.workDate);
         if (!t || t.payType !== "hourly" || !t.hourlyWage) { missingTerm = true; continue; }
-        engineDays.push({ ...d, wage: t.hourlyWage });
+        engineDays.push({ ...d, wage: t.hourlyWage, holidayMinutes });
       }
       if (missingTerm) flags.push({ code: "pay_term_missing" });
       if (!rs.rules) {
@@ -619,7 +680,7 @@ async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
  */
 async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
   requireRole(actor, "payroll");
-  await lockCommutePayroll(db, actor.companyId);
+  await lockPayrollInputs(db, actor.companyId);
   // 同じ版の同時確定を直列化する(トランザクション終了までのロック)。ロック取得後に読み直すので、負けた側は「確定済み」を見て終わる
   await serializeOn(db, `payroll-finalize:${actor.companyId}:${input.runId}`);
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(input.runId);
@@ -713,21 +774,29 @@ async function employeePayPreview(db: Db, companyId: string, employeeId: string,
   const evidence = collectWork(await readWorkEvidence(db, companyId, [employeeId], from, last));
   if (evidence.excludedDays.size > 0) return unavailable("打刻漏れや勤怠の確認待ちがあります。");
   const shifts = await findEmployeePublishedShifts(db, companyId, employeeId, { from, to: last });
-  const projected = previewWork(evidence.work, shifts, now);
+  const perEmployee = rules.holidayRule === "employee";
+  const designated = new Set(perEmployee
+    ? (await db.employeeLegalHoliday.findMany({ where: { companyId, employeeId, date: { gte: from, lte: addDays(last, 7) } }, select: { date: true } })).map((h) => h.date)
+    : []);
+  const projected = previewWork(evidence.work, shifts, now, designated);
   if (!projected.ok) return unavailable(projected.reason);
+  if (perEmployee && unsetHolidayWeeks(projected.work.filter((s) => s.workDate >= first && s.workMinutes > 0).map((s) => s.workDate), designated, rules.weekStartDay).length > 0) {
+    return unavailable("法定休日の指定を確認中です。");
+  }
   const actualMinutes = projected.work.filter((s) => !s.scheduled && s.workDate >= first).reduce((sum, s) => sum + s.workMinutes, 0);
   const futureMinutes = projected.work.filter((s) => s.scheduled && s.workDate >= first).reduce((sum, s) => sum + s.workMinutes, 0);
   if (actualMinutes + futureMinutes === 0) return unavailable("当月の実績または確定シフトが集まると表示します。");
 
   const days: EngineDay[] = [];
   for (const day of sumByDate(projected.work)) {
+    const holidayMinutes = perEmployee ? projected.work.filter((s) => s.workDate === day.workDate).reduce((sum, s) => sum + s.holidayMinutes, 0) : undefined;
     if (day.workDate < first) {
-      days.push({ ...day, wage: 0, lookback: true });
+      days.push({ ...day, wage: 0, lookback: true, holidayMinutes });
       continue;
     }
     const term = termAt(employee.payTerms, day.workDate);
     if (!term || term.payType !== "hourly" || !term.hourlyWage) return unavailable("一部の勤務日の時給を確認中です。");
-    days.push({ ...day, wage: term.hourlyWage });
+    days.push({ ...day, wage: term.hourlyWage, holidayMinutes });
   }
   const calculated = calcHourlyPay(days, rules);
   const routes = (await loadApprovedCommutes(db, companyId, [employeeId], last)).get(employeeId);

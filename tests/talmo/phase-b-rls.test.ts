@@ -159,7 +159,8 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
   it("すべてのテーブルでRLSが有効で、ポリシーを持つ。テナント表は companyId が NOT NULL・空文字不可・変更不可で、先頭に companyId を持つ索引がある", async () => {
     const tables = await tenantTables();
     expect(tables).toContain("commute_requests");
-    expect(tables.length).toBe(43);
+    expect(tables).toContain("employee_legal_holidays");
+    expect(tables.length).toBe(44);
     await withClient("admin", async (c) => {
       const all = await c.query(
         `SELECT n.nspname AS schema, c.relname AS name, c.relrowsecurity AS rls,
@@ -209,7 +210,8 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
            AND array_length(conkey, 1) = 2`
       );
       expect(fk.rows.filter((row) => row.child === "commute_requests")).toHaveLength(3);
-      expect(fk.rows.length).toBe(55);
+      expect(fk.rows.filter((row) => row.child === "employee_legal_holidays")).toHaveLength(2);
+      expect(fk.rows.length).toBe(57);
       const trg = await c.query(`SELECT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'trg_same_company_refs'`);
       expect(trg.rows.map((r) => r.t).sort()).toEqual(
         ["account_invitations", "password_reset_tokens", "attendance_closes", "attendance_corrections", "audit_logs", "deduction_decisions", "holiday_dates", "monthly_overtime_inputs", "pay_rules", "payroll_outputs", "payroll_run_lines", "payroll_runs", "punch_display_sessions", "punch_reviews", "shift_change_logs", "shift_publications"].sort()
@@ -482,5 +484,68 @@ describe("親子の法人不一致をDBが保存させない(管理ロールで�
       import("@/lib/talmo/services/shift").then((s) => s.createPeriod(db, w.mgr1, { storeId: w.d.storeB.id, startDate: "2026-12-01", endDate: "2026-12-31" }))
     ).rejects.toMatchObject({ status: 403 });
     expect(await admin.shiftPeriod.count()).toBe(0);
+  });
+});
+
+describe("従業員ごとの法定休日(employee_legal_holidays)の書込・読取ポリシー", () => {
+  const rls = /row-level security/;
+  const INS = `INSERT INTO employee_legal_holidays (id, "companyId", "employeeId", date, "createdById") VALUES ($1, $2, $3, $4, $5)`;
+  const ins = (c: Client, id: string, companyId: string, employeeId: string, date: string, createdById: string) => c.query(INS, [id, companyId, employeeId, date, createdById]);
+  const insDenied = (c: Client, id: string, companyId: string, employeeId: string, date: string, createdById: string) => denied(c, INS, [id, companyId, employeeId, date, createdById], rls);
+
+  it("追加は検証済みの給与担当か、本人の主所属店舗の店長だけ。作成者は本人の利用者、対象は在籍中のスタッフに限る。更新はできない", async () => {
+    const A = w.d.companyA.id;
+    const u = w.d.users;
+    // 本店の店長 → 本店が主所属の二郎
+    await asTenant(A, u.mgr1.id, async (c) => {
+      await ins(c, "ok1", A, w.d.emp2.id, "2026-12-13", u.mgr1.id);
+      await insDenied(c, "x1", A, w.d.emp2.id, "2026-12-14", u.payA.id); // 作成者のなりすまし
+      await insDenied(c, "x2", A, w.d.emp3.id, "2026-12-14", u.mgr1.id); // 他店舗が主所属
+      await denied(c, `UPDATE employee_legal_holidays SET date = '2026-12-20'`, [], /permission denied/); // 更新権限なし
+    });
+    // 応援先の店長は、主所属が別店舗のスタッフを指定できない(自店が主所属なら可)
+    await asTenant(A, u.mgr2.id, async (c) => {
+      await insDenied(c, "x3", A, w.d.emp1.id, "2026-12-14", u.mgr2.id);
+      await ins(c, "ok2", A, w.d.emp3.id, "2026-12-14", u.mgr2.id);
+    });
+    // 給与担当は法人内の誰にでも。別法人の給与担当・店長、本人は不可
+    await asTenant(A, u.payA.id, async (c) => { await ins(c, "ok3", A, w.d.emp1.id, "2026-12-13", u.payA.id); });
+    await asTenant(w.d.companyB.id, u.payB.id, async (c) => { await insDenied(c, "x4", A, w.d.emp1.id, "2026-12-14", u.payB.id); });
+    await asTenant(w.d.companyB.id, u.mgrB.id, async (c) => { await insDenied(c, "x5", A, w.d.emp1.id, "2026-12-14", u.mgrB.id); });
+    await asTenant(A, u.uEmp2.id, async (c) => { await insDenied(c, "x6", A, w.d.emp2.id, "2026-12-14", u.uEmp2.id); });
+    // 退職者への追加は不可(在籍中のみ)
+    await admin.employee.update({ where: { id: w.d.emp4.id }, data: { status: "resigned" } });
+    await asTenant(A, u.payA.id, async (c) => { await insDenied(c, "x7", A, w.d.emp4.id, "2026-12-14", u.payA.id); });
+  });
+
+  it("削除も同じ主体だけ(応援先の店長・本人は0行)。読取は給与担当・本人・所属店舗の店長に限る。別法人からは見えない", async () => {
+    const A = w.d.companyA.id;
+    const u = w.d.users;
+    await admin.employeeLegalHoliday.createMany({ data: [
+      { companyId: A, employeeId: w.d.emp1.id, date: "2026-12-13", createdById: u.payA.id },
+      { companyId: A, employeeId: w.d.emp2.id, date: "2026-12-13", createdById: u.payA.id },
+      { companyId: A, employeeId: w.d.emp3.id, date: "2026-12-13", createdById: u.payA.id },
+    ] });
+    const visible = async (c: Client) => (await c.query(`SELECT "employeeId" FROM employee_legal_holidays`)).rows.map((x) => x.employeeId as string).sort();
+    const del = async (c: Client, employeeId: string) => (await c.query(`DELETE FROM employee_legal_holidays WHERE "employeeId" = $1`, [employeeId])).rowCount;
+    await asTenant(A, u.payA.id, async (c) => { expect(await visible(c)).toEqual([w.d.emp1.id, w.d.emp2.id, w.d.emp3.id].sort()); });
+    await asTenant(A, u.uEmp2.id, async (c) => { expect(await visible(c)).toEqual([w.d.emp2.id]); expect(await del(c, w.d.emp2.id)).toBe(0); });
+    // 本店の店長: 本店所属(一郎=主・二郎)だけ。三郎(駅前店のみ)は見えない
+    await asTenant(A, u.mgr1.id, async (c) => { expect(await visible(c)).toEqual([w.d.emp1.id, w.d.emp2.id].sort()); expect(await del(c, w.d.emp2.id)).toBe(1); });
+    // 駅前店の店長: 駅前店に所属する一郎(応援)・三郎を読める。一郎(主所属は本店)の指定は消せず、三郎は消せる
+    await asTenant(A, u.mgr2.id, async (c) => {
+      expect(await visible(c)).toEqual([w.d.emp1.id, w.d.emp3.id].sort());
+      expect(await del(c, w.d.emp1.id)).toBe(0);
+      expect(await del(c, w.d.emp3.id)).toBe(1);
+    });
+    await asTenant(w.d.companyB.id, u.payB.id, async (c) => { expect(await visible(c)).toEqual([]); expect(await del(c, w.d.emp1.id)).toBe(0); });
+    expect(await admin.employeeLegalHoliday.count()).toBe(3); // 各試行は巻き戻し済み
+  });
+
+  it("app ロールは SELECT/INSERT/DELETE のみで UPDATE 権限なし", async () => {
+    await withClient("admin", async (c) => {
+      const r = await c.query(`SELECT has_table_privilege('talmo_app', 'public.employee_legal_holidays', 'SELECT,INSERT,DELETE') AS ok, has_any_column_privilege('talmo_app', 'public.employee_legal_holidays', 'UPDATE') AS upd`);
+      expect(r.rows[0]).toEqual({ ok: true, upd: false });
+    });
   });
 });

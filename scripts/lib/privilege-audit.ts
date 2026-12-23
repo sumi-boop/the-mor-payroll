@@ -8,8 +8,12 @@ export type Finding = { level: "error" | "warn"; code: string; message: string }
 
 const APP = "talmo_app";
 const BATCH = "talmo_batch";
-/** アプリが実際に行を削除する表(これ以外は DELETE を持たない)。migration 20261217000700 §13 */
-export const APP_DELETE_ALLOWED = new Set(["holiday_dates", "payroll_run_lines", "shift_assignments", "store_staffing_requirements"]);
+/**
+ * アプリが実際に行を削除する表(これ以外は DELETE を持たない)。migration 20261217000700 §13
+ * employee_legal_holidays: migration 20261223000100 が、従業員の指定取消のために限定的な DELETE を付与する
+ * (給与担当/主所属店舗の管理者向けの専用 RLS ポリシーと監査ログ付き)。
+ */
+export const APP_DELETE_ALLOWED = new Set(["employee_legal_holidays", "holiday_dates", "payroll_run_lines", "shift_assignments", "store_staffing_requirements"]);
 const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices"];
 const q = async <T extends Record<string, unknown>>(c: Client, sql: string, params: unknown[] = []) => (await c.query(sql, params)).rows as T[];
 

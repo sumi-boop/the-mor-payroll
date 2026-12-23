@@ -64,6 +64,14 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
             orderBy: [{ employeeNumber: "asc" }, { name: "asc" }],
           })
         ),
+      /** 法定休日の指定用: 自法人の従業員の在籍状態と主な所属店舗 */
+      statusWithPrimaryStores: (id: string) =>
+        run((tx) =>
+          tx.employee.findFirst({
+            where: { id, companyId },
+            select: { status: true, stores: { where: { companyId, kind: "primary" }, select: { storeId: true } } },
+          })
+        ),
       /** 給与見込み用。対象者だけの条件と当月の控除。 */
       forPayPreview: (id: string, targetMonth: string) =>
         run((tx) =>

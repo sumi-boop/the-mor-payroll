@@ -12,5 +12,8 @@ export const FLAG_LABELS: Record<string, string> = {
   commute_amount_invalid: "通勤手当の合計額を確認",
   pay_rule_missing: "給与計算ルールが未設定",
   overtime_target_unset: "固定残業代の時間外実績額が未承認",
+  legal_holiday_unset: "法定休日が未指定の週あり(シフト表で指定)",
+  legal_holiday_break_unknown: "法定休日をまたぐ勤務の休憩位置が不明(勤怠を修正)",
+  legal_holiday_monthly_basis: "月給者の法定休日労働(給与条件に休日労働の時給基準が未設定)",
   break_position_unknown: "休憩の時間帯が不明(通常時間帯から控除)",
 };

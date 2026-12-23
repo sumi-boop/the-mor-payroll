@@ -14,6 +14,8 @@ import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardView } from "./shift-views";
+import { LegalHolidayPanel } from "./legal-holiday-panel";
+import { addDays } from "@/lib/talmo/time";
 import { ShiftEditor, type ProposedTimes, type ShiftTarget } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
 import { ManagerCoverPanel } from "../cover-panel";
@@ -313,6 +315,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
               <StatusLine phase={dragAct.phase} message={dragAct.message} />
             </>
           )} />
+        <LegalHolidayPanel key={selectedDate ?? initialDate} storeId={board.period.storeId} defaultDate={selectedDate ?? initialDate} min={addDays(startDate, -6)} max={addDays(endDate, 6)} members={board.members.map((m) => ({ employeeId: m.employeeId, name: m.name }))} />
       </section>
       <details className="group border-t border-talmo-divider">
         <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between text-sm font-semibold [&::-webkit-details-marker]:hidden">

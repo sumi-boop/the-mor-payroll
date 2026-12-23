@@ -20,6 +20,7 @@ import * as profile from "./services/privateProfile";
 import * as accounts from "./services/accounts";
 import * as notif from "./services/notifications";
 import * as commute from "./services/commute";
+import * as legalHoliday from "./services/legalHoliday";
 import { saveProfileInput } from "./privateProfile";
 import { checkRateLimit } from "./rateLimit";
 
@@ -187,6 +188,10 @@ export const ROUTES: Record<string, Route> = {
   }))),
 
   // ---- 店長 ----
+  "GET manager/legal-holidays": route(["manager", "payroll"], null, ({ db, actor, query }) =>
+    legalHoliday.listLegalHolidays(db, actor, { storeId: query.get("storeId") ?? "", from: query.get("from") ?? "", to: query.get("to") ?? "" })
+  ),
+  "POST manager/legal-holidays": route(["manager", "payroll"], legalHoliday.legalHolidaySetInput, ({ db, actor }, input) => legalHoliday.setLegalHoliday(db, actor, input)),
   "GET manager/stores": route(["manager"], null, ({ db, actor }) => shift.listManagerStores(db, actor)),
   "GET manager/shift-cover": route(["manager"], null, ({ db, actor, query }) => shift.listManagerCover(db, actor, query.get("storeId") ?? "")),
   "POST manager/shift-cover": route(["manager"], z.object({ id, approved: z.boolean() }), ({ db, actor }, input) => shift.decideCover(db, actor, input)),
@@ -343,6 +348,7 @@ export const ROUTES: Record<string, Route> = {
     z.object({
       employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(),
       monthlyAmount: z.number().int().nullish(), commuteAllowance: z.number().int().optional(), fixedOvertimeAmount: z.number().int().optional(),
+      holidayBasisCents: z.number().int().nullish(),
       previewPaymentMethod: z.enum(["transfer", "cash"]).nullish(),
     }),
     ({ db, actor }, input) => pay.setPayTerm(db, actor, input)
