@@ -508,6 +508,79 @@ describe("TALMO_ENFORCE_SUBSCRIPTION: 業務APIの制限", () => {
   });
 });
 
+describe("TALMO_COMPLIMENTARY_COMPANY_ID: 指定した1法人の無償利用", () => {
+  const call = (path: string) =>
+    talmoGet(new NextRequest(`https://talmo.example.com/api/talmo/${path}?month=2026-12`), { params: Promise.resolve({ path: path.split("/") }) }) as Promise<Response>;
+  const status = async () => (await statusRoute(new NextRequest("https://talmo.example.com/api/billing/status"))).json();
+  const checkout = () =>
+    checkoutRoute(new NextRequest("https://talmo.example.com/api/billing/checkout", { method: "POST", headers: { "content-type": "application/json", origin: "https://talmo.example.com", host: "talmo.example.com" }, body: JSON.stringify({ plan: "STANDARD" }) }));
+
+  it("業務APIのルート: 指定法人は契約なしで通り、別法人は403。契約の記録は作らない", async () => {
+    vi.stubEnv("TALMO_COMPLIMENTARY_COMPANY_ID", A());
+    sessionUserId = w.payA.userId;
+    expect((await call("payroll/runs")).status).toBe(200);
+    sessionUserId = w.payB.userId;
+    const blocked = await call("payroll/runs");
+    expect(blocked.status).toBe(403);
+    expect((await blocked.json()).error).toMatch(/契約/);
+    expect(await admin.billingAccount.count()).toBe(0);
+  });
+
+  it("未設定なら指定法人だった法人も403", async () => {
+    sessionUserId = w.payA.userId;
+    expect((await call("payroll/runs")).status).toBe(403);
+  });
+
+  it("役割の制限は変わらない(付与のない店長・従業員は給与の業務に入れない)", async () => {
+    vi.stubEnv("TALMO_COMPLIMENTARY_COMPANY_ID", A());
+    for (const actor of [w.mgr1, w.emp1]) {
+      sessionUserId = actor.userId;
+      const res = await call("payroll/runs");
+      expect(res.status).toBe(403);
+      expect((await res.json()).error).not.toMatch(/契約/);
+    }
+  });
+
+  it("受付中でもCheckoutは作れない。DBにもStripeにも触れない", async () => {
+    const env = { ...ENV, TALMO_COMPLIMENTARY_COMPANY_ID: A() };
+    const untouchable = new Proxy({}, { get: () => { throw new Error("DB must not be used"); } }) as typeof db;
+    const stripe = vi.fn(() => { throw new Error("Stripe must not be used"); });
+    await expect(createCheckout(untouchable, w.payA, "STANDARD", { stripe, env })).rejects.toMatchObject({ status: 409 });
+    expect(stripe).not.toHaveBeenCalled();
+    vi.stubEnv("TALMO_COMPLIMENTARY_COMPANY_ID", A());
+    sessionUserId = w.payA.userId;
+    expect((await checkout()).status).toBe(409);
+    expect(await sessionCount()).toBe(0);
+    // 別法人の申込みは従来どおり
+    await begin("STANDARD", w.payB);
+    expect(await admin.billingCheckoutSession.count({ where: { companyId: B() } })).toBe(1);
+  });
+
+  it("状態API: 指定法人だけ complimentary。契約状態は偽らない。給与担当以外は403のまま", async () => {
+    vi.stubEnv("TALMO_COMPLIMENTARY_COMPANY_ID", A());
+    sessionUserId = w.payA.userId;
+    expect(await status()).toMatchObject({ complimentary: true, status: "none", plan: null, hasCustomer: false });
+    sessionUserId = w.payB.userId;
+    expect(await status()).toMatchObject({ complimentary: false, status: "none" });
+    sessionUserId = w.mgr1.userId;
+    expect((await statusRoute(new NextRequest("https://talmo.example.com/api/billing/status"))).status).toBe(403);
+  });
+
+  it("有料契約のある法人を指定しても、契約の記録・Portal(解約経路)・Webhookの反映はそのまま", async () => {
+    const { cus, sub, t } = await activate("PRO", w.payA);
+    const before = await acct(A());
+    vi.stubEnv("TALMO_COMPLIMENTARY_COMPANY_ID", A());
+    expect(await getBillingStatus(db, w.payA)).toMatchObject({ complimentary: true, status: "active", plan: "PRO", hasCustomer: true });
+    const f = fakeStripe();
+    await expect(createPortal(db, w.payA, f.deps)).resolves.toHaveProperty("url");
+    expect(f.calls.portal[0]).toMatchObject({ customer: cus });
+    expect(await acct(A())).toEqual(before);
+    expect((await post(mkEvent("customer.subscription.deleted", subObj(sub, cus, { price: "price_pro_1", status: "canceled" }), t + 60))).status).toBe(200);
+    expect((await acct(A()))!.status).toBe("canceled");
+    await expect(enforceSubscription(db, w.payA, "GET payroll/runs", { ...ENV, TALMO_COMPLIMENTARY_COMPANY_ID: A() })).resolves.toBeUndefined();
+  });
+});
+
 describe("/api/health", () => {
   it("DB接続とmigration準備状態だけを返す(非機密)", async () => {
     const res = await healthRoute();

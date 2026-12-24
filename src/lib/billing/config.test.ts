@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { enforceMode, isLegalApproved, loadBillingConfig, loadPortalConfig, loadPriceMap, loadWebhookSecret, parsePublicBaseUrl } from "./config";
+import { enforceMode, isLegalApproved, loadBillingConfig, loadPortalConfig, loadPriceMap, loadWebhookSecret, parsePublicBaseUrl, isComplimentaryCompany } from "./config";
 import { planForPrice } from "./plans";
 
 // 実値に見える文字列をソースへ書かない(試験用のダミーは実行時に組み立てる)
@@ -85,6 +85,16 @@ describe("Price ID → プランの固定対応", () => {
     const dup = loadPriceMap({ STRIPE_STANDARD_PRICE_ID: "price_a", STRIPE_PRO_PRICE_ID: "price_a" });
     expect(planForPrice("price_a", dup)).toBe("STANDARD");
     expect(dup.PRO).toBeNull();
+  });
+});
+
+describe("TALMO_COMPLIMENTARY_COMPANY_ID", () => {
+  it("完全一致の1法人だけ。未設定・空・部分一致・大文字小文字違い・複数指定は該当しない", () => {
+    expect(isComplimentaryCompany("company-a", { TALMO_COMPLIMENTARY_COMPANY_ID: "company-a" })).toBe(true);
+    for (const v of [undefined, "", "  ", "company", "company-a2", "COMPANY-A", "*", "company-a,company-b"]) {
+      expect(isComplimentaryCompany("company-a", { TALMO_COMPLIMENTARY_COMPANY_ID: v }), String(v)).toBe(false);
+    }
+    expect(isComplimentaryCompany("", { TALMO_COMPLIMENTARY_COMPANY_ID: "" })).toBe(false);
   });
 });
 

@@ -29,7 +29,7 @@ describe("秘密値", () => {
   it(".env.example は名前と説明だけ(値の代入行がない)で、必須の環境変数をすべて載せる", () => {
     const text = read(".env.example");
     expect(text.split("\n").filter((l) => l.trim() && !l.trim().startsWith("#"))).toEqual([]);
-    for (const n of ["STRIPE_RESTRICTED_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_STANDARD_PRICE_ID", "STRIPE_PRO_PRICE_ID", "TALMO_PUBLIC_BASE_URL", "TALMO_LEGAL_APPROVED", "TALMO_ENFORCE_SUBSCRIPTION"]) expect(text).toContain(n);
+    for (const n of ["STRIPE_RESTRICTED_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_STANDARD_PRICE_ID", "STRIPE_PRO_PRICE_ID", "TALMO_PUBLIC_BASE_URL", "TALMO_LEGAL_APPROVED", "TALMO_ENFORCE_SUBSCRIPTION", "TALMO_COMPLIMENTARY_COMPANY_ID"]) expect(text).toContain(n);
   });
 
   it(".env.example は Git の追跡対象になれる(.gitignore の例外がある)", () => {
@@ -40,10 +40,9 @@ describe("秘密値", () => {
 describe("render.yaml", () => {
   const text = read("render.yaml");
   it("Stripe・公開基盤の環境変数は sync:false(値を書かない)。法務承認は値を持たない", () => {
-    for (const n of ["STRIPE_RESTRICTED_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_STANDARD_PRICE_ID", "STRIPE_PRO_PRICE_ID", "TALMO_PUBLIC_BASE_URL", "TALMO_LEGAL_APPROVED"]) {
+    for (const n of ["STRIPE_RESTRICTED_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_STANDARD_PRICE_ID", "STRIPE_PRO_PRICE_ID", "TALMO_PUBLIC_BASE_URL", "TALMO_LEGAL_APPROVED", "TALMO_ENFORCE_SUBSCRIPTION", "TALMO_COMPLIMENTARY_COMPANY_ID"]) {
       expect(text, n).toMatch(new RegExp(`- key: ${n}\\n\\s+sync: false`));
     }
-    expect(text).toMatch(/- key: TALMO_ENFORCE_SUBSCRIPTION\n\s+value: "false"/);
   });
   it("既存の切替の安全装置を保つ(サービス名・ディスク・起動ラッパー・管理URLを置かない)・ヘルスチェックを持つ", () => {
     expect(text).toContain("name: the-mor-payroll");

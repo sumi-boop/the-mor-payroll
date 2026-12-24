@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { PLAN_LABEL, PLANS, type Plan } from "@/lib/billing/plans";
 
-type Status = { plan: Plan | null; status: string; currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean; inGrace: boolean };
+type Status = { plan: Plan | null; status: string; currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean; inGrace: boolean; complimentary: boolean };
 type View = { kind: "loading" } | { kind: "anonymous" } | { kind: "forbidden" } | { kind: "ready"; status: Status };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -69,18 +69,26 @@ export function PlanActions({ accepting }: { accepting: boolean }) {
 
   const s = view.status;
   const subscribed = ["trialing", "active", "past_due", "unpaid", "paused"].includes(s.status);
+  // 無償利用: 申込みの導線は出さない。有料契約が残っている場合だけ、その状態と解約の導線を併せて表示する
   return (
     <div className="mt-6">
-      <p className="text-sm">
+      {s.complimentary && (
+        <p className="mb-2 text-sm">
+          <span className="font-bold">無償利用</span>のため、お申込みは不要です。
+          {subscribed && <span className="font-bold text-warn-text">別に有料契約が残っています。解約は「契約の管理」から行ってください。</span>}
+        </p>
+      )}
+      {(!s.complimentary || subscribed) && <p className="text-sm">
         契約の状態: <span className="font-bold">{STATUS_LABEL[s.status] ?? "確認中"}</span>
         {s.plan && <span>({PLAN_LABEL[s.plan]})</span>}
         {s.currentPeriodEnd && <span>・現在の期間の終了: {new Date(s.currentPeriodEnd).toLocaleDateString("ja-JP")}</span>}
         {s.cancelAtPeriodEnd && <span className="font-bold text-warn-text">・期間の終了で解約されます</span>}
-      </p>
+      </p>}
       <div className="mt-4 flex flex-wrap gap-3">
         {subscribed ? (
           <Button type="button" disabled={busy} onClick={() => go("/api/billing/portal")}>契約の管理(変更・解約・お支払い方法)</Button>
         ) : (
+          !s.complimentary &&
           PLANS.map((p) => (
             <Button key={p} type="button" disabled={busy || !accepting} onClick={() => go("/api/billing/checkout", { plan: p })}>
               {PLAN_LABEL[p]}を申し込む

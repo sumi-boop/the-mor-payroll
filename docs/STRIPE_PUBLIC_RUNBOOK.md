@@ -15,7 +15,7 @@ DB層は `docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md`「契約・課金(Stripe)�
 ## fail closed の条件
 - Checkout: キー・Price ID(2つ・別ID)・公開URL(https origin)・`TALMO_LEGAL_APPROVED=true` のどれかが欠ける/不正 → 503(Stripe・DBに触れない)。
 - Webhook: `STRIPE_WEBHOOK_SECRET` 未設定 → 503。署名不正 → 400。契約に未結合のイベント(`unlinked`)→ 503(Stripeが再送)。
-- `TALMO_ENFORCE_SUBSCRIPTION`: `"false"` だけが無効。`true`・未設定・異常値は、契約が有効でない法人の業務API(`/api/talmo/*`。`GET me` を除く)を403にする。`render.yaml` は先行試験のため `"false"` を明示。
+- `TALMO_ENFORCE_SUBSCRIPTION`: `"false"` だけが無効。`true`・未設定・異常値は、契約が有効でない法人の業務API(`/api/talmo/*`。`GET me` を除く)を403にする。`TALMO_COMPLIMENTARY_COMPANY_ID` に指定した1法人は除く(下の「1法人の無償利用」)。`render.yaml` は `sync:false`(値はダッシュボードで管理)。
 - 状態の同期は Webhook だけ。metadata は権限の根拠にしない(Checkout記録ID `client_reference_id` と Stripe の顧客/契約IDだけ)。
 
 ## SandboxでのWebhook受入手順(承認後)
@@ -27,7 +27,14 @@ DB層は `docs/COMMERCIAL_TENANT_BOUNDARY_PHASE_B.md`「契約・課金(Stripe)�
 6. 確認後に `TALMO_ENFORCE_SUBSCRIPTION=true` へ(未契約法人の業務APIが403になる)。
 
 ## 環境変数(値はRenderで設定。Gitに置かない)
-`STRIPE_RESTRICTED_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_STANDARD_PRICE_ID` / `STRIPE_PRO_PRICE_ID` / `TALMO_PUBLIC_BASE_URL` / `TALMO_LEGAL_APPROVED` / `TALMO_ENFORCE_SUBSCRIPTION`(既定 `"false"`)。既存のDB切替用の変数は `docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md`。
+`STRIPE_RESTRICTED_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_STANDARD_PRICE_ID` / `STRIPE_PRO_PRICE_ID` / `TALMO_PUBLIC_BASE_URL` / `TALMO_LEGAL_APPROVED` / `TALMO_ENFORCE_SUBSCRIPTION`(未設定は制限する) / `TALMO_COMPLIMENTARY_COMPANY_ID`(任意)。既存のDB切替用の変数は `docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md`。
+
+## 1法人の無償利用(受付停止のまま利用を続ける)
+`TALMO_COMPLIMENTARY_COMPANY_ID` に法人の恒久ID(本番DBの法人の `id`。名称ではない)を1つ設定すると、その法人は契約なしで業務APIを使える。Checkoutは受付中でも409。契約の記録・Webhook・Portalは変わらず、Stripeの既存契約があっても解約されない(請求を止めるにはPortalで解約する)。役割・担当店舗の制限は変わらない。
+
+切替順(承認後): ① 対象のIDを確認して `TALMO_COMPLIMENTARY_COMPANY_ID` を設定し、この機能を含む版をデプロイ → ② 対象法人の給与担当で `/api/billing/status` が `complimentary: true` であることを確認 → ③ `TALMO_ENFORCE_SUBSCRIPTION=true` → ④ 対象法人の業務画面が使えることを確認。受付停止は `TALMO_LEGAL_APPROVED` を `true` にしないことで保つ。
+
+注意: この機能より前の版へ戻すときは、先に `TALMO_ENFORCE_SUBSCRIPTION=false` にする(旧版はIDを読まないため、対象法人が403になる)。
 
 ## Render公開とロールバック
 - 公開: `docs/MANAGED_POSTGRES_CUTOVER_RUNBOOK.md` §7 の手順に従う(migration `20261217000200_billing_stripe` は追加のみ)。`render.yaml` の `healthCheckPath: /api/health` で起動確認。

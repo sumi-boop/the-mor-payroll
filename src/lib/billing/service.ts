@@ -8,7 +8,7 @@ import { randomInt } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { type Actor, HttpError, requireRole } from "@/lib/talmo/authz";
 import { withTenant } from "@/lib/talmo/tenantContext";
-import { loadBillingConfig, loadPortalConfig } from "./config";
+import { isComplimentaryCompany, loadBillingConfig, loadPortalConfig } from "./config";
 import { attachCheckout, beginCheckout, failCheckout } from "./db";
 import { type Plan, PLANS } from "./plans";
 import type { StripeLike } from "./types";
@@ -37,6 +37,8 @@ export async function createCheckout(db: PrismaClient, actor: Actor, rawPlan: un
   requireRole(actor, "payroll");
   if (typeof rawPlan !== "string" || !(PLANS as readonly string[]).includes(rawPlan)) throw new HttpError(400, "プランの指定が正しくありません");
   const plan = rawPlan as Plan;
+  // 無償利用の法人には、受付中でも有料契約を作らせない(DB・Stripeに触れる前に停止)。Portal(既存契約の解約)は止めない
+  if (isComplimentaryCompany(actor.companyId, deps.env ?? process.env)) throw new HttpError(409, "無償利用のため、お申込みは不要です");
 
   // 法務未承認・公開URL未設定・キーやPrice IDの不備は、Stripeにもテーブルにも触れる前に停止する(誤契約の防止)
   const cfg = loadBillingConfig(deps.env ?? process.env);
@@ -128,18 +130,21 @@ export type BillingStatus = {
   cancelAtPeriodEnd: boolean;
   inGrace: boolean;
   hasCustomer: boolean;
+  /** 無償利用の法人。ほかの項目はStripeの契約の記録そのまま(無償利用でも書き換えない) */
+  complimentary: boolean;
 };
 
 /** 自法人の契約状態(Stripe ID・Price ID・内部の分類は返さない) */
-export async function getBillingStatus(db: PrismaClient, actor: Actor): Promise<BillingStatus> {
+export async function getBillingStatus(db: PrismaClient, actor: Actor, env: Readonly<Record<string, string | undefined>> = process.env): Promise<BillingStatus> {
   requireRole(actor, "payroll");
+  const complimentary = isComplimentaryCompany(actor.companyId, env);
   const a = await withTenant(db, actor, (tx) =>
     tx.billingAccount.findFirst({
       where: { companyId: actor.companyId },
       select: { plan: true, status: true, currentPeriodEnd: true, cancelAtPeriodEnd: true, graceUntil: true, stripeCustomerId: true },
     })
   );
-  if (!a) return { plan: null, status: "none", currentPeriodEnd: null, cancelAtPeriodEnd: false, inGrace: false, hasCustomer: false };
+  if (!a) return { plan: null, status: "none", currentPeriodEnd: null, cancelAtPeriodEnd: false, inGrace: false, hasCustomer: false, complimentary };
   return {
     plan: a.plan === "STANDARD" || a.plan === "PRO" ? a.plan : null,
     status: a.status,
@@ -147,5 +152,6 @@ export async function getBillingStatus(db: PrismaClient, actor: Actor): Promise<
     cancelAtPeriodEnd: a.cancelAtPeriodEnd,
     inGrace: a.status === "past_due" && !!a.graceUntil && a.graceUntil.getTime() > Date.now(),
     hasCustomer: !!a.stripeCustomerId,
+    complimentary,
   };
 }

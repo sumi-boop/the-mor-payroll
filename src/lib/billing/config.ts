@@ -104,6 +104,15 @@ export function loadPriceMap(env: Env = process.env): Readonly<Record<Plan, stri
   return { STANDARD: std, PRO: pro && pro !== std ? pro : null };
 }
 
+/**
+ * TALMO_COMPLIMENTARY_COMPANY_ID: 無償利用にする法人(1つだけ)の恒久ID。引数の法人IDは、DBから引いたActorの値を渡すこと。
+ * 完全一致だけを無償利用とする(法人名・部分一致・複数指定は扱わない)。未設定・空なら、どの法人も該当しない。
+ */
+export function isComplimentaryCompany(companyId: string, env: Env = process.env): boolean {
+  const id = get(env, "TALMO_COMPLIMENTARY_COMPANY_ID");
+  return id !== undefined && id === companyId;
+}
+
 export type EnforceMode = "enforce" | "off";
 
 /**

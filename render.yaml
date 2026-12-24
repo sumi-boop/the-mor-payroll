@@ -67,7 +67,10 @@ services:
         sync: false
       - key: TALMO_LEGAL_APPROVED
         sync: false
-      # 先行試験の間は契約状態で業務APIを止めない。"false" 以外(未設定・異常値を含む)はアプリ側で制限(fail closed)になる。
-      # 本番の課金開始時に運用者が "true" へ変更する。
+      # 契約状態による業務APIの制限。"false" 以外(未設定・異常値を含む)は制限する(fail closed)。
+      # 値は運用者がダッシュボードで管理する(Blueprintの再適用で "false" に戻さない)。切替順は docs/STRIPE_PUBLIC_RUNBOOK.md。
       - key: TALMO_ENFORCE_SUBSCRIPTION
-        value: "false"
+        sync: false
+      # 無償利用にする法人(1つだけ)の恒久ID。実在のIDはここに書かない
+      - key: TALMO_COMPLIMENTARY_COMPANY_ID
+        sync: false
