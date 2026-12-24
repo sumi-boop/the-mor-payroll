@@ -32,6 +32,7 @@ import { readShiftPatterns } from "../shiftPatterns";
 import { type DesignatedDays, loadDesignatedDays } from "./legalHoliday";
 import { effectiveShiftTimeStep, isOnShiftTimeGrid, offGridShiftBoundary, readShiftTimeStep } from "../shiftTimeStep";
 import { createHash } from "node:crypto";
+import { orderByStaffIds } from "../staffOrder";
 import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
 import {
   MAX_PREFERENCE_BATCH, MAX_PREFERENCE_READ_DAYS, bucketRange, isShiftDate, monthEnd, monthStart, pickPeriod, periodsContaining,
@@ -564,10 +565,11 @@ async function buildBoard(
   period: { id: string; storeId: string; startDate: string; endDate: string; status: string; publishedVersion: number; store: NonNullable<Awaited<ReturnType<ReturnType<typeof tenantDb>["stores"]["get"]>>> },
 ) {
   const periodId = period.id;
-  const members = await db.employeeStore.findMany({
+  const members = orderByStaffIds(await db.employeeStore.findMany({
     where: { storeId: period.storeId },
     include: { employee: { select: { id: true, name: true } } },
-  });
+    orderBy: { id: "asc" },
+  }), period.store.staffOrder, (m) => m.employeeId);
   const memberIds = members.map((m) => m.employeeId);
   // 1つのトランザクション(=1接続)の中なので、問い合わせは直列に実行する(並列だとpgが非推奨警告を出し、pg 9で失敗する)
   // 未作成の期間(periodId が空)には、希望も勤務もまだ無い
@@ -600,6 +602,7 @@ async function buildBoard(
     planningCost: buildPlanningCost(period.store, assignments),
     conflicts,
     members: members.map((m) => ({ employeeId: m.employeeId, name: m.employee.name, kind: m.kind })),
+    staffOrderVersion: period.store.staffOrderVersion,
     preferences: prefs.map((p) => ({ employeeId: p.employeeId, date: p.date, kind: p.kind, startTime: p.startTime, endTime: p.endTime, note: p.note })),
     fixedShifts: fixed.map((f) => ({ employeeId: f.employeeId, weekday: f.weekday, startTime: f.startTime, endTime: f.endTime })),
     draftRevision: period.status === "published" ? draftRevisionOf(assignments.filter((a) => a.isDraft)) : null,
@@ -1338,6 +1341,32 @@ async function listManagerStoresImpl(db: Db, actor: Actor) {
   }));
 }
 
+/** 店舗のシフト表のスタッフ表示順を保存する。勤務・期間・給与には触れない */
+async function saveStaffOrderImpl(db: Db, actor: Actor, input: { storeId: string; employeeIds: string[]; version: number }) {
+  assertStoreManager(actor, input.storeId);
+  const { employeeIds } = input;
+  if (new Set(employeeIds).size !== employeeIds.length) throw new HttpError(400, "同じスタッフが重複しています");
+  const store = await tenantDb(db, actor).stores.get(input.storeId);
+  if (!store) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  const links = await db.employeeStore.findMany({ where: { storeId: input.storeId, companyId: actor.companyId }, select: { employeeId: true }, orderBy: { id: "asc" } });
+  const current = orderByStaffIds(links.map((m) => m.employeeId), store.staffOrder, (id) => id);
+  const members = new Set(current);
+  if (employeeIds.length !== members.size || !employeeIds.every((id) => members.has(id))) {
+    throw new HttpError(409, "担当スタッフが変わりました。最新の順番を読み直してください");
+  }
+  const stale = "ほかの画面で順番が変更されました。最新の順番を読み直してください";
+  if (store.staffOrderVersion !== input.version) throw new HttpError(409, stale);
+  if (current.every((id, i) => id === employeeIds[i])) return { version: input.version };
+  // 版を条件にした1文の更新(同時に保存されたら0件になる)
+  const saved = await db.store.updateMany({
+    where: { id: input.storeId, companyId: actor.companyId, staffOrderVersion: input.version },
+    data: { staffOrder: employeeIds, staffOrderVersion: { increment: 1 } },
+  });
+  if (!saved.count) throw new HttpError(409, stale);
+  await auditLog(db, actor, "store_staff_order_saved", "Store", input.storeId, `staff=${employeeIds.length}`);
+  return { version: input.version + 1 };
+}
+
 // 公開入口: 呼び出し元の接続(ルート接続でもトランザクションでも)を、Actorの検証済み法人コンテキストで実行する
 async function setPreferenceHoursImpl(db: Db, actor: Actor, input: { storeId: string; hours: PreferenceHours | null }) {
   assertStoreManager(actor, input.storeId);
@@ -1363,6 +1392,7 @@ export const listManagerCover = scoped(listManagerCoverImpl);
 export const decideCover = scoped(decideCoverImpl);
 export const copyPreviousWeek = scoped(copyPreviousWeekImpl);
 export const setPreferenceHours = scoped(setPreferenceHoursImpl);
+export const saveStaffOrder = scoped(saveStaffOrderImpl);
 export const createPeriod = scoped(createPeriodImpl);
 export const listMyPeriods = scoped(listMyPeriodsImpl);
 export const submitPreferences = scoped(submitPreferencesImpl);

@@ -14,6 +14,7 @@ import { StaffingEditor } from "../staffing-editor";
 import { ShiftVisibilityPanel } from "../shift-visibility-panel";
 import { PunchDisplayPanel } from "../punch-display-panel";
 import { ShiftViews, type BoardView } from "./shift-views";
+import { withSavedStaffOrder } from "@/lib/talmo/staffOrder";
 import { LegalHolidayPanel } from "./legal-holiday-panel";
 import { useLegalHolidays } from "./use-legal-holidays";
 import { addDays } from "@/lib/talmo/time";
@@ -202,6 +203,7 @@ function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () =
   const boardPeriod = useRef<string | undefined>(undefined); // 旧データの重なりで、別の表を選んで開いているときだけ
   const boardDate = useRef(todayJst()); // いま表示しているシフト表を引いた日付(保存・公開のあとの読み直しにも使う)
   const loadSeq = useRef(0);
+  const savedOrder = useRef<{ ids: string[]; version: number } | null>(null); // この画面で保存できたスタッフの順番
   const returnFocus = useRef<HTMLElement | null>(null);
   const act = useAction();
   const dragAct = useAction();
@@ -216,7 +218,7 @@ function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () =
     if (b.ok) {
       boardDate.current = date;
       boardPeriod.current = pickId;
-      setBoard(b.data);
+      setBoard(withSavedStaffOrder(b.data, savedOrder.current));
       setLogs(l.ok ? l.data : []);
     }
     setLoadError(b.ok ? "" : b.error);
@@ -317,6 +319,13 @@ function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () =
     } finally {
       dragWrite.current = false;
     }
+  }
+
+  // 保存できた順番は、読み直しを待たずに表へ反映する
+  function applySavedOrder(ids: string[], version: number) {
+    const saved = { ids, version };
+    savedOrder.current = saved;
+    setBoard((current) => current && withSavedStaffOrder(current, saved));
   }
 
   async function refreshAfterChange() {
@@ -433,7 +442,7 @@ function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () =
         {!periodId && <p className="mb-3 text-sm text-muted-foreground" data-testid="shift-board-new">{md(startDate)}〜{md(endDate)}のシフト表はまだ作成されていません。勤務の追加や公開をすると、自動で作成されます。</p>}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
         {!publishOpen && !confirmOpen && <StatusLine phase={act.phase} message={act.message} />}
-        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={(date) => void navigate(date)} onEdit={openEditor} drag={drag} holidays={holidays}
+        <ShiftViews storeId={storeId} board={board} onReload={load} onOrderSaved={applySavedOrder} date={selectedDate ?? initialDate} onDateChange={(date) => void navigate(date)} onEdit={openEditor} drag={drag} holidays={holidays}
           dragNotice={(
             <>
               {published && drag && (

@@ -5,15 +5,17 @@
  * 不足の判定そのものはサーバー(getStoreBoard)が行い、ここは表示だけを担う。
  */
 import { useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { ArrowUpDown, ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ShiftPattern } from "@/lib/talmo/shiftPatterns";
 import { minutesRangeLabel, type CoverageSegment } from "@/lib/talmo/staffing";
 import { DEFAULT_SHIFT_TIME_STEP, allOnShiftTimeGrid } from "@/lib/talmo/shiftTimeStep";
 import { type PlannedBreak, sumPlannedShifts, statutoryBreakMinutes } from "@/lib/talmo/shiftWork";
-import { StatusLine, dayLabel, hhmm, jstDay, yen } from "../kit";
+import { StatusLine, api, dayLabel, hhmm, jstDay, useAction, yen } from "../kit";
+import { moveItem, orderByStaffIds } from "@/lib/talmo/staffOrder";
 import { ShiftTimeline } from "./shift-timeline";
-import { ShiftGrid } from "./shift-grid";
+import { ShiftGrid, WEEKEND } from "./shift-grid";
+import { StaffMoveButtons } from "./staff-move-buttons";
 import { HolidayRowAction } from "./holiday-row-action";
 import type { LegalHolidays } from "./use-legal-holidays";
 import type { ShiftTarget } from "./shift-editor";
@@ -31,6 +33,8 @@ export type BoardView = {
   conflicts: { shiftId: string; startAt: string; endAt: string }[];
   planningCost: { hourlyRate: number; dailyBudget: number | null; days: { date: string; amount: number; minutes: number; unknownBreaks: number }[] } | null;
   members: { employeeId: string; name: string; kind: string }[];
+  /** 店舗のスタッフ表示順の版。members はその順に並んでいる */
+  staffOrderVersion?: number;
   assignments: (PlannedBreak & { id: string; employeeId: string; date: string; slot: number; startAt: string; endAt: string; fromPreference?: boolean; /** 公開済みの期間で、まだ公開していない下書き */ isDraft?: boolean; position: string | null })[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
@@ -66,7 +70,10 @@ function StaffingStatus({ day }: { day: BoardDay }) {
 }
 
 export function ShiftViews({
-  board,
+  storeId,
+  board: source,
+  onReload,
+  onOrderSaved,
   date: anchor,
   onDateChange,
   onEdit,
@@ -75,17 +82,81 @@ export function ShiftViews({
   holidays,
 }: {
   holidays?: LegalHolidays;
+  storeId: string;
   board: BoardView;
+  /** シフト表の読み直し(成功したら true) */
+  onReload: () => Promise<boolean>;
+  /** 保存できたスタッフの順番と版を、表示中のシフト表へ反映する */
+  onOrderSaved: (ids: string[], version: number) => void;
   date: string;
   onDateChange: (date: string) => void;
   onEdit: (target: ShiftTarget) => void;
   drag: ShiftTarget | null;
   dragNotice: React.ReactNode;
 }) {
-  const { startDate, endDate } = board.period;
+  const { startDate, endDate } = source.period;
   // スマホは日別の確認が主。この画面は店長の取得後にだけ描画されるので、初回描画で画面幅(CSSと同じ768px)を読んでよい
   const [view, setView] = useState<ViewKind>(() => (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches ? "day" : "month"));
   const dayHeading = useRef<HTMLHeadingElement>(null);
+  // 並べ替え中の下書き。version は並べ替えを始めた時点の版(その後にほかで保存されたら、保存は失敗する)
+  const [draft, setDraft] = useState<{ ids: string[]; version: number } | null>(null);
+  const [stale, setStale] = useState(false);
+  const orderAct = useAction();
+  const saving = orderAct.phase === "saving";
+  const [reloading, setReloading] = useState(false);
+  const orderBusy = useRef(false); // 保存・読み直しの二重実行を防ぐ(再描画の前の連打も含む)
+  const board = useMemo(() => (draft ? { ...source, members: orderByStaffIds(source.members, draft.ids, (m) => m.employeeId) } : source), [source, draft]);
+  function startReorder() {
+    orderAct.setPhase("idle");
+    setStale(false);
+    setDraft({ ids: board.members.map((m) => m.employeeId), version: board.staffOrderVersion ?? 0 });
+  }
+  function moveStaff(from: number, to: number) {
+    if (orderBusy.current) return;
+    // 画面の行番号を従業員IDに直して、下書きのIDだけを並べ替える(途中で増えた人は保存対象に加えない)
+    const fromId = board.members[from]?.employeeId;
+    const toId = board.members[to]?.employeeId;
+    setDraft((cur) => cur && { ...cur, ids: moveItem(cur.ids, cur.ids.indexOf(fromId), cur.ids.indexOf(toId)) });
+    if (!stale) orderAct.setPhase("idle");
+  }
+  function closeReorder() {
+    setDraft(null);
+    setStale(false);
+    orderAct.setPhase("idle");
+  }
+  async function saveOrder() {
+    if (!draft || orderBusy.current) return;
+    orderBusy.current = true;
+    try {
+      const { ids, version } = draft;
+      const result = await orderAct.run(() => api<{ version: number }>("manager/staff-order", {
+        method: "POST",
+        body: { storeId, employeeIds: ids, version },
+      }), "スタッフの順番を保存しました");
+      if (!result.ok) {
+        setStale(result.status === 409);
+        return;
+      }
+      onOrderSaved(ids, result.data.version);
+      setDraft(null);
+    } finally {
+      orderBusy.current = false;
+    }
+  }
+  async function reloadOrder() {
+    if (orderBusy.current) return;
+    orderBusy.current = true;
+    setReloading(true);
+    try {
+      if (!(await onReload())) return;
+      closeReorder();
+      orderAct.setMessage("最新の順番を読み込みました。必要ならもう一度並べ替えてください");
+      orderAct.setPhase("saved");
+    } finally {
+      orderBusy.current = false;
+      setReloading(false);
+    }
+  }
   const byDate = useMemo(() => new Map(board.days.map((d) => [d.date, d])), [board.days]);
   const assignmentsByDate = useMemo(() => {
     const days = new Map<string, BoardView["assignments"]>();
@@ -129,6 +200,7 @@ export function ShiftViews({
               key={k}
               type="button"
               aria-pressed={view === k}
+              disabled={!!draft}
               onClick={() => setView(k)}
               className={`min-h-9 min-w-16 rounded-md px-3 text-sm font-bold focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none ${view === k ? "bg-primary text-white shadow-sm" : "text-muted-foreground hover:text-primary"}`}
             >
@@ -137,23 +209,51 @@ export function ShiftViews({
           ))}
         </div>
         <div className="flex items-center gap-2">
-          <Button type="button" size="icon" variant="ghost" className="size-11" disabled={prevDisabled} onClick={() => step(-1)} aria-label="前へ"><ChevronLeft aria-hidden="true" /></Button>
+          <Button type="button" size="icon" variant="ghost" className="size-11" disabled={prevDisabled || !!draft} onClick={() => step(-1)} aria-label="前へ"><ChevronLeft aria-hidden="true" /></Button>
           <span className="min-w-28 text-center text-sm font-bold" aria-live="polite" data-testid="shift-view-heading">{heading}</span>
-          <Button type="button" size="icon" variant="ghost" className="size-11" disabled={nextDisabled} onClick={() => step(1)} aria-label="次へ"><ChevronRight aria-hidden="true" /></Button>
+          <Button type="button" size="icon" variant="ghost" className="size-11" disabled={nextDisabled || !!draft} onClick={() => step(1)} aria-label="次へ"><ChevronRight aria-hidden="true" /></Button>
         </div>
       </div>
       {dragNotice}
+      {/* PCの日別表示には並べ替える表がないので、日別ではボタンをスマホ幅だけに出す */}
+      {!draft && board.staffOrderVersion !== undefined && board.members.length > 1 && (
+        <Button type="button" variant="ghost" data-testid="staff-reorder-start" disabled={drag !== null}
+          className={`-my-2 min-h-11 self-end text-sm text-primary ${view === "day" ? "md:hidden" : ""}`} onClick={startReorder}>
+          <ArrowUpDown aria-hidden="true" />並べ替え
+        </Button>
+      )}
+      {draft && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-talmo-divider bg-talmo-leaf px-3 py-2" role="group" aria-label="スタッフの並べ替え">
+          <p className="text-sm font-semibold">スタッフの順番(この店舗のみ)</p>
+          <div className="flex flex-wrap gap-2">
+            {stale && <Button type="button" variant="outline" className="min-h-11 bg-card" data-testid="staff-reorder-reload" disabled={reloading} onClick={() => void reloadOrder()}>最新の順番を読み直す</Button>}
+            <Button type="button" variant="outline" className="min-h-11 bg-card" data-testid="staff-reorder-cancel" disabled={saving || reloading} onClick={closeReorder}>キャンセル</Button>
+            <Button type="button" className="min-h-11" data-testid="staff-reorder-save" disabled={saving || stale} onClick={() => void saveOrder()}>保存</Button>
+          </div>
+        </div>
+      )}
+      <StatusLine phase={orderAct.phase} message={orderAct.message} />
+      {draft && (
+        <ol className={`divide-y divide-talmo-divider ${view === "day" ? "" : "md:hidden"}`} data-testid="staff-reorder-list">
+          {board.members.map((m, i) => (
+            <li key={m.employeeId} className="flex items-center justify-between gap-2 py-1.5">
+              <span className="min-w-0 text-sm font-semibold break-words">{m.name}</span>
+              <StaffMoveButtons name={m.name} index={i} count={board.members.length} disabled={saving} onMove={moveStaff} />
+            </li>
+          ))}
+        </ol>
+      )}
       {board.conflicts.length > 0 && <p className="text-sm text-warn-text">他店舗との勤務時間の重複 {new Set(board.conflicts.map((c) => c.shiftId)).size}件</p>}
       {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">この表の人員不足　{total}日</p>}
 
       {view !== "day" && (
         <div className="hidden md:block">
-          <ShiftGrid board={board} label={heading} selected={anchor} byDate={byDate} inPeriod={inPeriod} holidays={holidays} drag={drag} onEdit={onEdit} onOpenDay={openDay}
+          <ShiftGrid board={board} label={heading} selected={anchor} byDate={byDate} inPeriod={inPeriod} holidays={holidays} drag={drag} onEdit={onEdit} onOpenDay={openDay} reorder={draft ? { disabled: saving, onMove: moveStaff } : undefined}
             dates={view === "month" ? monthDays(monthOf(anchor)) : Array.from({ length: 7 }, (_, i) => addDays(addDays(anchor, -weekdayNo(anchor)), i))} />
         </div>
       )}
-      {view === "month" && <div className="md:hidden"><MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} /></div>}
-      {view === "week" && (
+      {view === "month" && !draft && <div className="md:hidden"><MonthGrid month={monthOf(anchor)} selected={anchor} byDate={byDate} inPeriod={inPeriod} basis={board.staffingBasis} assignmentsByDate={assignmentsByDate} prefDates={new Set(board.preferences.map((p) => p.date))} onPick={openDay} /></div>}
+      {view === "week" && !draft && (
         <ul className="divide-y divide-talmo-divider md:hidden" data-testid="shift-week">
           {Array.from({ length: 7 }, (_, i) => addDays(addDays(anchor, -weekdayNo(anchor)), i)).map((date) => {
             const day = byDate.get(date);
@@ -180,7 +280,7 @@ export function ShiftViews({
           })}
         </ul>
       )}
-      {view === "day" && (
+      {view === "day" && !draft && (
         <div data-testid="shift-day">
           <DayBlock date={anchor} day={byDate.get(anchor)} board={board} onEdit={onEdit} headingRef={dayHeading} drag={drag} holidays={holidays} />
         </div>
@@ -196,14 +296,15 @@ function MonthGrid({ month, selected, byDate, inPeriod, basis, assignmentsByDate
   while (cells.length % 7) cells.push(null);
   return (
     <div role="group" aria-label={`${month}の月間シフト`} data-testid="shift-month" className="grid grid-cols-7">
-      {WEEK_HEADS.map((h) => <div key={h} aria-hidden="true" className="pb-2 text-center text-xs text-muted-foreground">{h}</div>)}
+      {WEEK_HEADS.map((h, i) => <div key={h} aria-hidden="true" className={`py-1 text-center text-xs ${WEEKEND[i] ? `font-bold ${WEEKEND[i].text} ${WEEKEND[i].head}` : "text-muted-foreground"}`}>{h}</div>)}
       {cells.map((date, i) => {
-        if (!date) return <div key={`b${i}`} aria-hidden="true" className="border-t border-talmo-divider" />;
+        if (!date) return <div key={`b${i}`} aria-hidden="true" className="border-t border-[#b9bcb3]" />;
         const d = byDate.get(date);
         const live = inPeriod(date) ? d : undefined;
         const count = assignmentsByDate.get(date)?.length ?? 0;
         const hasWish = prefDates.has(date);
         const short = !!d && d.shortage > 0;
+        const weekend = WEEKEND[i % 7];
         return (
           <button
             key={date}
@@ -213,9 +314,9 @@ function MonthGrid({ month, selected, byDate, inPeriod, basis, assignmentsByDate
             data-shortage={short ? "1" : "0"}
             aria-label={live ? `${dayLabel(date)} ${count}件${hasWish ? " 希望あり" : ""}${live.required > 0 ? ` ${countText(live, basis)} ${short ? `不足${live.shortage}人` : "充足"}` : ""}` : `${dayLabel(date)} 別のシフト表(開く)`}
             aria-pressed={date === selected}
-            className={`flex min-h-14 min-w-0 flex-col items-center gap-0.5 border-t border-talmo-divider px-0.5 py-1 text-xs ${live ? "hover:bg-talmo-paper" : "text-muted-foreground opacity-45"} ${date === selected ? "bg-talmo-leaf text-primary" : ""}`}
+            className={`flex min-h-14 min-w-0 flex-col items-center gap-0.5 border-t border-[#b9bcb3] px-0.5 py-1 text-xs ${live ? "hover:bg-talmo-paper" : "text-muted-foreground opacity-45"} ${date === selected ? "bg-talmo-leaf text-primary ring-2 ring-primary ring-inset" : weekend?.cell ?? ""}`}
           >
-            <span className="font-semibold">{Number(date.slice(8, 10))}</span>
+            <span className={`font-semibold ${date === selected ? "" : weekend?.text ?? ""}`}>{Number(date.slice(8, 10))}</span>
             {live && short && <span className="text-[10px] font-semibold text-warn-text">不足{live.shortage}</span>}
             {live && (count > 0 || hasWish) && <span className="flex flex-wrap justify-center gap-x-1 text-[10px] text-muted-foreground">{count > 0 && <span>{count}件</span>}{hasWish && <span className="text-primary">希望</span>}</span>}
           </button>

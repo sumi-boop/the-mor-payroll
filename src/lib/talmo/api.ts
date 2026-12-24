@@ -230,6 +230,11 @@ export const ROUTES: Record<string, Route> = {
     z.object({ storeId: id, hours: z.object({ mode: z.enum(["within", "fixed"]), open: time, close: time }).nullable() }),
     ({ db, actor }, input) => shift.setPreferenceHours(db, actor, input)
   ),
+  "POST manager/staff-order": route(
+    ["manager"],
+    z.object({ storeId: id, employeeIds: z.array(id).max(1000), version: z.number().int().min(0) }),
+    ({ db, actor }, input) => shift.saveStaffOrder(db, actor, input)
+  ),
   "POST manager/shift-planning": route(
     ["manager"],
     z.object({ storeId: id, patterns: shiftPatternsSchema, hourlyRate: z.number().int().min(0).max(100000).nullable(), dailyBudget: z.number().int().min(0).max(100000000).nullable(), shiftTimeStepMinutes: shiftTimeStepSchema.optional() }),

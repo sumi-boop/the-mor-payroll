@@ -198,6 +198,8 @@ model Store {
   planningHourlyRate      Int?
   planningDailyBudget      Int?
   shiftTimeStepMinutes     Int? // 勤務時間の刻み(分): 5|10|15|30。null=未設定(画面は15分、APIは従来どおり)。DBのCHECK制約で強制
+  staffOrder               Json @default("[]") // シフト表のスタッフ表示順(従業員IDの配列)。空=所属の登録順
+  staffOrderVersion        Int  @default(0) // 表示順の同時保存を検出する版
   createdAt         DateTime @default(now())
 
   staffingRequirements StoreStaffingRequirement[]
