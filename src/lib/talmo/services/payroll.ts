@@ -8,6 +8,7 @@ import {
   auditLog,
   isUniqueViolation,
   requireEmployeeId,
+  requirePayrollAccess,
   requireRole,
   serializeOn,
 } from "../authz";
@@ -137,7 +138,7 @@ async function setPayTermImpl(
   actor: Actor,
   input: { employeeId: string; effectiveFrom: string; payType: string; hourlyWage?: number | null; monthlyAmount?: number | null; commuteAllowance?: number; fixedOvertimeAmount?: number; holidayBasisCents?: number | null; previewPaymentMethod?: "transfer" | "cash" | null }
 ) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   await companyEmployee(db, actor, input.employeeId);
   if (!isValidDate(input.effectiveFrom)) throw new HttpError(400, "適用日が正しくありません");
   const commute = input.commuteAllowance ?? 0;
@@ -231,7 +232,7 @@ async function loadRuleSetIn(db: Db, companyId: string): Promise<RuleSet> {
 }
 
 async function getPayRulesImpl(db: Db, actor: Actor, targetMonth: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const { first, last } = monthRange(targetMonth);
   const set = await loadRuleSet(db, actor.companyId);
@@ -252,7 +253,7 @@ async function setPayRuleImpl(
   actor: Actor,
   input: { weekStartDay: number; holidayRule: string; legalHolidayWeekday?: number | null; roundingMode: string; roundingScope: string }
 ) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const dayOk = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 6;
   if (!dayOk(input.weekStartDay)) throw new HttpError(400, "週の起算日が正しくありません");
   if (input.holidayRule !== "weekday" && input.holidayRule !== "dates" && input.holidayRule !== "employee") throw new HttpError(400, "法定休日の決め方が正しくありません");
@@ -280,7 +281,7 @@ async function setPayRuleImpl(
 
 /** 日付ごとの休日区分。none は指定の取り消し(曜日ルールへ戻る) */
 async function setHolidayImpl(db: Db, actor: Actor, input: { date: string; kind: string }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!isValidDate(input.date)) throw new HttpError(400, "日付が正しくありません");
   if (!["legal", "scheduled", "none"].includes(input.kind)) throw new HttpError(400, "休日の区分が正しくありません");
   if (input.kind === "none") {
@@ -299,7 +300,7 @@ async function setHolidayImpl(db: Db, actor: Actor, input: { date: string; kind:
 
 /** 月給者の月次入力: 承認済みの、法定時間外のみ対象の実績額。0円は「承認済みの0円」として未入力と区別する */
 async function setOvertimeInputImpl(db: Db, actor: Actor, input: { employeeId: string; targetMonth: string; amount: number }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const emp = await companyEmployee(db, actor, input.employeeId);
   if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   if (!Number.isInteger(input.amount) || input.amount < 0 || input.amount > 10_000_000) throw new HttpError(400, "金額は0円以上の整数で入力してください");
@@ -321,7 +322,7 @@ async function setDeductionImpl(
   actor: Actor,
   input: { employeeId: string; targetMonth: string; kind: string; state: string; amount?: number; label?: string }
 ) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   await companyEmployee(db, actor, input.employeeId);
   if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   if (!(DEDUCTION_KINDS as readonly string[]).includes(input.kind)) throw new HttpError(400, "控除の区分が正しくありません");
@@ -344,7 +345,7 @@ async function setDeductionImpl(
 }
 
 async function listDeductionSetupImpl(db: Db, actor: Actor, targetMonth: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const employees = await tenantDb(db, actor).employees.activeForPay(targetMonth);
   const { last } = monthRange(targetMonth);
@@ -590,7 +591,7 @@ function paidThrough(prev: { lines: { employeeId: string; paidBefore: number; pa
 
 /** 下書きを作る/作り直す。確定済み版は変更せず、確定後の再計算は次の版(訂正版)になる */
 async function computeDraftImpl(db: Db, actor: Actor, input: { targetMonth: string; payDate: string }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!MONTH_RE.test(input.targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   if (!isValidDate(input.payDate)) throw new HttpError(400, "支給日が正しくありません");
   const prev = await latestFinalized(db, actor.companyId, input.targetMonth);
@@ -632,7 +633,7 @@ async function computeDraftImpl(db: Db, actor: Actor, input: { targetMonth: stri
 export type RunView = Awaited<ReturnType<typeof getRun>>;
 
 async function getRunImpl(db: Db, actor: Actor, runId: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const run = await tenantDb(db, actor).payrollRuns.getWithLines(runId);
   if (!run) throw new HttpError(404, "給与期間が見つかりません");
   // 旧方式(確定済みの既存の版)の振込先の写しは、画面・API応答では数字列をマスクする(新方式の版は常にNULL)
@@ -664,7 +665,7 @@ export function summarize(lines: { totalPayment: number; totalDeduction: number;
 }
 
 async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
   const runs = await tenantDb(db, actor).payrollRuns.list(targetMonth);
   return runs.map((r) => ({ id: r.id, version: r.version, status: r.status, payDate: r.payDate, finalizedAt: r.finalizedAt?.toISOString() ?? null, summary: summarize(r.lines) }));
@@ -679,7 +680,7 @@ async function listRunsImpl(db: Db, actor: Actor, targetMonth: string) {
  * 下書きの計算後に本人が口座を変えた場合も(口座の版が変わるため)確定せず、再計算を求める。
  */
 async function finalizeRunImpl(db: Db, actor: Actor, input: { runId: string }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   await lockPayrollInputs(db, actor.companyId);
   // 同じ版の同時確定を直列化する(トランザクション終了までのロック)。ロック取得後に読み直すので、負けた側は「確定済み」を見て終わる
   await serializeOn(db, `payroll-finalize:${actor.companyId}:${input.runId}`);
@@ -820,7 +821,7 @@ async function getMyPayPreviewImpl(db: Db, actor: Actor) {
 }
 
 async function getPayrollPayPreviewImpl(db: Db, actor: Actor, input: { employeeId: string; month: string }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   if (!MONTH_RE.test(input.month)) throw new HttpError(400, "対象年月が正しくありません");
   await companyEmployee(db, actor, input.employeeId);
   return employeePayPreview(db, actor.companyId, input.employeeId, input.month, new Date());

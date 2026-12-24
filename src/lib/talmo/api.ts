@@ -3,7 +3,7 @@
  * 会社ID・店舗IDなど権限範囲は入力に含めず、Actor(DBから引いた本人の範囲)で決める。
  */
 import { z } from "zod";
-import { type Actor, type Db, HttpError, requireRole, type TalmoRole } from "./authz";
+import { type Actor, type Db, hasPayrollAccess, HttpError, requireRole, type TalmoRole } from "./authz";
 import { withTenant } from "./tenantContext";
 import * as shift from "./services/shift";
 import * as shiftPlanning from "./services/shiftPlanning";
@@ -32,6 +32,8 @@ export type ApiResult =
 type Ctx = { db: Db; actor: Actor; query: URLSearchParams; body: unknown };
 type Route = {
   roles: TalmoRole[];
+  /** 給与ワークスペース: roles に加え、明示付与のある店長(役割は店長のまま)も許す。サービス側も requirePayrollAccess で同じ判定をする */
+  payrollGrant?: boolean;
   schema?: z.ZodType;
   /** 個人情報API: 利用者ごとの1分あたりの上限と、入力の不備を項目名つきで返すか */
   limit?: number;
@@ -82,6 +84,9 @@ function limited<S extends z.ZodType>(
 ): Route {
   return { ...route(roles, schema, handler), limit };
 }
+
+/** 給与ワークスペースの操作の印(給与担当に加え、明示付与のある店長)。契約・課金・通知の管理・他の店長向けの操作には付けない */
+const payrollWorkspace = (r: Route): Route => ({ ...r, payrollGrant: true });
 
 /** 高感度操作の印(給与確定・口座を含むCSV・他人のパスワード再設定リンクの発行)。 */
 const stepUp = (r: Route): Route => ({ ...r, stepUp: true });
@@ -275,22 +280,22 @@ export const ROUTES: Record<string, Route> = {
   // ホームの入力状況(項目ごとの済/未だけ。住所・連絡先・口座などの値は返さない)
   "GET employee/private-profile/status": sensitive(["employee", "manager", "payroll"], null, 60, ({ db, actor }) => profile.getMyProfileStatus(db, actor)),
   "POST employee/private-profile": stepUpIfRestored(sensitive(["employee", "manager", "payroll"], saveProfileInput, 20, ({ db, actor }, input) => profile.saveMyProfile(db, actor, input))),
-  "GET payroll/private-profiles": sensitive(["payroll"], null, 60, ({ db, actor }) => profile.listProfiles(db, actor)),
-  "GET payroll/employee-pay-preview": stepUpIfRestored(sensitive(["payroll"], null, 30, (ctx) =>
+  "GET payroll/private-profiles": payrollWorkspace(sensitive(["payroll"], null, 60, ({ db, actor }) => profile.listProfiles(db, actor))),
+  "GET payroll/employee-pay-preview": payrollWorkspace(stepUpIfRestored(sensitive(["payroll"], null, 30, (ctx) =>
     pay.getPayrollPayPreview(ctx.db, ctx.actor, { employeeId: q(ctx, "employeeId"), month: q(ctx, "month") })
-  )),
+  ))),
   // 年末調整用CSV(口座情報なし)。対象の従業員IDは「選択」であり、法人IDではない(法人は常にActorで決まる)
-  "POST payroll/private-profiles/export": sensitive(["payroll"], z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT) }), 10, async ({ db, actor }, input) => ({
+  "POST payroll/private-profiles/export": payrollWorkspace(sensitive(["payroll"], z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT) }), 10, async ({ db, actor }, input) => ({
     kind: "binary" as const,
     ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: false })),
-  })),
+  }))),
   // 完全な口座番号を含める専用操作。確認の合言葉(confirm)が無ければ実行しない。監査ログは別の操作名
-  "POST payroll/private-profiles/export-with-bank": stepUp(sensitive(
+  "POST payroll/private-profiles/export-with-bank": payrollWorkspace(stepUp(sensitive(
     ["payroll"],
     z.strictObject({ employeeIds: z.array(id).min(1).max(profile.MAX_EXPORT), confirm: z.literal("INCLUDE_FULL_BANK_ACCOUNT") }),
     5,
     async ({ db, actor }, input) => ({ kind: "binary" as const, ...(await profile.exportProfiles(db, actor, { employeeIds: input.employeeIds, includeBank: true })) })
-  )),
+  ))),
 
   // ---- 店舗の共用端末のQR表示(店長=担当店舗 / 給与担当=自法人の店舗)。開始は追加認証(step-up)つき。共用端末へは表示専用の資格だけを渡す ----
   "GET punch-display/sessions": route(["manager", "payroll"], null, ({ db, actor, query }) => display.listDisplays(db, actor, { storeId: query.get("storeId") ?? "" })),
@@ -367,8 +372,8 @@ export const ROUTES: Record<string, Route> = {
   "POST notification-admin/deliveries/retry": route(["payroll"], z.object({ id }), ({ db, actor }, input) => notif.retryDelivery(db, actor, input)),
 
   // ---- 給与担当 ----
-  "GET payroll/setup": route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? "")),
-  "POST payroll/pay-term": route(
+  "GET payroll/setup": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.listDeductionSetup(db, actor, query.get("month") ?? ""))),
+  "POST payroll/pay-term": payrollWorkspace(route(
     ["payroll"],
     z.object({
       employeeId: id, effectiveFrom: date, payType: z.enum(["hourly", "monthly"]), hourlyWage: z.number().int().nullish(),
@@ -377,33 +382,33 @@ export const ROUTES: Record<string, Route> = {
       previewPaymentMethod: z.enum(["transfer", "cash"]).nullish(),
     }),
     ({ db, actor }, input) => pay.setPayTerm(db, actor, input)
-  ),
-  "GET payroll/rules": route(["payroll"], null, ({ db, actor, query }) => pay.getPayRules(db, actor, query.get("month") ?? "")),
-  "POST payroll/rules": route(
+  )),
+  "GET payroll/rules": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.getPayRules(db, actor, query.get("month") ?? ""))),
+  "POST payroll/rules": payrollWorkspace(route(
     ["payroll"],
     z.object({ weekStartDay: z.number().int(), holidayRule: z.string().max(20), legalHolidayWeekday: z.number().int().nullish(), roundingMode: z.string().max(20), roundingScope: z.string().max(20) }),
     ({ db, actor }, input) => pay.setPayRule(db, actor, input)
-  ),
-  "POST payroll/holiday": route(["payroll"], z.object({ date, kind: z.string().max(20) }), ({ db, actor }, input) => pay.setHoliday(db, actor, input)),
-  "POST payroll/overtime-input": route(
+  )),
+  "POST payroll/holiday": payrollWorkspace(route(["payroll"], z.object({ date, kind: z.string().max(20) }), ({ db, actor }, input) => pay.setHoliday(db, actor, input))),
+  "POST payroll/overtime-input": payrollWorkspace(route(
     ["payroll"],
     z.object({ employeeId: id, targetMonth: month, amount: z.number().int() }),
     ({ db, actor }, input) => pay.setOvertimeInput(db, actor, input)
-  ),
-  "POST payroll/deduction": route(
+  )),
+  "POST payroll/deduction": payrollWorkspace(route(
     ["payroll"],
     z.object({ employeeId: id, targetMonth: month, kind: z.string().max(20), state: z.string().max(20), amount: z.number().int().optional(), label: z.string().max(30).optional() }),
     ({ db, actor }, input) => pay.setDeduction(db, actor, input)
-  ),
-  "GET payroll/runs": route(["payroll"], null, ({ db, actor, query }) => pay.listRuns(db, actor, query.get("month") ?? "")),
-  "GET payroll/run": route(["payroll"], null, ({ db, actor, query }) => pay.getRun(db, actor, query.get("id") ?? "")),
-  "POST payroll/compute": route(["payroll"], z.object({ targetMonth: month, payDate: date }), ({ db, actor }, input) => pay.computeDraft(db, actor, input)),
-  "POST payroll/finalize": stepUp(route(["payroll"], z.object({ runId: id }), ({ db, actor }, input) => pay.finalizeRun(db, actor, input))),
+  )),
+  "GET payroll/runs": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.listRuns(db, actor, query.get("month") ?? ""))),
+  "GET payroll/run": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.getRun(db, actor, query.get("id") ?? ""))),
+  "POST payroll/compute": payrollWorkspace(route(["payroll"], z.object({ targetMonth: month, payDate: date }), ({ db, actor }, input) => pay.computeDraft(db, actor, input))),
+  "POST payroll/finalize": payrollWorkspace(stepUp(route(["payroll"], z.object({ runId: id }), ({ db, actor }, input) => pay.finalizeRun(db, actor, input)))),
   // 振込一覧: 確定時の暗号化スナップショットを復号する経路(画面は口座番号をマスク / CSVは完全な口座番号)。給与担当のみ・レート制限つき
-  "GET payroll/transfer-list": sensitive(["payroll"], null, 60, ({ db, actor, query }) => out.transferList(db, actor, query.get("id") ?? "")),
-  "GET payroll/transfer-csv": stepUp(sensitive(["payroll"], null, 10, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) }))),
-  "GET payroll/payslip-zip": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipZip(db, actor, query.get("id") ?? "")) })),
-  "GET payroll/payslip-pdf": route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipPdfByLine(db, actor, query.get("id") ?? "")) })),
+  "GET payroll/transfer-list": payrollWorkspace(sensitive(["payroll"], null, 60, ({ db, actor, query }) => out.transferList(db, actor, query.get("id") ?? ""))),
+  "GET payroll/transfer-csv": payrollWorkspace(stepUp(sensitive(["payroll"], null, 10, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.transferCsv(db, actor, query.get("id") ?? "")) })))),
+  "GET payroll/payslip-zip": payrollWorkspace(route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipZip(db, actor, query.get("id") ?? "")) }))),
+  "GET payroll/payslip-pdf": payrollWorkspace(route(["payroll"], null, async ({ db, actor, query }) => ({ kind: "binary" as const, ...(await out.payslipPdfByLine(db, actor, query.get("id") ?? "")) }))),
 };
 
 export async function dispatch(
@@ -416,7 +421,7 @@ export async function dispatch(
 ): Promise<ApiResult> {
   const r = ROUTES[`${method} ${path}`];
   if (!r) throw new HttpError(404, "見つかりません");
-  requireRole(actor, ...r.roles);
+  if (!(r.payrollGrant && hasPayrollAccess(actor))) requireRole(actor, ...r.roles);
   if (r.limit) checkRateLimit(actor.userId, `${method} ${path}`, r.limit);
   let input: unknown = undefined;
   if (r.schema) {

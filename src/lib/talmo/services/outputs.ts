@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import JSZip from "jszip";
-import { type Actor, type Db, HttpError, auditLog, requireRole, scoped } from "../authz";
+import { type Actor, type Db, HttpError, auditLog, requirePayrollAccess, requireRole, scoped } from "../authz";
 import { formatDateJp, formatMonth } from "@/lib/format";
 import type { PayslipData } from "@/lib/pdf/payslipDocument";
 import { payslipFileName, renderPayslipPdf } from "@/lib/pdf/renderPayslip";
@@ -84,7 +84,7 @@ async function myPayslipPdfImpl(db: Db, actor: Actor, lineId: string) {
 }
 
 async function payslipPdfByLineImpl(db: Db, actor: Actor, lineId: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const line = await tenantDb(db, actor).payrollRunLines.getFinalized(lineId);
   if (!line) throw new HttpError(404, "明細が見つかりません");
   const pdf = await renderPayslipPdf([payslipDataOf(line, line.run, line.run.company.name)]);
@@ -94,7 +94,7 @@ async function payslipPdfByLineImpl(db: Db, actor: Actor, lineId: string) {
 
 /** 確定版から月次ZIP(1人1PDF)。件数と差引支給額合計を返す */
 async function payslipZipImpl(db: Db, actor: Actor, runId: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const run = await loadFinalized(db, actor.companyId, runId);
   const zip = new JSZip();
   const used = new Map<string, number>();
@@ -166,7 +166,7 @@ async function transferRows(db: Db, actor: Actor, run: RunForTransfer): Promise<
 }
 
 async function transferListImpl(db: Db, actor: Actor, runId: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const run = await loadFinalized(db, actor.companyId, runId);
   const full = await transferRows(db, actor, run);
   // 画面へは、口座番号をマスクした表示だけを返す(完全な口座番号・名義・コードは返さない)
@@ -186,7 +186,7 @@ async function transferListImpl(db: Db, actor: Actor, runId: string) {
  * 全セルをCSV数式注入対策つきで引用する。出力記録と監査ログは件数・合計・ハッシュだけ(口座は入れない)。
  */
 async function transferCsvImpl(db: Db, actor: Actor, runId: string) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const run = await loadFinalized(db, actor.companyId, runId);
   const rows = await transferRows(db, actor, run);
   const snapshot = run.bankSnapshotVersion >= 1;

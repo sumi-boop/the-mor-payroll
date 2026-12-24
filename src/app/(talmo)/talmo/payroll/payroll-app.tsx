@@ -43,11 +43,17 @@ const ROUNDING_MODE_JA: Record<string, string> = { round: "四捨五入", floor:
 const ROUNDING_SCOPE_JA: Record<string, string> = { month_item: "月内の項目ごとに合算してから1回丸める", day_item: "日ごと・項目ごとに丸めてから合算する" };
 type Rules = { configured: boolean; missing: string[]; rule: { weekStartDay: number | null; holidayRule: string | null; legalHolidayWeekday: number | null; roundingMode: string; roundingScope: string } | null; holidays: { date: string; kind: string }[] };
 
+const PAYROLL_WORKSPACE_TABS = new Set(["rules", "setup", "calc", "out", "private"]);
+
 function currentMonth() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" }).slice(0, 7);
 }
 
-export function PayrollApp() {
+/**
+ * grantedManager: 給与管理の明示付与がある店長。給与の入力・計算・出力と個人情報だけを出す
+ * (通勤手当・必要人数・公開範囲・QR・招待は店長の画面にあり担当店舗の範囲で使う。通知の管理は給与担当のみ)。
+ */
+export function PayrollApp({ grantedManager = false }: { grantedManager?: boolean }) {
   const [month, setMonth] = useState(currentMonth());
   return (
     <ManagementMenu
@@ -68,7 +74,7 @@ export function PayrollApp() {
         { value: "private", label: "個人情報(年末調整)", content: <PrivateProfilesPanel /> },
         { value: "accounts", label: "アカウント招待", content: <AccountsPanel isPayroll /> },
         { value: "notify", label: "通知", content: <NotificationAdminPanel /> },
-      ]}
+      ].filter((t) => !grantedManager || PAYROLL_WORKSPACE_TABS.has(t.value))}
     />
   );
 }

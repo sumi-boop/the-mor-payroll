@@ -34,7 +34,7 @@ export const NOTIFY_ACCOUNT_POLICIES: Array<[string, string]> = [
  * 2FA(TOTP秘密の暗号文・回復コードhash)と break-glass の記録。RLSは有効だが、ポリシーも表権限もどのロールにも無い。
  * 読み書きは SECURITY DEFINER の DB関数(app_auth.two_factor_* は本人の検証済みコンテキスト内の talmo_app だけ / app_auth.break_glass_execute は talmo_batch だけ)。
  */
-export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices"] as const;
+export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access"] as const;
 
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
@@ -255,6 +255,7 @@ const HELPER_SCHEMAS = ["legacy", "app_private", "app_auth", "app_guard", "app_b
  * 表を追加するmigrationを足したら、ここにも書く(tests/talmo/managed-bootstrap.test.ts が migration の CREATE TABLE と突き合わせる)。
  */
 export const RELATIONS_ADDED_BY: Record<string, string[]> = {
+  "20261224000300_manager_payroll_access": ["public.user_payroll_access"],
   "20261223000100_employee_legal_holidays": ["public.employee_legal_holidays"],
   "20261221000100_commute_requests": ["public.commute_requests"],
   "20261219000800_shift_cover_requests": ["public.shift_cover_requests"],

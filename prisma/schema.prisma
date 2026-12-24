@@ -70,6 +70,7 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
+  payrollAccess    UserPayrollAccess[] // 実際は利用者あたり最大1行(userId が主キー)。 店長への給与管理の明示付与(DB管理ロールだけが書く)
   twoFactor        UserTwoFactor[] // 実際は利用者あたり最大1行(userId が主キー)
   recoveryCodes    TwoFactorRecoveryCode[]
   trustedDevices   TrustedDevice[]
@@ -1300,6 +1301,20 @@ model TrustedDevice {
   @@index([userId])
   @@index([companyId])
   @@map("trusted_devices")
+  @@schema("public")
+}
+
+// 店長への「給与管理(TALMOの給与ワークスペース)」の明示付与。表権限は無く、読取は app_auth.find_payroll_access / RLSの判定関数だけ。
+// 付与・取消はDB管理ロールだけ(scripts/talmo-payroll-access.ts)。付与・取消で sessionVersion が増える
+model UserPayrollAccess {
+  userId    String   @id
+  companyId String
+  user      User     @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  grantedAt DateTime @default(now())
+  reason    String
+
+  @@index([companyId], map: "user_payroll_access_company_idx")
+  @@map("user_payroll_access")
   @@schema("public")
 }
 

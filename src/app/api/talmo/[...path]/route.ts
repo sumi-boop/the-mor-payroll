@@ -22,7 +22,7 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
     // 認証 → 本人の権限範囲をDBから引く(リクエストの会社ID・店舗IDは使わない)
     const session = await getOptionalSession();
     if (!session) return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: PRIVATE_HEADERS });
-    const actor = await loadActor(prisma, session.userId);
+    const actor = await loadActor(prisma, session.userId, session.sessionVersion);
 
     const { path } = await context.params;
     // 高感度操作(給与確定・口座CSV・他人のパスワード再設定リンクの発行など)は、直近の第二要素の確認(step-up)が有効時間内であること

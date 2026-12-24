@@ -3,7 +3,7 @@ import { cache } from "react";
 import { redirect } from "next/navigation";
 import { credentialFingerprint, getSessionFromCookies, type SessionPayload } from "./session";
 import { prisma } from "@/lib/db";
-import { findTenantUserById } from "@/lib/talmo/authz";
+import { findPayrollAccess, findTenantUserById } from "@/lib/talmo/authz";
 import { requiresTwoFactor } from "./twoFactorPolicy";
 import { tdSessionValid } from "./trustedDeviceDb";
 
@@ -17,7 +17,8 @@ export type AuthState = "ok" | "verify_required" | "setup_required";
 
 export { requiresTwoFactor };
 
-export type ValidatedSession = { session: SessionPayload; state: AuthState; twoFactorEnabled: boolean; companyId: string | null };
+/** payrollAccess: 店長への給与管理の明示付与(毎リクエストDBの現在値。Cookieには入れない。付与・取消は sessionVersion も増やす) */
+export type ValidatedSession = { session: SessionPayload; state: AuthState; twoFactorEnabled: boolean; companyId: string | null; payrollAccess: boolean };
 
 async function loadValidatedSession(): Promise<ValidatedSession | null> {
   const session = await getSessionFromCookies();
@@ -31,7 +32,7 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
     });
     if (!legacy?.isActive) return null;
     if ((await credentialFingerprint(legacy.passwordHash)) !== session.credentialVersion) return null;
-    return { session: { ...session, role: legacy.role }, state: "ok", twoFactorEnabled: false, companyId: null };
+    return { session: { ...session, role: legacy.role }, state: "ok", twoFactorEnabled: false, companyId: null, payrollAccess: false };
   }
   const user = await findTenantUserById(prisma, session.userId);
   if (!user?.isActive) return null;
@@ -45,7 +46,8 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
   let state: AuthState = "ok";
   if (user.twoFactorEnabled) state = session.tf ? "ok" : "verify_required";
   else if (requiresTwoFactor(user.role)) state = "setup_required"; // 2FA未設定の特権ロールは、tf の値にかかわらず業務へ進めない
-  return { session: { ...session, role: user.role }, state, twoFactorEnabled: user.twoFactorEnabled, companyId: user.companyId };
+  const payrollAccess = user.role === "manager" && (await findPayrollAccess(prisma, user.id, session.sessionVersion));
+  return { session: { ...session, role: user.role }, state, twoFactorEnabled: user.twoFactorEnabled, companyId: user.companyId, payrollAccess };
 }
 
 /** 1リクエスト内で1回だけDBを引く */
@@ -62,13 +64,15 @@ export const getOptionalSession = cache(async (): Promise<SessionPayload | null>
 /**
  * 業務のページ用。未ログインは /login、2FA未完了は検証/設定のページへリダイレクトする。
  */
-export const verifySession = cache(async (): Promise<SessionPayload> => {
+export const verifySessionAccess = cache(async (): Promise<{ session: SessionPayload; payrollAccess: boolean }> => {
   const v = await getPartialSession();
   if (!v) redirect("/login");
   if (v.state === "verify_required") redirect("/login/two-factor");
   if (v.state === "setup_required") redirect("/account/two-factor");
-  return v.session;
+  return { session: v.session, payrollAccess: v.payrollAccess };
 });
+
+export const verifySession = cache(async (): Promise<SessionPayload> => (await verifySessionAccess()).session);
 
 /**
  * 2FAの検証・設定ページ用(2FA未完了でも見られる)。未ログイン・失効は /login へ。

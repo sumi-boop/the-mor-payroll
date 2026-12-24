@@ -22,6 +22,11 @@ export type Actor = {
   companyId: string;
   employeeId: string | null;
   managedStoreIds: string[];
+  /**
+   * 店長への「給与管理」の明示付与(DBの user_payroll_access。役割 manager のときだけ true になりうる)。
+   * 役割・担当店舗は変えない。給与ワークスペースの判定には hasPayrollAccess() を使う。
+   */
+  payrollAccess: boolean;
 };
 
 export type AuthUserRow = {
@@ -54,9 +59,17 @@ export async function findTenantUserByLogin(db: Db, loginId: string): Promise<Au
   return rows[0] ?? null;
 }
 
-export async function loadActor(db: Db, userId: string): Promise<Actor> {
+/** 店長への給与管理の明示付与(DB関数。有効な店長で付与行があるときだけ true。引数の利用者は呼び出し側が検証済みのセッションの本人) */
+export async function findPayrollAccess(db: Db, userId: string, sessionVersion: number): Promise<boolean> {
+  const rows = await db.$queryRaw<{ ok: boolean }[]>`SELECT app_auth.find_payroll_access(${userId}, ${sessionVersion}::integer) AS ok`;
+  return rows[0]?.ok === true;
+}
+
+/** expectedSessionVersion: 検証済みセッションの値。指定時にDBの現在値と違えば401(付与の判定もこの版に結びつく) */
+export async function loadActor(db: Db, userId: string, expectedSessionVersion?: number): Promise<Actor> {
   const user = await findTenantUserById(db, userId);
   if (!user || !user.isActive) throw new HttpError(401, "認証が必要です");
+  if (expectedSessionVersion !== undefined && user.sessionVersion !== expectedSessionVersion) throw new HttpError(401, "認証が必要です");
   if (!user.companyId || !["employee", "manager", "payroll"].includes(user.role)) {
     throw new HttpError(403, "この操作を行う権限がありません");
   }
@@ -72,13 +85,24 @@ export async function loadActor(db: Db, userId: string): Promise<Actor> {
           return links.map((l) => l.storeId);
         })
       : [];
+  const payrollAccess = user.role === "manager" && (await findPayrollAccess(db, user.id, user.sessionVersion));
   return {
     userId: user.id,
     role: user.role as TalmoRole,
     companyId,
     employeeId: user.employeeId,
     managedStoreIds,
+    payrollAccess,
   };
+}
+
+/** 給与ワークスペースを使えるか: 給与担当、または明示付与のある店長(店長の役割・担当店舗は変わらない) */
+export function hasPayrollAccess(actor: Pick<Actor, "role" | "payrollAccess">): boolean {
+  return actor.role === "payroll" || (actor.role === "manager" && actor.payrollAccess === true);
+}
+
+export function requirePayrollAccess(actor: Pick<Actor, "role" | "payrollAccess">) {
+  if (!hasPayrollAccess(actor)) throw new HttpError(403, "この操作を行う権限がありません");
 }
 
 export function requireRole(actor: Actor, ...roles: TalmoRole[]) {

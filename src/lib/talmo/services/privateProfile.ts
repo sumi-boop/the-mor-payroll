@@ -5,7 +5,7 @@
  * - 内容は pii.ts で暗号化した1つの文字列として保存する。監査ログ・エラー文・レスポンスに個人情報の値は入れない。
  * - 別法人・存在しない従業員は同じ扱い(0件 / 同じ403・404)。DBのRLSも、本人と給与担当以外には自法人でも0行にする。
  */
-import { type Actor, type Db, HttpError, atomic, auditLog, isUniqueViolation, requireRole, scoped } from "../authz";
+import { type Actor, type Db, HttpError, atomic, auditLog, isUniqueViolation, requirePayrollAccess, requireRole, scoped } from "../authz";
 import { tenantDb } from "../tenant";
 import { PiiCryptoError, decryptPii, encryptPii } from "../pii";
 import {
@@ -123,7 +123,7 @@ async function saveMyProfileImpl(db: Db, actor: Actor, input: SaveProfileInput) 
 
 /** 給与担当: 自法人の在籍従業員の入力完了状況(暗号文は復号しない) */
 async function listProfilesImpl(db: Db, actor: Actor) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const employees = await tenantDb(db, actor).employees.activeWithPrivateProfileStatus();
   const rows = employees.map((e) => {
     const completeness = e.privateProfile?.completeness ?? 0;
@@ -144,7 +144,7 @@ async function listProfilesImpl(db: Db, actor: Actor) {
  * 他法人のID・存在しないID・未登録の従業員は区別なく対象外にする。
  */
 async function exportProfilesImpl(db: Db, actor: Actor, input: { employeeIds: string[]; includeBank: boolean }) {
-  requireRole(actor, "payroll");
+  requirePayrollAccess(actor);
   const ids = [...new Set(input.employeeIds)];
   if (ids.length === 0 || ids.length > MAX_EXPORT) throw new HttpError(400, `出力する従業員は1〜${MAX_EXPORT}人で選んでください`);
   const rows = await db.employeePrivateProfile.findMany({

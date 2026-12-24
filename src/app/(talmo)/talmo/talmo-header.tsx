@@ -17,6 +17,9 @@ const LINKS: Record<string, { href: string; label: string }[]> = {
   payroll: [{ href: "/talmo/payroll", label: "給与管理" }],
 };
 
+/** 給与管理の明示付与がある店長にだけ、共通ナビへ足す(給与担当と同じ画面) */
+const PAYROLL_LINK = { href: "/talmo/payroll", label: "給与管理" };
+
 const MOBILE_LABELS: Record<string, string> = { "/talmo/employee": "打刻・申請" };
 
 /** お知らせの未読件数(30秒ごと・画面移動時・既読化の通知で更新)。0件のときは数を出さない */
@@ -40,7 +43,7 @@ function useUnreadCount(pathname: string) {
   return n;
 }
 
-export function TalmoHeader({ userName, role, roleLabel }: { userName: string; role: string; roleLabel: string }) {
+export function TalmoHeader({ userName, role, roleLabel, payrollAccess = false }: { userName: string; role: string; roleLabel: string; payrollAccess?: boolean }) {
   const pathname = usePathname();
   const unread = useUnreadCount(pathname);
   const employeeHome = role === "employee" && pathname === "/talmo/employee";
@@ -69,7 +72,7 @@ export function TalmoHeader({ userName, role, roleLabel }: { userName: string; r
       </div>
       <nav aria-label="メニュー" className={employeeHome ? "hidden md:block" : undefined}>
         <div className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 sm:px-6 lg:group-has-[.talmo-sidebar]/talmo:max-w-none">
-          {(LINKS[role] ?? []).map((l) => (
+          {[...(LINKS[role] ?? []), ...(role === "manager" && payrollAccess ? [PAYROLL_LINK] : [])].map((l) => (
             <Link
               key={l.href}
               href={l.href}
