@@ -6,6 +6,8 @@
  *  - TALMO_WEBAUTHN_ORIGINS : 許可する origin のカンマ区切り(最大5。例: https://app.talmo.example.jp)。完全一致で照合する。
  *                             各 origin のホストは RP ID と同じか、そのサブドメインであること。本番は https のみ(ローカル開発は http://localhost も可)
  *  - TALMO_WEBAUTHN_RP_NAME : 任意。認証器の画面に出る名称(既定 TALMO。64文字まで)
+ * RP_ID と ORIGINS の両方が未設定のときだけ、TALMO_PUBLIC_BASE_URL の https origin から RP ID(ホスト名)と許可 origin(完全一致・その1件)を導く。
+ * 片方だけの設定は不正のまま。明示した組が常に優先される。
  * 未設定なら「パスキーは使えない」(fail closed。TOTP と既存アカウントは従来どおり動く)。設定が不正なら使えない扱いにして理由の分類だけを返す(値は返さない)。
  */
 export type WebAuthnConfig = { rpId: string; rpName: string; origins: string[] };
@@ -21,9 +23,23 @@ function isProduction(env: NodeJS.ProcessEnv): boolean {
 }
 
 export function loadWebAuthnConfig(env: NodeJS.ProcessEnv = process.env): WebAuthnConfigResult {
-  const rpIdRaw = env.TALMO_WEBAUTHN_RP_ID?.trim();
-  const originsRaw = env.TALMO_WEBAUTHN_ORIGINS?.trim();
-  if (!rpIdRaw && !originsRaw) return { ok: false, reason: "unset", problems: [] };
+  let rpIdRaw = env.TALMO_WEBAUTHN_RP_ID?.trim();
+  let originsRaw = env.TALMO_WEBAUTHN_ORIGINS?.trim();
+  if (!rpIdRaw && !originsRaw) {
+    // 明示設定が両方とも無いときだけ、信頼済みの TALMO_PUBLIC_BASE_URL(サーバー環境変数)から導く。リクエストヘッダーは使わない
+    const base = env.TALMO_PUBLIC_BASE_URL?.trim();
+    if (!base) return { ok: false, reason: "unset", problems: [] };
+    let u: URL | null = null;
+    try {
+      u = base.includes(",") || base.includes("*") ? null : new URL(base);
+    } catch {
+      u = null;
+    }
+    // 正規の origin と完全一致しないもの(パス・末尾スラッシュ・認証情報・大文字など)は導かずパスキーを無効のままにする。以降は明示設定と同じ厳格な検証を通る
+    if (!u || u.origin !== base || u.username || u.password) return { ok: false, reason: "invalid", problems: ["public_base_url_invalid"] };
+    rpIdRaw = u.hostname;
+    originsRaw = base;
+  }
   const production = isProduction(env);
   const problems: string[] = [];
 

@@ -160,7 +160,7 @@ export function validateRuntimeEnv(env: NodeJS.ProcessEnv, opts: ValidateOptions
 
   // --- パスキー(WebAuthn)。未設定は警告(パスキーが使えないだけ。TOTP・既存アカウントは従来どおり)。設定があって不正なら起動拒否 ---
   const wa = loadWebAuthnConfig(env);
-  if (!wa.ok && wa.reason === "unset") warn("webauthn_unconfigured", "TALMO_WEBAUTHN_RP_ID / TALMO_WEBAUTHN_ORIGINS が未設定です(店長・給与担当のパスキーは使えません。認証アプリ(TOTP)は従来どおり使えます)");
+  if (!wa.ok && wa.reason === "unset") warn("webauthn_unconfigured", "TALMO_WEBAUTHN_RP_ID / TALMO_WEBAUTHN_ORIGINS が未設定で、TALMO_PUBLIC_BASE_URL からも導けません(店長・給与担当のパスキーは使えません。認証アプリ(TOTP)は従来どおり使えます)");
   else if (!wa.ok) err("webauthn_config_invalid", `パスキーの設定が正しくありません(${wa.problems.join(", ")})。TALMO_WEBAUTHN_RP_ID は小文字のドメイン名、TALMO_WEBAUTHN_ORIGINS は RP ID と同じドメイン配下の https の origin(カンマ区切り)にしてください`);
   else if (base && !wa.config.origins.includes(base)) warn("webauthn_origin_vs_public_base", "TALMO_PUBLIC_BASE_URL が TALMO_WEBAUTHN_ORIGINS に含まれていません(公開URLでパスキーを使えません)");
 
