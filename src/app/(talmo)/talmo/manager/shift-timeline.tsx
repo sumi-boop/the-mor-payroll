@@ -91,6 +91,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
             {fullDay ? "表示時間を戻す" : "深夜・早朝を表示"}
           </button>
           <span className="flex items-center gap-1.5"><span className="h-2 w-4 rounded-sm bg-primary" aria-hidden="true" />勤務</span>
+          {published && <span className="flex items-center gap-1.5"><span className="h-2 w-4 rounded-sm border border-dashed border-[#2f5fc4] bg-[#eaf0fc]" aria-hidden="true" />未公開の下書き</span>}
           <span className="flex items-center gap-1.5"><span className="h-2 w-4 rounded-sm border border-dashed border-primary" aria-hidden="true" />希望</span>
         </span>
       </div>
@@ -134,6 +135,7 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                     {conflicting && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
                     {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
                     {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+                    {scheduled.some(({ shift: row }) => row.isDraft) && <p className="text-xs font-semibold text-warn-text" data-testid="shift-pending-label">未公開の下書き</p>}
                     {shift && <p className="text-xs text-muted-foreground">{planned.unspecified ? "休憩未設定" : `予定実働 ${minutesLabel(planned.minutes)}`}</p>}
                     {shortage > 0 && <p className="text-xs font-medium text-warn-text">休憩が最低{shortage}分不足</p>}
                     {preference?.kind === "standby" && <p className="text-xs text-muted-foreground">応援可能 {preference.startTime}〜{preference.endTime}</p>}
@@ -150,7 +152,8 @@ export function ShiftTimeline({ date, day, rows, onEdit, drag, published, holida
                         disabled={drag !== null}
                         axis={{ start, end }}
                         step={step}
-                        label={`${member.name} ${dayLabel(date)}の勤務を編集`}
+                        pending={!!row.isDraft}
+                        label={`${member.name} ${dayLabel(date)}の${row.isDraft ? "未公開の下書きの" : ""}勤務を編集`}
                         onEdit={(times, mode) => onEdit({
                           employeeId: member.employeeId,
                           date,

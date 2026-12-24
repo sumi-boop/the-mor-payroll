@@ -89,7 +89,8 @@ export function PreferencePanel() {
   const periodEdits = useMemo(() => (period ? pruneEdits(saved, edits[period.id] ?? {}) : {}), [period, saved, edits]);
   const anchor = period ? (anchorOf[period.id] ?? initialAnchor(period.startDate, period.endDate, today)) : "";
   const block = period ? blockOf(mode, anchor) : null;
-  const locked = period?.status === "published";
+  // 公開済みでも希望は提出できる(公開中のシフトは変わらず、店長が確認する)
+  const published = period?.status === "published";
   const changedCount = Object.keys(periodEdits).length;
   const pendingElsewhere = Object.entries(edits).filter(([id, e]) => id !== period?.id && Object.keys(e).length > 0).length;
 
@@ -103,7 +104,7 @@ export function PreferencePanel() {
   }, [hasEdits]);
 
   function setEntry(date: string, next: PrefEntry | null) {
-    if (!period || locked) return;
+    if (!period) return;
     setEdits((cur) => {
       const mine = { ...(cur[period.id] ?? {}) };
       if (next) mine[date] = next;
@@ -142,7 +143,7 @@ export function PreferencePanel() {
   }
 
   async function submit() {
-    if (!period || locked) return;
+    if (!period) return;
     const { items, invalid } = buildSubmit(saved, periodEdits, period.startDate, period.endDate);
     if (invalid) {
       setSelected(invalid.date);
@@ -200,7 +201,7 @@ export function PreferencePanel() {
   if (periods.length === 0) return <Section title="希望シフトの提出"><p className="text-sm text-muted-foreground">提出できるシフト期間がありません。店長が期間を作成するまでお待ちください。</p></Section>;
 
   const thisYear = today.slice(0, 4);
-  const passed = !!period && !locked && nowMs > 0 && isDeadlinePassed(period.submitDeadline, nowMs);
+  const passed = !!period && nowMs > 0 && isDeadlinePassed(period.submitDeadline, nowMs);
   const counts = block ? splitEditCount(periodEdits, block) : { inside: 0, outside: 0 };
   const selEntry = period && selected ? effectiveEntry(saved, periodEdits, selected) : undefined;
   const hours = period?.preferenceHours ?? null;
@@ -227,14 +228,14 @@ export function PreferencePanel() {
           {period && (
             <div className="mt-2 min-w-0 text-sm" data-testid="pref-period-detail">
               <p>
-                <span className="text-xs font-semibold text-primary" data-testid="pref-period-status">{locked ? "公開済み" : "受付中"}</span>
+                <span className="text-xs font-semibold text-primary" data-testid="pref-period-status">{published ? "公開済み(希望は追加で提出できます)" : "受付中"}</span>
               </p>
             </div>
           )}
           {hours && <p className="mt-2 text-sm" data-testid="employee-preference-hours">
             {fixedHours ? "勤務希望の固定時刻" : "勤務希望を出せる時間"} <strong>{preferenceHoursLabel(hours)}</strong>
           </p>}
-          {period?.submitDeadline && !locked && (
+          {period?.submitDeadline && (
             <p className="mt-2 text-sm">
               提出締切: <span className="font-semibold">{fmtDeadline(period.submitDeadline)}</span>
               {passed && <span className="ml-2 rounded border border-warn-field-border bg-warn-field px-1.5 py-0.5 text-xs text-warn-text">締切を過ぎています</span>}
@@ -243,8 +244,8 @@ export function PreferencePanel() {
           {passed && <p className="mt-1 text-xs text-muted-foreground">締切後も提出はできますが、店長へ連絡しておくと確実です。</p>}
         </div>
 
-        {!locked && <p className="text-xs text-muted-foreground">提出した勤務希望は、店長のシフト表の下書きに反映されます。</p>}
-        {locked && <Alert variant="warn"><AlertDescription>公開済みのため、希望の変更はできません。変更は店長へ連絡してください。</AlertDescription></Alert>}
+        {!published && <p className="text-xs text-muted-foreground">提出した勤務希望は、店長のシフト表の下書きに反映されます。</p>}
+        {published && <Alert variant="warn"><AlertDescription>公開済みのシフトは、希望を提出しても変更されません。提出した希望は店長が確認して、必要なときに反映します。</AlertDescription></Alert>}
         {pendingElsewhere > 0 && (
           <p role="status" className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text">
             他の期間にも未提出の編集があります。期間ごとに「提出する」を押してください。
@@ -315,7 +316,7 @@ export function PreferencePanel() {
                 );
               })}
             </div>
-            {!locked && !selected && <p className="mt-2 text-sm text-muted-foreground">日付をタップして、希望を入力してください。</p>}
+            {!selected && <p className="mt-2 text-sm text-muted-foreground">日付をタップして、希望を入力してください。</p>}
           </div>
         )}
 
@@ -340,7 +341,6 @@ export function PreferencePanel() {
                 id="pref-kind"
                 aria-label={`${dayLabel(selected)}の希望`}
                 className={cn(selectCls, "h-12 text-base")}
-                disabled={locked}
                 value={selEntry?.kind ?? ""}
                 onChange={(ev) => {
                   const v = ev.target.value;
@@ -363,7 +363,7 @@ export function PreferencePanel() {
               </select>
             </div>
 
-            {!locked && !fixedHours && patterns.length > 0 && (
+            {!fixedHours && patterns.length > 0 && (
               <div>
                 <label htmlFor="pref-pattern" className="text-sm font-medium">勤務パターン</label>
                 <select id="pref-pattern" className={cn(selectCls, "mt-1")} value="" onChange={(e) => {
@@ -379,11 +379,11 @@ export function PreferencePanel() {
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-start" className="text-sm font-medium">開始時刻</label>
-                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} readOnly={fixedHours} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
+                  <Input id="pref-start" aria-label={`${dayLabel(selected)}の開始時刻`} type="time" className="h-12 min-w-0 text-base" readOnly={fixedHours} value={selEntry.startTime} onChange={(ev) => setEntry(selected, { ...selEntry, startTime: ev.target.value })} />
                 </div>
                 <div className="flex flex-col gap-1">
                   <label htmlFor="pref-end" className="text-sm font-medium">終了時刻</label>
-                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 min-w-0 text-base" disabled={locked} readOnly={fixedHours} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
+                  <Input id="pref-end" aria-label={`${dayLabel(selected)}の終了時刻`} type="time" className="h-12 min-w-0 text-base" readOnly={fixedHours} value={selEntry.endTime} onChange={(ev) => setEntry(selected, { ...selEntry, endTime: ev.target.value })} />
                 </div>
                 {timeError ? (
                   <p role="alert" className="col-span-2 text-sm text-error-text">{timeError}</p>
@@ -396,10 +396,10 @@ export function PreferencePanel() {
             {selEntry?.kind === "off" && <p className="text-sm text-muted-foreground">この日は休み希望として提出します。</p>}
 
             <div className="flex flex-wrap gap-2">
-              {!locked && hours && hoursError && selEntry && selEntry.kind !== "off" && (
+              {hours && hoursError && selEntry && selEntry.kind !== "off" && (
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, { kind: selEntry.kind, startTime: hours.open, endTime: hours.close })}>店舗の時刻を使う</Button>
               )}
-              {!locked && periodEdits[selected] && (
+              {periodEdits[selected] && (
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => setEntry(selected, null)}>この日の編集を元に戻す</Button>
               )}
               <Button type="button" variant="outline" className="min-h-11" onClick={() => setSelected(null)}>閉じる</Button>
@@ -407,7 +407,7 @@ export function PreferencePanel() {
           </section>
         )}
 
-        {(changedCount > 0 || act.phase === "saving") && !locked ? (
+        {changedCount > 0 || act.phase === "saving" ? (
           <div className="sticky bottom-[calc(var(--talmo-nav-height)+env(safe-area-inset-bottom))] z-10 border-t border-talmo-divider bg-card py-2 md:bottom-0" data-testid="pref-submit-bar">
             <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1 text-sm [overflow-wrap:anywhere]" data-testid="pref-summary">
               <span data-testid="pref-unsubmitted-total">

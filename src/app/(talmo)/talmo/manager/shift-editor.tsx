@@ -108,14 +108,31 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved, holiday
     }
   }
 
-  async function save(e: React.FormEvent<HTMLFormElement>) {
+  // 公開済みの期間で、公開中ではない枠(新しい枠・未公開の下書き)の保存は、既定が「下書きのまま」。公開・通知は明示的に押したときだけ
+  const pendingSlot = published && (!existing || existing.isDraft);
+  const publishLabel = existing?.isDraft ? "確定して公開・通知" : "保存して通知";
+
+  function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    void submit(pendingSlot ? "draft" : "publish");
+  }
+
+  async function submit(intent: "draft" | "publish") {
     if (busy) return;
     if (holidayMode) return void saveHoliday();
     const { employeeId, date, startTime, endTime, reason, position } = f;
-    const message = deleting ? "勤務を削除しました" : published ? "変更を保存し、従業員に通知しました" : "下書きを保存しました";
+    const asDraft = published && !deleting && intent === "draft";
+    const message = deleting ? (existing?.isDraft ? "未公開の下書きを削除しました(通知はしていません)" : "勤務を削除しました")
+      : asDraft ? "未公開の下書きとして保存しました(従業員には見えません・通知なし)"
+      : published ? "変更を保存し、従業員に通知しました" : "下書きを保存しました";
     const path = deleting ? "manager/assignments/delete" : "manager/assignments";
-    const body = { periodId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined, ...(deleting ? {} : { startTime, endTime, ...plan, position: position || null }) };
+    const body = {
+      periodId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined,
+      // 公開済みの期間で見ていた状態(下書きか公開中か)を送り、同時に確定・変更されていれば失敗させる
+      ...(published && existing ? { expectedDraft: !!existing.isDraft } : {}),
+      // 新しい枠・下書きの枠は、公開するときだけ draft:false を明示する(省略すると非公開のまま)
+      ...(deleting ? {} : { startTime, endTime, ...plan, position: position || null, ...(pendingSlot ? { draft: asDraft } : {}) }),
+    };
     setBusy(true);
     try {
       const result = await act.run(() => api(path, { method: "POST", body }), message);
@@ -131,9 +148,12 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved, holiday
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
       <DialogContent className="talmo-shift-editor w-[calc(100%-2rem)] gap-3 border-talmo-divider p-5 sm:p-6" data-testid="shift-editor">
-        <DialogTitle className="text-foreground">{deleting ? "勤務を削除" : holidayMode ? "法定休日を指定" : existing ? "勤務を編集" : "勤務を追加"}</DialogTitle>
+        <DialogTitle className="text-foreground">{deleting ? (existing?.isDraft ? "未公開の下書きを削除" : "勤務を削除") : holidayMode ? "法定休日を指定" : existing?.isDraft ? "未公開の下書きを編集" : existing ? "勤務を編集" : "勤務を追加"}</DialogTitle>
         <DialogDescription>
-          {deleting ? `${dayLabel(f.date)}の勤務を削除します。` : holidayMode ? "スタッフと日付を選んで、法定休日に指定します。" : published ? "保存すると従業員に変更を通知します。" : "下書きは期間を公開するまで従業員に表示されません。"}
+          {deleting ? (existing?.isDraft ? `${dayLabel(f.date)}の未公開の下書きを削除します。公開中の勤務と従業員には影響しません。` : `${dayLabel(f.date)}の勤務を削除します。`)
+            : holidayMode ? "スタッフと日付を選んで、法定休日に指定します。"
+            : pendingSlot ? "「下書きとして保存」は従業員に表示・通知されません。公開するときは「" + publishLabel + "」を押します。"
+            : published ? "保存すると従業員に変更を通知します。" : "下書きは期間を公開するまで従業員に表示されません。"}
         </DialogDescription>
         <form onSubmit={save} className="space-y-4">
           {!deleting && (
@@ -240,7 +260,10 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved, holiday
           <DialogFooter className="border-t border-talmo-divider pt-3">
             {existing && !deleting && !holidayMode && <Button type="button" variant="ghost" className="mr-auto min-h-11 text-error-text" disabled={busy} onClick={() => { setDeleting(true); act.setPhase("idle"); }}>削除</Button>}
             <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => deleting ? setDeleting(false) : onClose()}>{deleting ? "戻る" : "キャンセル"}</Button>
-            <Button type="submit" className="min-h-11" variant={deleting ? "destructive" : "default"} disabled={busy || (holidayMode && !!holidayBlock)}>{deleting ? "削除する" : holidayMode ? "法定休日にする" : published ? "保存して通知" : "下書きを保存"}</Button>
+            {pendingSlot && !deleting && !holidayMode && (
+              <Button type="button" variant="outline" className="min-h-11" disabled={busy} data-testid="shift-save-publish" onClick={(e) => { if (e.currentTarget.form?.reportValidity()) void submit("publish"); }}>{publishLabel}</Button>
+            )}
+            <Button type="submit" className="min-h-11" variant={deleting ? "destructive" : "default"} disabled={busy || (holidayMode && !!holidayBlock)} data-testid="shift-save">{deleting ? "削除する" : holidayMode ? "法定休日にする" : pendingSlot ? "下書きとして保存" : published ? "保存して通知" : "下書きを保存"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

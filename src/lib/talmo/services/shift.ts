@@ -30,7 +30,8 @@ import { tenantDb } from "../tenant";
 import { readPositionStaffing } from "../shiftPositions";
 import { readShiftPatterns } from "../shiftPatterns";
 import { type DesignatedDays, loadDesignatedDays } from "./legalHoliday";
-import { effectiveShiftTimeStep, offGridShiftBoundary } from "../shiftTimeStep";
+import { effectiveShiftTimeStep, isOnShiftTimeGrid, offGridShiftBoundary, readShiftTimeStep } from "../shiftTimeStep";
+import { createHash } from "node:crypto";
 import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
 import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
@@ -145,23 +146,35 @@ export type PreferenceInput = {
 
 type DraftPreference = { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null; draftSuppressed: boolean };
 
+/**
+ * 勤務希望を下書きへ自動反映する。公開済みの期間では、反映先は未公開の下書き(isDraft)だけで、
+ * 公開中の勤務(自動反映で作られたものを含む)は変更・削除・再公開・通知をしない。
+ */
 async function syncPreferenceDraft(
-  db: Db, actor: Actor, period: { id: string; storeId: string; publishedVersion: number }, preference: DraftPreference,
+  db: Db, actor: Actor, period: { id: string; storeId: string; publishedVersion: number; status?: string; shiftTimeStepMinutes?: number | null }, preference: DraftPreference,
   designated: DesignatedDays | null = null,
 ) {
   if (preference.draftSuppressed) return false;
+  const published = period.status === "published";
   const { employeeId, date, startTime, endTime } = preference;
   const key = { periodId: period.id, employeeId, date, slot: 1 };
   const where = { periodId_employeeId_date_slot: key };
   const previous = await db.shiftAssignment.findUnique({ where });
-  if (previous && !previous.fromPreference) return false;
-  const interval = preference.kind === "work" && startTime && endTime ? shiftInstants(date, startTime, endTime) : null;
+  if (previous && (!previous.fromPreference || (published && !previous.isDraft))) return false;
+  // 公開後は、店舗の刻みに合わない希望を非公開の自動下書きにしない(希望は提出内容に残る)。公開前の反映は従来どおり
+  const step = published ? readShiftTimeStep(period.shiftTimeStepMinutes) : null;
+  const onGrid = step === null || (!!startTime && !!endTime && isOnShiftTimeGrid(startTime, step) && isOnShiftTimeGrid(endTime, step));
+  const interval = preference.kind === "work" && startTime && endTime && onGrid ? shiftInstants(date, startTime, endTime) : null;
   // 店長が指定した法定休日にかかる勤務希望は、希望として残すだけで下書きには入れない
   if (interval && designated?.hits(employeeId, interval.startAt, interval.endAt)) return false;
   if (interval && previous
     && previous.startAt.getTime() === interval.startAt.getTime()
     && previous.endAt.getTime() === interval.endAt.getTime()) return false;
   if (!interval && !previous) return false;
+  // 公開中の期間: その日に公開済みの勤務(どの枠でも)があるなら、希望は表示だけにして、下書きは作らない(店長が判断する)
+  if (published && !previous && await db.shiftAssignment.findFirst({
+    where: { periodId: period.id, employeeId, date, isDraft: false }, select: { id: true },
+  })) return false;
   if (interval && await db.shiftAssignment.findFirst({
     where: { companyId: actor.companyId, storeId: period.storeId, employeeId,
       startAt: { lt: interval.endAt }, endAt: { gt: interval.startAt }, ...(previous ? { id: { not: previous.id } } : {}) },
@@ -171,7 +184,7 @@ async function syncPreferenceDraft(
   const current = interval
     ? await db.shiftAssignment.upsert({
         where,
-        create: { ...key, ...interval, companyId: actor.companyId, storeId: period.storeId, fromPreference: true },
+        create: { ...key, ...interval, companyId: actor.companyId, storeId: period.storeId, fromPreference: true, isDraft: published },
         update: interval,
       })
     : await db.shiftAssignment.delete({ where }).then(() => null);
@@ -182,7 +195,7 @@ async function syncPreferenceDraft(
       action: current ? (previous ? "update" : "create") : "delete",
       beforeJson: previous ? JSON.stringify(snapshotOf(previous)) : null,
       afterJson: current ? JSON.stringify(snapshotOf(current)) : null,
-      version: period.publishedVersion, reason: "勤務希望の自動反映",
+      version: period.publishedVersion, reason: published ? "勤務希望の自動反映(未公開の下書き)" : "勤務希望の自動反映",
     },
   });
   return !!current;
@@ -199,7 +212,6 @@ async function submitPreferencesImpl(
   // 自分が所属・応援する店舗の期間だけ(他店舗は存在も伏せて404)
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   if (!storeIds.includes(period.storeId)) throw new HttpError(404, "シフト期間が見つかりません");
-  if (period.status === "published") throw new HttpError(409, "公開済みのため希望を変更できません。店長へ連絡してください");
   if (input.items.length === 0 || input.items.length > MAX_PERIOD_DAYS) {
     throw new HttpError(400, "提出内容が正しくありません");
   }
@@ -221,7 +233,6 @@ async function submitPreferencesImpl(
   // 公開や営業時間の変更と同時でも、書き込みは現在の店舗ルールで判定する。
   const current = await lockShiftPreferenceRules(db, actor.companyId, period.id);
   if (!current) throw new HttpError(404, "シフト期間が見つかりません");
-  if (current.status === "published") throw new HttpError(409, "公開済みのため希望を変更できません。店長へ連絡してください");
   const hours = preferenceHoursFromStore(current);
   for (const it of input.items) {
     if (it.kind === "off") continue;
@@ -258,7 +269,7 @@ async function submitPreferencesImpl(
         },
       });
       if (previous?.kind === "standby" && previous.startTime === it.startTime && previous.endTime === it.endTime) continue;
-      await syncPreferenceDraft(t, actor, { ...period, publishedVersion: current.publishedVersion }, preference, designated);
+      await syncPreferenceDraft(t, actor, { ...period, status: current.status, publishedVersion: current.publishedVersion, shiftTimeStepMinutes: current.shiftTimeStepMinutes }, preference, designated);
     }
   });
   await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", period.id, `count=${input.items.length}`);
@@ -275,6 +286,7 @@ export async function findEmployeePublishedShifts(db: Db, companyId: string, emp
       storeId: { in: storeIds },
       date: { gte: range.from, lte: range.to },
       period: { status: "published", companyId },
+      isDraft: false,
     },
     include: { period: { select: { publishedVersion: true, store: { select: { name: true } } } } },
     orderBy: [{ date: "asc" }, { startAt: "asc" }],
@@ -306,7 +318,7 @@ async function overlappingOtherStoreShifts(
       companyId: actor.companyId, storeId: { not: storeId },
       employeeId: { in: [...new Set(assignments.map((a) => a.employeeId))] },
       startAt: { lt: last }, endAt: { gt: first },
-      ...(publishedOnly ? { period: { status: "published" } } : {}),
+      ...(publishedOnly ? { period: { status: "published" }, isDraft: false } : {}),
     },
     select: { employeeId: true, startAt: true, endAt: true },
   });
@@ -347,7 +359,7 @@ async function assertNoPublishedStoreConflict(db: Db, actor: Actor, storeId: str
   }
   const outside = await db.shiftAssignment.findMany({
     where: {
-      companyId: actor.companyId, storeId, period: { status: "published" },
+      companyId: actor.companyId, storeId, period: { status: "published" }, isDraft: false,
       id: { notIn: ordered.map((a) => a.id) }, employeeId: { in: [...lastByEmployee.keys()] },
       startAt: { lt: new Date(Math.max(...Array.from(lastByEmployee.values(), (end) => end.getTime()))) },
       endAt: { gt: ordered[0].startAt },
@@ -398,9 +410,16 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
     members: members.map((m) => ({ employeeId: m.employeeId, name: m.employee.name, kind: m.kind })),
     preferences: prefs.map((p) => ({ employeeId: p.employeeId, date: p.date, kind: p.kind, startTime: p.startTime, endTime: p.endTime, note: p.note })),
     fixedShifts: fixed.map((f) => ({ employeeId: f.employeeId, weekday: f.weekday, startTime: f.startTime, endTime: f.endTime })),
-    assignments: assignments.map((a) => ({ id: a.id, fromPreference: a.fromPreference, ...snapshotOf(a) })),
+    draftRevision: period.status === "published" ? draftRevisionOf(assignments.filter((a) => a.isDraft)) : null,
+    assignments: assignments.map((a) => ({ id: a.id, fromPreference: a.fromPreference, isDraft: a.isDraft, ...snapshotOf(a) })),
     ...staffing,
   };
+}
+
+/** 未公開の下書き一式の版(ID・更新時刻・内容から決まる識別子)。件数が同じでも差し替え・編集で変わる。勤務の内容そのものは返さない */
+export function draftRevisionOf(drafts: { id: string; updatedAt: Date; employeeId: string; date: string; slot: number; startAt: Date; endAt: Date; position: string | null; plannedBreakMinutes: number | null; plannedBreakStartTime: string | null }[]) {
+  const lines = drafts.map((d) => [d.id, d.updatedAt.getTime(), d.employeeId, d.date, d.slot, d.startAt.getTime(), d.endAt.getTime(), d.position ?? "", d.plannedBreakMinutes ?? "", d.plannedBreakStartTime ?? ""].join("|")).sort();
+  return createHash("sha256").update(lines.join("\n")).digest("hex").slice(0, 32);
 }
 
 function buildPlanningCost(
@@ -479,7 +498,8 @@ function snapshotOf(a: PlannedBreak & { employeeId: string; date: string; startA
 }
 
 async function publishSnapshot(db: Db, companyId: string, periodId: string, actorId: string): Promise<number> {
-  const rows = await db.shiftAssignment.findMany({ where: { periodId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
+  // 公開版に入れるのは確定した勤務だけ。未公開の下書き(isDraft)は版にも含めない
+  const rows = await db.shiftAssignment.findMany({ where: { periodId, isDraft: false }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
   const period = await db.shiftPeriod.update({
     where: { id: periodId },
     data: { status: "published", publishedVersion: { increment: 1 } },
@@ -505,11 +525,16 @@ function normalizeReason(raw: string | undefined): string | null {
   return reason;
 }
 
-/** シフトの追加・変更。公開後の変更は履歴に残し、新しい版として再公開する */
+/**
+ * シフトの追加・変更。公開後の変更は履歴に残し、新しい版として再公開する。
+ * 公開済みの期間で draft=true を送ると、新しい枠を「未公開の下書き」として保存する(公開・通知・版の更新をしない)。
+ * 既に未公開の下書きの枠は、draft=false を明示したときだけ確定して公開する。省略すると下書きのまま更新する。
+ * 公開中の勤務を下書きへ戻すことはできない(draft=true は409)。
+ */
 async function saveAssignmentImpl(
   db: Db,
   actor: Actor,
-  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string; position?: string | null; slot?: number; addSlot?: boolean } & Partial<PlannedBreak>
+  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string; position?: string | null; slot?: number; addSlot?: boolean; draft?: boolean; expectedDraft?: boolean } & Partial<PlannedBreak>
 ) {
   const period = await managerPeriod(db, actor, input.periodId, true);
   if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
@@ -537,10 +562,21 @@ async function saveAssignmentImpl(
       startTime: formatJstLocal(before.startAt).slice(11), endTime: formatJstLocal(before.endAt).slice(11),
     });
     if (offGrid) throw new HttpError(400, `${offGrid === "start" ? "開始" : "終了"}は${period.store.shiftTimeStepMinutes}分刻みの時刻にしてください`);
+    // 公開済みの期間: 下書きのまま保存するか(asDraft)、公開する(確定する)か。公開済みの勤務は下書きへ戻せない
+    if (published && before && !before.isDraft && input.draft === true) throw new HttpError(409, "公開中の勤務は下書きに戻せません");
+    // 画面が見ていた状態(下書きか公開中か)と違えば、公開中の勤務を下書き用の操作で書き換えないよう失敗させる
+    if (published && input.expectedDraft !== undefined && (!before || before.isDraft !== input.expectedDraft)) {
+      throw new HttpError(409, "勤務が変更されました。シフト表を読み直してください");
+    }
+    // 公開済みの期間の新しい枠・下書きの枠は、draft=false を明示したときだけ公開する(省略は非公開の下書き)
+    const asDraft = published && !(before && !before.isDraft) && input.draft !== false;
+    const publicNow = published && !asDraft;
     const overlap = await t.shiftAssignment.findFirst({
       where: {
         companyId: actor.companyId, storeId: period.storeId, employeeId: input.employeeId,
         startAt: { lt: endAt }, endAt: { gt: startAt }, ...(before ? { id: { not: before.id } } : {}),
+        // 公開する保存は、無関係な未公開の下書きに妨げられない(確定時に公開中の勤務どうしだけで確認する)
+        ...(publicNow ? { isDraft: false, period: { status: "published" } } : {}),
       },
       select: { id: true },
     });
@@ -556,18 +592,18 @@ async function saveAssignmentImpl(
     if (position && position !== before?.position && !readPositionStaffing(period.store.positionStaffing).some((p) => p.name === position)) {
       throw new HttpError(400, "店舗に設定されている持ち場を選んでください");
     }
-    if (published) {
+    if (publicNow) {
       await assertNoPublishedStoreConflict(t, actor, period.storeId, [{
         id: before?.id ?? "", employeeId: input.employeeId, startAt, endAt,
       }]);
     }
     const saved = await t.shiftAssignment.upsert({
       where: { periodId_employeeId_date_slot: { periodId: period.id, employeeId: input.employeeId, date: input.date, slot } },
-      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, slot, startAt, endAt, position, ...plan },
-      update: { startAt, endAt, position, ...plan, fromPreference: false },
+      create: { companyId: actor.companyId, periodId: period.id, storeId: period.storeId, employeeId: input.employeeId, date: input.date, slot, startAt, endAt, position, isDraft: asDraft, ...plan },
+      update: { startAt, endAt, position, isDraft: asDraft, ...plan, fromPreference: false },
     });
     let version = period.publishedVersion;
-    if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
+    if (publicNow) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
       data: {
         companyId: actor.companyId,
@@ -579,18 +615,18 @@ async function saveAssignmentImpl(
         beforeJson: before ? JSON.stringify(snapshotOf(before)) : null,
         afterJson: JSON.stringify(snapshotOf(saved)),
         version,
-        reason,
+        reason: asDraft ? `未公開の下書き${reason ? `: ${reason}` : ""}` : reason,
       },
     });
-    // 公開後の変更は、対象の従業員へ通知(一意キー = 期間 + 公開版 + 従業員)
-    if (published) {
+    // 公開後の変更は、対象の従業員へ通知(一意キー = 期間 + 公開版 + 従業員)。未公開の下書きは通知しない
+    if (publicNow) {
       await notify(db, msg.shiftChanged({ storeName: period.store.name, date: input.date }), `shift_changed:${period.id}:v${version}:${input.employeeId}`, await userIdsOfEmployees(db, actor.companyId, [input.employeeId]));
     }
-    return { id: saved.id, version };
+    return { id: saved.id, version, draft: asDraft };
   });
 }
 
-async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string; slot?: number }) {
+async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string; slot?: number; expectedDraft?: boolean }) {
   const period = await managerPeriod(db, actor, input.periodId, true);
   const published = period.status === "published";
   const reason = normalizeReason(input.reason);
@@ -599,15 +635,20 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
       where: { periodId_employeeId_date_slot: { periodId: period.id, employeeId: input.employeeId, date: input.date, slot: input.slot ?? 1 } },
     });
     if (!before) throw new HttpError(404, "シフトが見つかりません");
+    if (published && input.expectedDraft !== undefined && before.isDraft !== input.expectedDraft) {
+      throw new HttpError(409, "勤務が変更されました。シフト表を読み直してください");
+    }
     await t.shiftAssignment.delete({ where: { id: before.id } });
-    if (!published && before.slot === 1) {
+    // 未公開の下書きの削除は、公開済みの勤務には影響しない(再公開・通知・版の更新をしない)
+    const publicNow = published && !before.isDraft;
+    if ((!published || before.isDraft) && before.slot === 1) {
       await t.shiftPreference.updateMany({
         where: { companyId: actor.companyId, periodId: period.id, employeeId: input.employeeId, date: input.date },
         data: { draftSuppressed: true },
       });
     }
     let version = period.publishedVersion;
-    if (published) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
+    if (publicNow) version = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
       data: {
         companyId: actor.companyId,
@@ -618,10 +659,10 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
         date: input.date,
         beforeJson: JSON.stringify(snapshotOf(before)),
         version,
-        reason,
+        reason: published && before.isDraft ? `未公開の下書き${reason ? `: ${reason}` : ""}` : reason,
       },
     });
-    if (published) {
+    if (publicNow) {
       await notify(db, msg.shiftChanged({ storeName: period.store.name, date: input.date }), `shift_changed:${period.id}:v${version}:${input.employeeId}`, await userIdsOfEmployees(db, actor.companyId, [input.employeeId]));
     }
     return { version };
@@ -810,12 +851,18 @@ async function copyPreviousWeekImpl(db: Db, actor: Actor, input: { periodId: str
   return { created: rows.length };
 }
 
+/**
+ * 期間の公開・再公開。公開するのは確定した勤務だけで、未公開の下書き(isDraft)は含めない
+ * (下書きを公開するのは confirmDrafts の明示的な確定だけ)。最初の公開では、期間の状態が公開前なので全勤務が対象。
+ */
 async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string }) {
   const period = await managerPeriod(db, actor, input.periodId, true);
+  let pendingDrafts = 0;
   const version = await atomic(db, async (t) => {
     const assignments = await t.shiftAssignment.findMany({
-      where: { companyId: actor.companyId, periodId: period.id }, select: { id: true, employeeId: true, startAt: true, endAt: true },
+      where: { companyId: actor.companyId, periodId: period.id, isDraft: false }, select: { id: true, employeeId: true, startAt: true, endAt: true },
     });
+    pendingDrafts = await t.shiftAssignment.count({ where: { companyId: actor.companyId, periodId: period.id, isDraft: true } });
     await assertNoPublishedStoreConflict(t, actor, period.storeId, assignments);
     const v = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
     await t.shiftChangeLog.create({
@@ -831,7 +878,51 @@ async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string
     `shift_published:${period.id}:v${version}`,
     await userIdsOfStoreMembers(db, actor.companyId, period.storeId)
   );
-  return { version };
+  return { version, pendingDrafts };
+}
+
+/**
+ * 公開済みの期間の未公開の下書きを、まとめて確定して公開する(明示的な操作)。
+ * expectedCount を送ると、画面で確認した件数と今の件数が違うときは409(確認後に下書きが増減した場合に、見ていないものを公開しない)。
+ * 確定は公開中の勤務との重複を確認し、新しい公開版・履歴・対象の従業員への通知を残す。
+ */
+async function confirmDraftsImpl(db: Db, actor: Actor, input: { periodId: string; expectedCount?: number; expectedRevision?: string }) {
+  const period = await managerPeriod(db, actor, input.periodId, true);
+  if (period.status !== "published") throw new HttpError(409, "公開前の期間は「公開」で全体を公開してください");
+  const result = await atomic(db, async (t) => {
+    const drafts = await t.shiftAssignment.findMany({
+      where: { companyId: actor.companyId, periodId: period.id, isDraft: true }, orderBy: [{ date: "asc" }, { startAt: "asc" }],
+    });
+    if (drafts.length === 0) throw new HttpError(409, "確定する下書きがありません。画面を読み直してください");
+    if (input.expectedCount !== undefined && input.expectedCount !== drafts.length) {
+      throw new HttpError(409, "下書きが変更されました。画面を読み直して件数を確認してください");
+    }
+    if (input.expectedRevision !== undefined && input.expectedRevision !== draftRevisionOf(drafts)) {
+      throw new HttpError(409, "下書きが変更されました。画面を読み直して内容を確認してください");
+    }
+    const confirmed = await t.shiftAssignment.findMany({
+      where: { companyId: actor.companyId, periodId: period.id, isDraft: false }, select: { id: true, employeeId: true, startAt: true, endAt: true },
+    });
+    await assertNoPublishedStoreConflict(t, actor, period.storeId, [...confirmed, ...drafts]);
+    await t.shiftAssignment.updateMany({ where: { id: { in: drafts.map((d) => d.id) }, companyId: actor.companyId, isDraft: true }, data: { isDraft: false, fromPreference: false } });
+    const v = await publishSnapshot(t, actor.companyId, period.id, actor.userId);
+    for (const d of drafts) {
+      await t.shiftChangeLog.create({
+        data: {
+          companyId: actor.companyId, periodId: period.id, actorId: actor.userId, action: "create", employeeId: d.employeeId, date: d.date,
+          afterJson: JSON.stringify(snapshotOf(d)), version: v, reason: "下書きを確定して公開",
+        },
+      });
+    }
+    return { version: v, drafts };
+  });
+  await auditLog(db, actor, "shift_drafts_confirm", "ShiftPeriod", period.id, `version=${result.version};count=${result.drafts.length}`);
+  const firstDate = new Map<string, string>();
+  for (const d of result.drafts) if (!firstDate.has(d.employeeId)) firstDate.set(d.employeeId, d.date);
+  for (const [employeeId, date] of firstDate) {
+    await notify(db, msg.shiftChanged({ storeName: period.store.name, date }), `shift_changed:${period.id}:v${result.version}:${employeeId}`, await userIdsOfEmployees(db, actor.companyId, [employeeId]));
+  }
+  return { version: result.version, confirmed: result.drafts.length };
 }
 
 async function assertCoverMember(db: Db, actor: Actor, storeId: string, employeeId: string) {
@@ -845,7 +936,7 @@ async function listMyCoverImpl(db: Db, actor: Actor, now = new Date()) {
   const employeeId = requireEmployeeId(actor);
   const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
   const shifts = await db.shiftAssignment.findMany({
-    where: { companyId: actor.companyId, employeeId, storeId: { in: storeIds }, startAt: { gt: now }, period: { status: "published" } },
+    where: { companyId: actor.companyId, employeeId, storeId: { in: storeIds }, startAt: { gt: now }, period: { status: "published" }, isDraft: false },
     orderBy: { startAt: "asc" }, take: 60,
     select: { id: true, date: true, startAt: true, endAt: true, store: { select: { name: true } } },
   });
@@ -870,7 +961,7 @@ async function listMyCoverImpl(db: Db, actor: Actor, now = new Date()) {
 
 async function createCoverImpl(db: Db, actor: Actor, input: { assignmentId: string }, now = new Date()) {
   const employeeId = requireEmployeeId(actor);
-  const where = { id: input.assignmentId, companyId: actor.companyId, employeeId, period: { status: "published" } };
+  const where = { id: input.assignmentId, companyId: actor.companyId, employeeId, period: { status: "published" }, isDraft: false };
   const found = await db.shiftAssignment.findFirst({ where });
   if (!found) throw new HttpError(404, "自分の公開済み勤務を選んでください");
   await assertCoverMember(db, actor, found.storeId, employeeId);
@@ -895,7 +986,7 @@ async function loadCoverAssignment(db: Db, actor: Actor, request: {
 }, now: Date) {
   const shift = await db.shiftAssignment.findFirst({ where: {
     id: request.assignmentId, companyId: actor.companyId, periodId: request.periodId, employeeId: request.requesterId,
-    updatedAt: request.assignmentUpdatedAt, period: { status: "published" },
+    updatedAt: request.assignmentUpdatedAt, period: { status: "published" }, isDraft: false,
   } });
   if (!shift || shift.startAt <= now) throw new HttpError(409, "元の勤務が変更されたか、勤務時刻を過ぎています");
   return shift;
@@ -903,7 +994,7 @@ async function loadCoverAssignment(db: Db, actor: Actor, request: {
 
 async function assertCoverAvailable(db: Db, actor: Actor, employeeId: string, shift: { startAt: Date; endAt: Date }) {
   const overlap = await db.shiftAssignment.findFirst({ where: {
-    companyId: actor.companyId, employeeId, period: { status: "published" },
+    companyId: actor.companyId, employeeId, period: { status: "published" }, isDraft: false,
     startAt: { lt: shift.endAt }, endAt: { gt: shift.startAt },
   }, select: { id: true } });
   if (overlap) throw new HttpError(409, "引き受けるスタッフの確定シフトと時間が重なっています");
@@ -1066,6 +1157,7 @@ export const saveAssignment = scoped(saveAssignmentImpl);
 export const deleteAssignment = scoped(deleteAssignmentImpl);
 export const applyFixedShifts = scoped(applyFixedShiftsImpl);
 export const publishPeriod = scoped(publishPeriodImpl);
+export const confirmDrafts = scoped(confirmDraftsImpl);
 export const setSubmitDeadline = scoped(setSubmitDeadlineImpl);
 export const listChangeLogs = scoped(listChangeLogsImpl);
 export const listManagerStores = scoped(listManagerStoresImpl);

@@ -54,6 +54,34 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    // 未公開の下書き: 下書きが残る間はロールバックが何も変えずに失敗し、無くなれば列が外れ、再適用で既定 false の列が戻る
+    const draftRollback = sql("prisma/rollback/20261224000200_shift_assignment_drafts.down.sql");
+    const draftColumn = () => query(adminUrl, `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'shift_assignments' AND column_name = 'isDraft'`);
+    expect((await draftColumn())[0]).toEqual({ n: 1 });
+    // 試験専用のダミー下書き(親の行は作らないので外部キーは一時的に無効にして挿入・削除する)
+    const draftFixture = async (stmt: string) => {
+      const c = new Client({ connectionString: adminUrl });
+      await c.connect();
+      try {
+        await c.query("SET session_replication_role = replica");
+        await c.query(stmt);
+      } finally {
+        await c.end();
+      }
+    };
+    const draftRows = () => query(adminUrl, `SELECT id, "isDraft" FROM public.shift_assignments ORDER BY id`);
+    await draftFixture(`INSERT INTO public.shift_assignments (id, "companyId", "periodId", "storeId", "employeeId", date, slot, "startAt", "endAt", "isDraft", "updatedAt") VALUES ('rollback-dummy-draft', 'c', 'p', 's', 'e', '2026-12-24', 1, now(), now() + interval '1 hour', true, now())`);
+    await expect(exec(adminUrl, draftRollback)).rejects.toThrow(/rollback aborted/);
+    expect((await draftColumn())[0]).toEqual({ n: 1 });
+    expect(await draftRows()).toEqual([{ id: "rollback-dummy-draft", isDraft: true }]);
+    await draftFixture(`DELETE FROM public.shift_assignments WHERE id = 'rollback-dummy-draft'`);
+    await exec(adminUrl, draftRollback);
+    await exec(adminUrl, draftRollback);
+    expect((await draftColumn())[0]).toEqual({ n: 0 });
+    await exec(adminUrl, sql("prisma/migrations/20261224000200_shift_assignment_drafts/migration.sql"));
+    expect((await draftColumn())[0]).toEqual({ n: 1 });
+    await exec(adminUrl, draftRollback);
+
     // 勤務時間の刻み: 列とCHECK制約はロールバックで外れ、再適用で戻る(4値以外は拒否、nullは許可)
     const stepRollback = sql("prisma/rollback/20261224000100_store_shift_time_step.down.sql");
     const stepColumn = () => query(adminUrl, `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'stores' AND column_name = 'shiftTimeStepMinutes'`);

@@ -17,11 +17,13 @@ type Gesture = {
 
 export const timelineTime = (minutes: number) => minutes >= DAY_MINUTES ? `翌${fromMinutes(minutes)}` : fromMinutes(minutes);
 
-export function DraggableShift({ range, axis, label, disabled, step = DEFAULT_SHIFT_TIME_STEP, onEdit }: {
+export function DraggableShift({ range, axis, label, disabled, pending = false, step = DEFAULT_SHIFT_TIME_STEP, onEdit }: {
   range: ShiftInterval;
   axis: ShiftInterval;
   label: string;
   disabled: boolean;
+  /** 公開済みの期間の未公開の下書き。公開中の勤務(濃い色)と見分けられるよう、点線の薄い色で出す */
+  pending?: boolean;
   /** ドラッグの刻み(分)。店舗の「勤務時間の刻み」 */
   step?: number;
   onEdit: (times?: ShiftInterval, mode?: DragMode) => void;
@@ -89,10 +91,11 @@ export function DraggableShift({ range, axis, label, disabled, step = DEFAULT_SH
 
   return (
     <button type="button" style={position} disabled={disabled}
-      className={cn("group absolute top-2.5 grid h-9 min-w-2 touch-none place-items-center overflow-hidden rounded-md bg-primary text-xs font-semibold whitespace-nowrap text-primary-foreground select-none hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary", draggable ? "cursor-grab" : "cursor-pointer border border-dashed border-primary-foreground/70", preview && "cursor-grabbing brightness-110")}
+      className={cn("group absolute top-2.5 grid h-9 min-w-2 touch-none place-items-center overflow-hidden rounded-md text-xs font-semibold whitespace-nowrap select-none hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary", pending ? "border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a]" : "bg-primary text-primary-foreground", draggable ? "cursor-grab" : cn("cursor-pointer", !pending && "border border-dashed border-primary-foreground/70"), preview && "cursor-grabbing brightness-110")}
       aria-label={draggable ? `${label} ${time}` : `${label} ${time}（${step}分刻み外のためドラッグ不可。選ぶと編集画面で時刻を選び直せます）`}
       title={draggable ? time : `${time}　${step}分刻み外のためドラッグできません。クリックして編集してください。`}
       data-off-grid={draggable ? undefined : "true"}
+      data-pending={pending ? "1" : undefined}
       data-testid="shift-edit"
       onPointerDown={begin}
       onPointerMove={move}
@@ -109,7 +112,7 @@ export function DraggableShift({ range, axis, label, disabled, step = DEFAULT_SH
         if (e.detail === 0 || !skipPointerClick.current) onEdit();
         skipPointerClick.current = false;
       }}>
-      <span className="mx-[12%] max-w-full overflow-hidden px-px" aria-hidden="true">{time}</span>
+      <span className="mx-[12%] max-w-full overflow-hidden px-px" aria-hidden="true">{time}{pending && " 未公開"}</span>
       <span data-shift-edge="start" aria-hidden="true" className="absolute inset-y-0 left-0 grid w-4 max-w-1/4 cursor-ew-resize place-items-center group-hover:bg-white/15">
         <span className="h-3.5 w-[3px] rounded-sm border-x border-current opacity-70" />
       </span>

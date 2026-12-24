@@ -18,8 +18,9 @@ export async function lockShiftPreferenceRules(db: Db, companyId: string, period
     preferenceHoursMode: string | null;
     preferenceHoursOpen: string | null;
     preferenceHoursClose: string | null;
+    shiftTimeStepMinutes: number | null;
   })[]>`
-    SELECT p.status, p."publishedVersion", s."preferenceHoursMode", s."preferenceHoursOpen", s."preferenceHoursClose"
+    SELECT p.status, p."publishedVersion", s."preferenceHoursMode", s."preferenceHoursOpen", s."preferenceHoursClose", s."shiftTimeStepMinutes"
     FROM public.shift_periods p
     JOIN public.stores s ON s.id = p."storeId" AND s."companyId" = p."companyId"
     WHERE p.id = ${periodId} AND p."companyId" = ${companyId}

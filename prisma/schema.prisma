@@ -391,6 +391,8 @@ model ShiftAssignment {
   plannedBreakMinutes   Int?
   plannedBreakStartTime String?
   fromPreference Boolean @default(false)
+  /// 公開済みの期間で、まだ確定・公開していない店長の下書き。true の行は従業員・勤怠・給与・代打に一切使わない
+  isDraft    Boolean     @default(false)
   position   String?
   updatedAt  DateTime    @updatedAt
 

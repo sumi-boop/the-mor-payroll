@@ -60,8 +60,8 @@ afterAll(() => {
 
 describe("前提", () => {
   it("新旧のmigrationが既定順で現れる(試験の前提)", () => {
-    expect(all).toHaveLength(29);
-    expect(all.slice(-13)).toEqual([
+    expect(all).toHaveLength(30);
+    expect(all.slice(-14)).toEqual([
       "20261219000100_planned_shift_breaks",
       "20261219000200_shift_submission_window",
       "20261219000300_store_preference_hours",
@@ -75,6 +75,7 @@ describe("前提", () => {
       "20261221000200_commute_company_guard",
       "20261223000100_employee_legal_holidays",
       "20261224000100_store_shift_time_step",
+      "20261224000200_shift_assignment_drafts",
     ]);
     expect(isStrictPrefix(OLD, all)).toBe(true);
   });

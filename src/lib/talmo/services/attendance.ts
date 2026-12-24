@@ -114,7 +114,7 @@ async function computeStoreDays(db: Db, storeId: string, from: string, to: strin
   const events = await db.timeEvent.findMany({ where: { storeId, workDate: { gte: from, lte: to } } });
   const corrections = await db.attendanceCorrection.findMany({ where: { storeId, workDate: { gte: from, lte: to } }, orderBy: { createdAt: "asc" } });
   const assignments = await db.shiftAssignment.findMany({
-    where: { storeId, date: { gte: from, lte: to }, period: { status: "published" } },
+    where: { storeId, date: { gte: from, lte: to }, period: { status: "published" }, isDraft: false },
   });
   const records = await db.attendanceRecord.findMany({ where: { storeId, workDate: { gte: from, lte: to } } });
   const punchReviews = await db.punchReview.findMany({ where: { storeId, status: "pending", workDate: { gte: from, lte: to } }, select: { employeeId: true, workDate: true } });
@@ -337,7 +337,7 @@ async function submitCorrectionImpl(
   const events = await db.timeEvent.findMany({ where: { employeeId, storeId: input.storeId, workDate: input.workDate } });
   const sess = sessionOf(events);
   const scheduled = await db.shiftAssignment.count({
-    where: { companyId: actor.companyId, employeeId, storeId: input.storeId, date: input.workDate, period: { status: "published" } },
+    where: { companyId: actor.companyId, employeeId, storeId: input.storeId, date: input.workDate, period: { status: "published" }, isDraft: false },
   });
   const slotCorrection = await db.attendanceCorrection.findFirst({
     where: { employeeId, storeId: input.storeId, workDate: input.workDate, shiftSlotId: { not: null }, status: { in: ["pending", "approved"] } },
@@ -376,7 +376,7 @@ async function submitCorrectionImpl(
 async function slotCorrectionContext(db: Db, companyId: string, employeeId: string, storeId: string, workDate: string) {
   const key = { companyId, employeeId, storeId, workDate };
   const shifts = await db.shiftAssignment.findMany({
-    where: { companyId, employeeId, storeId, date: workDate, period: { status: "published" } },
+    where: { companyId, employeeId, storeId, date: workDate, period: { status: "published" }, isDraft: false },
     orderBy: { startAt: "asc" }, select: { id: true, periodId: true, startAt: true, endAt: true },
   });
   const events = await db.timeEvent.findMany({ where: key });

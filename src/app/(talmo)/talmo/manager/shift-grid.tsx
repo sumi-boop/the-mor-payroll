@@ -51,7 +51,7 @@ export function ShiftGrid({ board, dates, byDate, inPeriod, selected, holidays, 
     <div className="rounded-lg border border-talmo-divider bg-white">
       <ul className="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-talmo-divider px-3 py-1.5 text-xs text-muted-foreground" aria-label="凡例">
         <li className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block h-3.5 w-7 rounded-sm bg-[#1b3f8f]" />公開</li>
-        <li className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block h-3.5 w-7 rounded-sm border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc]" />下書き</li>
+        <li className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block h-3.5 w-7 rounded-sm border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc]" />{published ? "未公開の下書き" : "下書き"}</li>
         <li className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block rounded-sm bg-[#ece6f8] px-1 font-bold text-[#5b3aa0]">法休</span></li>
         <li className="flex items-center gap-1.5"><span aria-hidden="true" className="inline-block rounded-sm bg-[#c0392b] px-1 font-bold text-white">−2</span>不足</li>
       </ul>
@@ -112,16 +112,26 @@ export function ShiftGrid({ board, dates, byDate, inPeriod, selected, holidays, 
                         {shifts.map((shift) => {
                           const overnight = jstDay(shift.endAt) > shift.date;
                           const range = `${hhmm(shift.startAt)}〜${overnight ? "翌" : ""}${hhmm(shift.endAt)}`;
+                          // 公開前の期間の勤務、または公開済みの期間の未公開の下書きは、点線で示す
+                          const isPublic = published && !shift.isDraft;
                           return (
-                            <button key={shift.id} type="button" data-testid="shift-chip" disabled={drag !== null}
-                              aria-label={`${member.name} ${dayLabel(date)} ${range}${published ? "" : " 下書き"}${shift.position ? ` ${shift.position}` : ""}の勤務を編集`}
+                            <button key={shift.id} type="button" data-testid="shift-chip" data-pending={isPublic ? undefined : "1"} disabled={drag !== null}
+                              aria-label={`${member.name} ${dayLabel(date)} ${range}${isPublic ? "" : published ? " 未公開の下書き" : " 下書き"}${shift.position ? ` ${shift.position}` : ""}の勤務を編集`}
                               onClick={() => onEdit({ employeeId: member.employeeId, date, slot: shift.slot })}
-                              className={`flex min-h-9 w-full min-w-12 flex-col items-center justify-center rounded-md px-1 text-[12px] leading-[1.15] font-bold tabular-nums focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:outline-none disabled:opacity-60 ${published ? "bg-[#1b3f8f] text-white hover:bg-[#15337a]" : "border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a] hover:bg-[#dbe6fb]"}`}>
+                              className={`flex min-h-9 w-full min-w-12 flex-col items-center justify-center rounded-md px-1 text-[12px] leading-[1.15] font-bold tabular-nums focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:outline-none disabled:opacity-60 ${isPublic ? "bg-[#1b3f8f] text-white hover:bg-[#15337a]" : "border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a] hover:bg-[#dbe6fb]"}`}>
                               <span>{hhmm(shift.startAt)}</span>
                               <span>{overnight ? "翌" : ""}{hhmm(shift.endAt)}</span>
+                              {published && shift.isDraft && <span className="text-[9px] font-semibold text-warn-text">未公開</span>}
                             </button>
                           );
                         })}
+                        {/* 勤務のある日でも、勤務と違う希望(休み・別の時間)は残して見せる。勤務は変更しない */}
+                        {live && shifts.length > 0 && wish && (wish.kind === "off" || !shifts.some((s) => wish.startTime === hhmm(s.startAt) && wish.endTime === hhmm(s.endAt))) && (
+                          <span role="img" data-testid="shift-wish-differs" className="text-[10px] leading-3 text-primary"
+                            aria-label={`${member.name} ${dayLabel(date)} ${wish.kind === "off" ? "休み希望" : `${wish.kind === "standby" ? "応援可能" : "勤務希望"} ${wish.startTime}〜${wish.endTime}`}`}>
+                            {wish.kind === "off" ? "休希望" : "希望"}
+                          </span>
+                        )}
                         {/* 追加は空きマスだけ。同じ日の2枠目は日別表示から。マスの高さは増やさない。担当から外れた人の行には追加を出さない */}
                         {live && shifts.length === 0 && !marked && memberIds.has(member.employeeId) && (
                           <button type="button" disabled={drag !== null}

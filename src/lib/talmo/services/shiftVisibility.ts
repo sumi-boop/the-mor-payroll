@@ -67,7 +67,8 @@ async function getTeamShiftsImpl(db: Db, actor: Actor, input: { from: string; to
   const visibilityByStore = new Map(stores.map((s) => [s.id, s.visibility]));
   const nameByStore = new Map(stores.map((s) => [s.id, s.name]));
 
-  const published = { period: { status: "published", companyId: actor.companyId } } as const;
+  // 公開済みの期間の中の未公開の下書き(isDraft)は、従業員にも人数にも出さない
+  const published = { period: { status: "published", companyId: actor.companyId }, isDraft: false } as const;
   const range = { gte: input.from, lte: input.to };
 
   // 自分の公開済みシフト。現在の所属/応援(scopeIds)の店舗だけ。所属解除した旧店舗の分は、絞り込みの有無によらず返さない
@@ -155,7 +156,7 @@ async function getManagerPublishedShiftsImpl(db: Db, actor: Actor, input: { stor
   const rows = await db.shiftAssignment.findMany({
     where: {
       companyId: actor.companyId, storeId: input.storeId, date: { gte: input.from, lte: input.to },
-      period: { status: "published", companyId: actor.companyId },
+      period: { status: "published", companyId: actor.companyId }, isDraft: false,
     },
     select: { employeeId: true, date: true, startAt: true, endAt: true, employee: { select: { name: true } } },
     orderBy: [{ date: "asc" }, { startAt: "asc" }, { id: "asc" }],

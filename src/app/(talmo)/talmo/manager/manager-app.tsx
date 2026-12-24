@@ -34,6 +34,8 @@ type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
 type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; shiftTimeStepMinutes: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
 type Board = BoardView & {
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
+  /** 未公開の下書き一式の版。件数が同じでも差し替え・編集で変わる(公開前の期間は null) */
+  draftRevision?: string | null;
 };
 type LoggedShift = { startAt: string; endAt: string; plannedBreakMinutes?: number | null };
 type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: LoggedShift | null; after: LoggedShift | null; version: number; reason: string | null; createdAt: string };
@@ -225,6 +227,9 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   const [loadError, setLoadError] = useState("");
   const [target, setTarget] = useState<ShiftTarget | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  /** 確定ダイアログを開いた時点で確認した下書きの件数と版。開いている間に画面が更新されても固定する */
+  const [confirmSnap, setConfirmSnap] = useState<{ count: number; revision: string | null } | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>();
   const returnFocus = useRef<HTMLElement | null>(null);
   const act = useAction();
@@ -253,6 +258,11 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   ) : <p role="status" className="text-sm text-muted-foreground">シフトを読み込み中…</p>;
 
   const published = board.period.status === "published";
+  // 公開済みの期間の、まだ公開していない下書き。公開中の勤務とは別に数える
+  const draftCount = published ? board.assignments.filter((a) => a.isDraft).length : 0;
+  const publicCount = board.assignments.length - draftCount;
+  // ダイアログを開いた後に下書きが変わった(件数が同じでも差し替え・編集を含む)
+  const confirmStale = confirmOpen && !!confirmSnap && confirmSnap.revision !== (board.draftRevision ?? null);
   const { startDate, endDate } = board.period;
   const today = todayJst();
   const initialDate = today >= startDate && today <= endDate ? today : startDate;
@@ -269,7 +279,9 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         setDrag(null);
         return;
       }
-      if (published) requestAnimationFrame(() => document.getElementById("sh-drag-reason")?.focus());
+      // 未公開の下書きの時刻変更は、公開・通知をしないので理由の入力なしでそのまま保存する
+      const draftTarget = board?.assignments.find((a) => a.employeeId === shift.employeeId && a.date === shift.date && a.slot === (shift.slot ?? 1))?.isDraft;
+      if (published && !draftTarget) requestAnimationFrame(() => document.getElementById("sh-drag-reason")?.focus());
       else void saveDrag(proposal);
       return;
     }
@@ -297,11 +309,14 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         body: {
           periodId, employeeId, date, startTime, endTime, reason, slot: change.slot,
           plannedBreakMinutes: original?.plannedBreakMinutes ?? null, plannedBreakStartTime,
+          // 下書きだけを動かすつもりの操作は、同時に確定されていたら公開中の勤務を書き換えず失敗させる
+          ...(published && original?.isDraft ? { expectedDraft: true } : {}),
         },
-      }), published ? "変更を保存し、従業員に通知しました"
+      }), original?.isDraft ? "未公開の下書きを保存しました(従業員には通知していません)"
+        : published ? "変更を保存し、従業員に通知しました"
         : proposedTimes.source === "preference" ? "希望を下書きに反映しました" : "勤務時間を保存しました");
       if (result.ok) await load();
-      if (result.ok || !published) setDrag(null);
+      if (result.ok || !published || original?.isDraft) setDrag(null);
     } finally {
       dragWrite.current = false;
     }
@@ -324,6 +339,31 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
       setPublishOpen(false);
       await refreshAfterChange();
     }
+  }
+
+  function openConfirmDrafts() {
+    dragAct.setPhase("idle");
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    act.setPhase("idle");
+    setConfirmSnap({ count: draftCount, revision: board?.draftRevision ?? null });
+    setConfirmOpen(true);
+  }
+
+  // 未公開の下書きだけを、明示的にまとめて確定・公開する(確認した件数と版が今と一致するときだけ。サーバーでも期間のロック内で確認する)
+  async function confirmDrafts() {
+    if (!confirmSnap?.revision) return;
+    const { count, revision } = confirmSnap;
+    const result = await act.run(() => api<{ confirmed: number }>("manager/confirm-drafts", { method: "POST", body: { periodId, expectedCount: count, expectedRevision: revision } }), `下書き${count}件を確定して公開しました`);
+    if (result.ok) {
+      setConfirmOpen(false);
+      await refreshAfterChange();
+    }
+  }
+
+  async function reloadAfterDraftChange() {
+    setConfirmOpen(false);
+    act.setPhase("idle");
+    await refreshAfterChange();
   }
 
   async function applyFixed() {
@@ -371,8 +411,14 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
             <p className="mt-1 text-xs text-muted-foreground">「不足時のみ勤務可能」を提出したスタッフから、30分〜6時間の不足枠を下書きに追加します。</p>
           </details>
         )}
+        {draftCount > 0 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-sm text-warn-text" role="status" data-testid="shift-draft-banner">
+            <span>未公開の下書きが<strong className="mx-1 tabular-nums" data-testid="shift-draft-count">{draftCount}</strong>件あります。従業員には見えず、通知もされていません。</span>
+            <Button type="button" variant="outline" className="min-h-11 bg-card" disabled={act.phase === "saving"} onClick={openConfirmDrafts} data-testid="shift-confirm-drafts">下書き{draftCount}件を確定して公開</Button>
+          </div>
+        )}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
-        {!publishOpen && <StatusLine phase={act.phase} message={act.message} />}
+        {!publishOpen && !confirmOpen && <StatusLine phase={act.phase} message={act.message} />}
         <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag} holidays={holidays}
           dragNotice={(
             <>
@@ -429,11 +475,25 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
       <Dialog open={publishOpen} onOpenChange={(open) => { if (act.phase !== "saving") setPublishOpen(open); }}>
         <DialogContent className="w-[calc(100%-2rem)] max-w-sm" onCloseAutoFocus={(e) => { e.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus(); else document.getElementById("shift-add-button")?.focus(); }}>
           <DialogTitle className="text-foreground">{published ? "シフトを再公開" : "シフトを公開"}</DialogTitle>
-          <DialogDescription>{board.period.storeName}の{dayLabel(startDate)}〜{dayLabel(endDate)}、{board.assignments.length}件の勤務を公開し、従業員にお知らせします。</DialogDescription>
+          <DialogDescription>{board.period.storeName}の{dayLabel(startDate)}〜{dayLabel(endDate)}、{publicCount}件の勤務を公開し、従業員にお知らせします。</DialogDescription>
+          {draftCount > 0 && <p className="text-sm text-warn-text" data-testid="publish-excludes-drafts">未公開の下書き{draftCount}件は含まれません。公開するには「下書きを確定して公開」を使ってください。</p>}
           <StatusLine phase={act.phase} message={act.message} />
           <DialogFooter>
             <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => setPublishOpen(false)}>戻る</Button>
             <Button type="button" disabled={act.phase === "saving"} onClick={publish}>公開して通知</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={confirmOpen} onOpenChange={(open) => { if (act.phase !== "saving") setConfirmOpen(open); }}>
+        <DialogContent className="w-[calc(100%-2rem)] max-w-sm" onCloseAutoFocus={(e) => { e.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus(); else document.getElementById("shift-add-button")?.focus(); }}>
+          <DialogTitle className="text-foreground">下書きを確定して公開</DialogTitle>
+          <DialogDescription>未公開の下書き{confirmSnap?.count ?? draftCount}件を新しい版として公開し、対象の従業員にお知らせします。公開中の勤務は変わりません。</DialogDescription>
+          {confirmStale && <p className="text-sm font-medium text-warn-text" role="alert" data-testid="shift-confirm-drafts-stale">確認後に下書きが変更されました。読み直して内容を確認してください。</p>}
+          <StatusLine phase={act.phase} message={act.message} />
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => setConfirmOpen(false)}>戻る</Button>
+            {(confirmStale || act.phase === "error") && <Button type="button" variant="outline" disabled={act.phase === "saving"} onClick={() => void reloadAfterDraftChange()} data-testid="shift-confirm-drafts-reload">読み直す</Button>}
+            <Button type="button" disabled={act.phase === "saving" || confirmStale || !confirmSnap?.revision || confirmSnap.count === 0} onClick={confirmDrafts} data-testid="shift-confirm-drafts-submit">確定して通知</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

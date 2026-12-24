@@ -31,7 +31,7 @@ export type BoardView = {
   conflicts: { shiftId: string; startAt: string; endAt: string }[];
   planningCost: { hourlyRate: number; dailyBudget: number | null; days: { date: string; amount: number; minutes: number; unknownBreaks: number }[] } | null;
   members: { employeeId: string; name: string; kind: string }[];
-  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; slot: number; startAt: string; endAt: string; fromPreference?: boolean; position: string | null })[];
+  assignments: (PlannedBreak & { id: string; employeeId: string; date: string; slot: number; startAt: string; endAt: string; fromPreference?: boolean; /** 公開済みの期間で、まだ公開していない下書き */ isDraft?: boolean; position: string | null })[];
   preferences: { employeeId: string; date: string; kind: string; startTime: string | null; endTime: string | null }[];
 };
 
@@ -168,7 +168,8 @@ export function ShiftViews({
                     {shifts.map((shift) => (
                       <span key={shift.id} className="flex flex-wrap items-baseline gap-x-2">
                         <span className="font-medium">{staffNames.get(shift.employeeId) ?? "担当店舗から外れたスタッフ"}</span>
-                        <span className={`rounded px-1.5 font-bold tabular-nums ${board.period.status === "published" ? "bg-[#1b3f8f] text-white" : "border border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a]"}`}>{shiftHours(shift)}</span>
+                        <span className={`rounded px-1.5 font-bold tabular-nums ${board.period.status === "published" && !shift.isDraft ? "bg-[#1b3f8f] text-white" : "border border-dashed border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a]"}`}>{shiftHours(shift)}</span>
+                        {shift.isDraft && <span className="rounded border border-warn-field-border bg-warn-field px-1 text-[10px] font-semibold text-warn-text">未公開</span>}
                       </span>
                     ))}
                   </span>}
@@ -270,6 +271,7 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
           {shift && conflicts.has(shift.id) && <p className="text-xs font-medium text-warn-text">他店舗と時間が重複</p>}
           {shift?.position && <p className="text-xs text-muted-foreground">{shift.position}</p>}
           {shift?.fromPreference && <p className="text-xs text-primary">希望から自動反映</p>}
+          {shifts.some((row) => row.isDraft) && <p className="text-xs font-semibold text-warn-text" data-testid="shift-pending-label">未公開の下書き(従業員には見えません)</p>}
           <HolidayRowAction holidays={holidays} employeeId={m.employeeId} name={m.name} date={date} hasShift={shifts.length > 0} className="my-0.5" />
           {preference && <p className="text-xs text-muted-foreground">{preference.kind === "off" ? "休み希望" : `${preference.kind === "standby" ? "応援可能" : "希望"} ${preference.startTime} 〜 ${preference.endTime}`}</p>}
           {!published && preference?.kind === "work" && preference.startTime && preference.endTime && !allOnShiftTimeGrid(step, preference.startTime, preference.endTime) && (
@@ -286,12 +288,12 @@ function DayBlock({ date, day, board, onEdit, headingRef, drag, holidays }: {
         </div>
         <div className="grid justify-items-end gap-1 text-right">
           {(shifts.length ? shifts : [undefined]).map((row) => <Button key={row?.id ?? "add"} type="button" variant={row ? "ghost" : "outline"}
-            className={`min-h-11 tabular-nums ${row ? `px-3 text-base font-bold ${published ? "bg-[#1b3f8f] text-white hover:bg-[#15337a] hover:text-white" : "border-2 border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a] hover:bg-[#dbe6fb]"}` : ""}`}
+            className={`min-h-11 tabular-nums ${row ? `px-3 text-base font-bold ${published && !row.isDraft ? "bg-[#1b3f8f] text-white hover:bg-[#15337a] hover:text-white" : "border-2 border-dashed border-[#2f5fc4] bg-[#eaf0fc] text-[#15337a] hover:bg-[#dbe6fb]"}` : ""}`}
             disabled={drag !== null}
-            aria-label={`${m.name} ${dayLabel(date)}の勤務を${row ? "編集" : "追加"}`}
+            aria-label={`${m.name} ${dayLabel(date)}の${row?.isDraft ? "未公開の" : ""}勤務を${row ? "編集" : "追加"}`}
             data-testid={row ? "shift-edit" : "shift-add"}
             onClick={() => onEdit({ employeeId: m.employeeId, date, slot: row?.slot })}>
-            {row ? shiftHours(row) : <><Plus aria-hidden="true" />追加</>}
+            {row ? <>{shiftHours(row)}{row.isDraft && <span className="ml-1 text-xs font-semibold">未公開</span>}</> : <><Plus aria-hidden="true" />追加</>}
           </Button>)}
           {shifts.length > 0 && <Button type="button" variant="ghost" className="min-h-10 text-xs" disabled={drag !== null}
             onClick={() => onEdit({ employeeId: m.employeeId, date, addSlot: true })}>勤務枠を追加</Button>}

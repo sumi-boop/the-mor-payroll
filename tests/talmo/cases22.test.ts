@@ -126,7 +126,7 @@ describe("C04 公開後変更と履歴", () => {
     await rejects(shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "12:00", endTime: "20:00", reason: "あ".repeat(201) }), 400);
     const blank = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp1.id, date: "2026-12-07", startTime: "11:00", endTime: "19:00", reason: "   " });
     expect(blank.version).toBe(2);
-    const added = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-08", startTime: "10:00", endTime: "15:00" });
+    const added = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-08", startTime: "10:00", endTime: "15:00", draft: false });
     expect(added.version).toBe(3);
     expect((await shift.deleteAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-08" })).version).toBe(4);
     const blankLogs = await shift.listChangeLogs(db, w.mgr1, p.id);

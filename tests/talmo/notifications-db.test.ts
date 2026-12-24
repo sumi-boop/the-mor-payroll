@@ -68,7 +68,7 @@ describe("業務イベントからの通知(同一トランザクション・一
     expect(await admin.notification.count({ where: { type: "shift_changed" } })).toBe(0); // 未公開の編集は通知しない
     await shift.publishPeriod(db, w.mgr1, { periodId: p.id });
     expect(await admin.notification.count({ where: { type: "shift_published" } })).toBe(3); // emp1/2/4
-    const a = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-23", startTime: "10:00", endTime: "18:00", reason: "人員調整" });
+    const a = await shift.saveAssignment(db, w.mgr1, { periodId: p.id, employeeId: w.d.emp2.id, date: "2026-12-23", startTime: "10:00", endTime: "18:00", reason: "人員調整", draft: false });
     expect(a.version).toBeGreaterThan(1);
     const ch = await mine(w.d.users.uEmp2.id, "shift_changed");
     expect(ch).toHaveLength(1);

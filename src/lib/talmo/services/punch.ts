@@ -218,7 +218,7 @@ async function punchByQrImpl(db: Db, actor: Actor, input: { token: string; type:
   const shifts =
     type === "clock_in" || type === "clock_out"
       ? await db.shiftAssignment.findMany({
-          where: { employeeId, storeId: qr.s, date: { in: [workDate, addDays(workDate, 1)] }, period: { status: "published" } },
+          where: { employeeId, storeId: qr.s, date: { in: [workDate, addDays(workDate, 1)] }, period: { status: "published" }, isDraft: false },
           select: { date: true, startAt: true, endAt: true },
         })
       : [];

@@ -231,12 +231,14 @@ export const ROUTES: Record<string, Route> = {
       periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional(), position: z.string().trim().min(1).max(24).nullable().optional(),
       plannedBreakMinutes: z.number().int().min(0).max(1439).nullish(),
       plannedBreakStartTime: time.nullish(), slot: z.number().int().min(1).max(24).optional(), addSlot: z.boolean().optional(),
+      draft: z.boolean().optional(), expectedDraft: z.boolean().optional(),
     }),
     ({ db, actor }, input) => shift.saveAssignment(db, actor, input)
   ),
-  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional(), slot: z.number().int().min(1).max(24).optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
+  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional(), slot: z.number().int().min(1).max(24).optional(), expectedDraft: z.boolean().optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
   "POST manager/apply-fixed": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.applyFixedShifts(db, actor, input)),
   "POST manager/publish": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.publishPeriod(db, actor, input)),
+  "POST manager/confirm-drafts": route(["manager"], z.object({ periodId: id, expectedCount: z.number().int().min(1).max(5000).optional(), expectedRevision: z.string().regex(/^[0-9a-f]{32}$/).optional() }), ({ db, actor }, input) => shift.confirmDrafts(db, actor, input)),
   "GET manager/changes": route(["manager"], null, ({ db, actor, query }) => shift.listChangeLogs(db, actor, query.get("periodId") ?? "")),
   "GET manager/attendance": route(["manager"], null, (ctx) =>
     att.getAttendanceBoard(ctx.db, ctx.actor, { storeId: q(ctx, "storeId"), from: q(ctx, "from"), to: q(ctx, "to") })
