@@ -122,7 +122,7 @@ describe("実効Actor", () => {
     }
   });
   it("従業員役割・担当店舗なし・従業員IDはDBの紐付けだけ", async () => {
-    expect(await loadPersonalActor({} as never, "u1", { sessionVersion: 3, twoFactorVersion: 2 })).toEqual({ userId: "u1", role: "employee", companyId: "c1", employeeId: "e1", managedStoreIds: [] });
+    expect(await loadPersonalActor({} as never, "u1", { sessionVersion: 3, twoFactorVersion: 2 })).toEqual({ userId: "u1", role: "employee", companyId: "c1", employeeId: "e1", managedStoreIds: [], payrollAccess: false });
   });
   it("対象外は拒否(店長でない・紐付けなし・従業員が見つからない=別法人/退職)", async () => {
     for (const mutate of [() => { m.user = dbUser({ role: "payroll" }); }, () => { m.user = dbUser({ employeeId: null }); }, () => { m.employee = null; }, () => { m.user = dbUser({ isActive: false }); }]) {
@@ -148,7 +148,7 @@ describe("業務API(/api/talmo): 個人セッションは許可リストの本�
       expect((await call(method, path, method === "POST" ? {} : undefined)).status, path).toBe(200);
     }
     expect(m.dispatched).toHaveLength(5);
-    for (const d of m.dispatched) expect(d.actor).toEqual({ userId: "u1", role: "employee", companyId: "c1", employeeId: "e1", managedStoreIds: [] });
+    for (const d of m.dispatched) expect(d.actor).toEqual({ userId: "u1", role: "employee", companyId: "c1", employeeId: "e1", managedStoreIds: [], payrollAccess: false });
     expect(m.loadActorCalls).toBe(0);
   });
   it("許可リスト外(店長・給与・アカウント・本人情報・口座・給与明細・通知・修正申請・メソッド違い)は403で、サービスへ届かない", async () => {

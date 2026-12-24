@@ -54,5 +54,5 @@ export async function loadPersonalActor(
   // 検証済みセッションの版がDBの現在値と違えば失効(パスワード変更・役割変更・2FAの変更など)
   if (user.sessionVersion !== expected.sessionVersion || user.twoFactorVersion !== expected.twoFactorVersion) throw new HttpError(401, "認証が必要です");
   if (!(await isEligiblePersonalUser(db, user))) throw new HttpError(403, "この操作を行う権限がありません");
-  return { userId: user.id, role: "employee", companyId: user.companyId, employeeId: user.employeeId, managedStoreIds: [] };
+  return { userId: user.id, role: "employee", companyId: user.companyId, employeeId: user.employeeId, managedStoreIds: [], payrollAccess: false };
 }
