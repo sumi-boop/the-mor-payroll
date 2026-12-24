@@ -30,6 +30,8 @@ function isTwoFactorPath(pathname: string) {
 
 function isPublicPath(pathname: string) {
   return (
+    // 共有リンク用の固定の案内ページ(業務データなし)。このパスそのものだけを公開し、配下は公開しない
+    pathname === "/staff" ||
     PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/")) ||
     pathname.startsWith("/api/auth/login")
   );

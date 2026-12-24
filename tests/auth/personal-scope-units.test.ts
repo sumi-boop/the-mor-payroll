@@ -88,6 +88,17 @@ describe("個人の許可リスト", () => {
   });
 });
 
+describe("proxy: 共有リンク用の /staff", () => {
+  it("未ログインでもリダイレクトせず通る。公開はこのパスだけ", async () => {
+    const res = await proxy(new NextRequest("http://localhost/staff"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    for (const path of ["/staff/x", "/staffx", "/talmo/employee"]) {
+      expect((await proxy(new NextRequest(`http://localhost${path}`))).status, path).toBe(307);
+    }
+  });
+});
+
 describe("proxy: 個人セッションの粗い門", () => {
   const req = async (path: string, p: SessionPayload, method = "GET") =>
     proxy(new NextRequest(`http://localhost${path}`, { method, headers: { cookie: `${SESSION_COOKIE_NAME}=${await sign(p)}` } }));
