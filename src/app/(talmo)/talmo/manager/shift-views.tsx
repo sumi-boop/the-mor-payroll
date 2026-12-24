@@ -98,20 +98,21 @@ export function ShiftViews({
   }, [board.assignments]);
   const staffNames = useMemo(() => new Map(board.members.map((m) => [m.employeeId, m.name])), [board.members]);
   const inPeriod = (date: string) => date >= startDate && date <= endDate;
-  const clamp = (date: string) => (date < startDate ? startDate : date > endDate ? endDate : date);
 
   const total = board.days.filter((d) => d.shortage > 0).length;
-  const go = (n: number) => onDateChange(clamp(addDays(anchor, n)));
+  // 日付の移動は表の範囲に縛られない(範囲の外へ動くと、呼び出し側がその日を含むシフト表を読み込む)
+  const go = (n: number) => onDateChange(addDays(anchor, n));
   const goMonth = (n: number) => {
     const [y, m] = monthOf(anchor).split("-").map(Number);
     const next = new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 10);
-    onDateChange(clamp(next));
+    onDateChange(next);
   };
 
   const heading =
     view === "month" ? `${monthOf(anchor).replace("-", "年")}月` : view === "week" ? `${dayLabel(addDays(anchor, -weekdayNo(anchor)))}〜${dayLabel(addDays(anchor, 6 - weekdayNo(anchor)))}` : dayLabel(anchor);
-  const prevDisabled = view === "month" ? monthOf(anchor) <= monthOf(startDate) : view === "week" ? addDays(anchor, -weekdayNo(anchor)) <= startDate : anchor <= startDate;
-  const nextDisabled = view === "month" ? monthOf(anchor) >= monthOf(endDate) : view === "week" ? addDays(anchor, 6 - weekdayNo(anchor)) >= endDate : anchor >= endDate;
+  // 行き止まりは日付の上限・下限だけ
+  const prevDisabled = addDays(anchor, view === "month" ? -31 : view === "week" ? -7 : -1) < "2000-01-01";
+  const nextDisabled = addDays(anchor, view === "month" ? 31 : view === "week" ? 7 : 1) > "2099-12-31";
   const step = (n: number) => (view === "month" ? goMonth(n) : view === "week" ? go(7 * n) : go(n));
   function openDay(date: string) {
     onDateChange(date);
@@ -143,7 +144,7 @@ export function ShiftViews({
       </div>
       {dragNotice}
       {board.conflicts.length > 0 && <p className="text-sm text-warn-text">他店舗との勤務時間の重複 {new Set(board.conflicts.map((c) => c.shiftId)).size}件</p>}
-      {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">期間内の人員不足　{total}日</p>}
+      {board.staffingBasis !== "none" && total > 0 && <p className="text-sm text-warn-text" data-testid="shift-shortage-total">この表の人員不足　{total}日</p>}
 
       {view !== "day" && (
         <div className="hidden md:block">
@@ -207,11 +208,10 @@ function MonthGrid({ month, selected, byDate, inPeriod, basis, assignmentsByDate
           <button
             key={date}
             type="button"
-            disabled={!live}
             onClick={() => onPick(date)}
             data-date={date}
             data-shortage={short ? "1" : "0"}
-            aria-label={live ? `${dayLabel(date)} ${count}件${hasWish ? " 希望あり" : ""}${live.required > 0 ? ` ${countText(live, basis)} ${short ? `不足${live.shortage}人` : "充足"}` : ""}` : `${dayLabel(date)} 期間外`}
+            aria-label={live ? `${dayLabel(date)} ${count}件${hasWish ? " 希望あり" : ""}${live.required > 0 ? ` ${countText(live, basis)} ${short ? `不足${live.shortage}人` : "充足"}` : ""}` : `${dayLabel(date)} 別のシフト表(開く)`}
             aria-pressed={date === selected}
             className={`flex min-h-14 min-w-0 flex-col items-center gap-0.5 border-t border-talmo-divider px-0.5 py-1 text-xs ${live ? "hover:bg-talmo-paper" : "text-muted-foreground opacity-45"} ${date === selected ? "bg-talmo-leaf text-primary" : ""}`}
           >

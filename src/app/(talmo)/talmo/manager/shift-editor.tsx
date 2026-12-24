@@ -42,9 +42,11 @@ function shiftFields(board: BoardView, target: ShiftTarget) {
   };
 }
 
-export function ShiftEditor({ board, periodId, target, onClose, onSaved, holidays, onHolidaySaved }: {
+export function ShiftEditor({ board, periodId, storeId, target, onClose, onSaved, holidays, onHolidaySaved }: {
   board: BoardView;
+  /** 作成済みのシフト表の期間ID。空ならまだ作られていない(保存すると、店舗と日付から作られる) */
   periodId: string;
+  storeId: string;
   target: ShiftTarget;
   onClose: () => void;
   onSaved: (message: string) => Promise<void>;
@@ -127,7 +129,7 @@ export function ShiftEditor({ board, periodId, target, onClose, onSaved, holiday
       : published ? "変更を保存し、従業員に通知しました" : "下書きを保存しました";
     const path = deleting ? "manager/assignments/delete" : "manager/assignments";
     const body = {
-      periodId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined,
+      ...(periodId ? { periodId } : {}), storeId, employeeId, date, slot: f.slot, addSlot: f.addSlot, reason: reason.trim() || undefined,
       // 公開済みの期間で見ていた状態(下書きか公開中か)を送り、同時に確定・変更されていれば失敗させる
       ...(published && existing ? { expectedDraft: !!existing.isDraft } : {}),
       // 新しい枠・下書きの枠は、公開するときだけ draft:false を明示する(省略すると非公開のまま)

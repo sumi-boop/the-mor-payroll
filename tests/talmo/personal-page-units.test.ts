@@ -78,9 +78,9 @@ describe("希望提出: 1か月 / 半月 / 1週間の表示ブロック(日本�
     expect(items.map((i) => i.date)).toEqual(["2026-12-18", "2026-12-30"]); // 表示ブロックに依らず、期間内の編集すべて。期間外(1/20)は除く
   });
 
-  it("画面は従来のAPI(employee/periods・employee/preferences)と ?tab=prefs を使い、表示切替の部品を持つ", () => {
+  it("画面は日付ベースのAPI(employee/preference-calendar・employee/preferences)と ?tab=prefs を使い、表示切替の部品を持つ", () => {
     const src = read("src/app/(talmo)/talmo/employee/preference-panel.tsx");
-    expect(src).toContain('api<Period[]>("employee/periods")');
+    expect(src).toContain("employee/preference-calendar");
     expect(src).toContain('"employee/preferences"');
     for (const id of ["pref-view-switch", "pref-view-${m}", "pref-unsubmitted-total"]) expect(src, id).toContain(id);
     expect(read("src/app/(talmo)/talmo/employee/employee-app.tsx")).toContain('"prefs"');

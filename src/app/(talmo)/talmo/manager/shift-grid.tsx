@@ -77,10 +77,10 @@ export function ShiftGrid({ board, dates, byDate, inPeriod, selected, holidays, 
                         {short > 0 ? <span className="rounded-sm bg-[#c0392b] px-1 text-[10px] leading-4 font-bold text-white" aria-hidden="true">−{short}</span> : <span className="h-4" aria-hidden="true" />}
                       </button>
                     ) : (
-                      <span className="flex h-12 flex-col items-center justify-center text-muted-foreground opacity-50">
+                      <button type="button" data-grid-date={date} aria-label={`${dayLabel(date)}は別のシフト表です。開く`} onClick={() => onOpenDay(date)}
+                        className="flex h-12 w-full min-w-14 flex-col items-center justify-center text-muted-foreground opacity-60 hover:bg-talmo-leaf focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none focus-visible:ring-inset">
                         <span className="text-sm leading-none tabular-nums">{Number(date.slice(8, 10))}<span className="ml-0.5 text-[10px]">{WEEK_HEADS[wd]}</span></span>
-                        <span className="sr-only">{dayLabel(date)} 期間外</span>
-                      </span>
+                      </button>
                     )}
                   </th>
                 );
@@ -102,7 +102,7 @@ export function ShiftGrid({ board, dates, byDate, inPeriod, selected, holidays, 
                   const marked = live && !!holidays?.ready && holidays.isMarked(member.employeeId, date);
                   const wish = wishes.get(`${member.employeeId}|${date}`);
                   const base = `border-r border-b border-talmo-divider p-0.5 align-top ${!live ? "bg-talmo-paper/70" : wd === 0 || wd === 6 ? "bg-talmo-paper" : "bg-white"}`;
-                  if (!live && shifts.length === 0) return <td key={date} className={base}><span className="sr-only">{dayLabel(date)} 期間外</span></td>;
+                  if (!live && shifts.length === 0) return <td key={date} className={base}><span className="sr-only">{dayLabel(date)} 別のシフト表</span></td>;
                   return (
                     <td key={date} className={`h-11 ${base}`} data-grid-cell={`${member.employeeId}|${date}`}>
                       <div className="flex flex-col items-center gap-0.5">

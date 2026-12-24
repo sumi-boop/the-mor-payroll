@@ -133,14 +133,19 @@ describe("画面の契約(静的)", () => {
   const read = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf8");
   const panel = read("src/app/(talmo)/talmo/employee/preference-panel.tsx");
 
-  it("既存の入口と契約を保つ: pref-period・日付別の入力のラベル・「提出する」・API(employee/preferences と periodId/items)・?tab=prefs", () => {
-    expect(panel).toContain('id="pref-period"');
+  it("入口と契約: 勤務先(複数のときだけ選ぶ)・日付別の入力のラベル・「提出する」・API(employee/preferences は storeId/items)・?tab=prefs。期間・締切の入力欄は無い", () => {
+    expect(panel).toContain('id="pref-store"');
     expect(panel).toContain("の希望`");
     expect(panel).toContain("の開始時刻`");
     expect(panel).toContain("の終了時刻`");
     expect(panel).toContain('"提出する"');
     expect(panel).toContain('"employee/preferences"');
-    expect(panel).toContain("{ periodId: periodKey, items }");
+    expect(panel).toContain("{ storeId: sid, items: sending }");
+    expect(panel).toContain("employee/preference-calendar");
+    // 期間の選択・締切・旧APIの読み込みは使わない
+    expect(panel).not.toContain('id="pref-period"');
+    expect(panel).not.toContain("employee/periods");
+    expect(panel).not.toMatch(/submitDeadline|提出締切|isDeadlinePassed|締切を過ぎ/);
     expect(read("src/app/(talmo)/talmo/employee/employee-app.tsx")).toContain('import { PreferencePanel } from "./preference-panel"');
     expect(read("src/lib/notify/messages.ts")).toContain("/talmo/employee?tab=prefs");
   });

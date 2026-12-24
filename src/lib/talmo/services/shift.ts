@@ -33,6 +33,9 @@ import { type DesignatedDays, loadDesignatedDays } from "./legalHoliday";
 import { effectiveShiftTimeStep, isOnShiftTimeGrid, offGridShiftBoundary, readShiftTimeStep } from "../shiftTimeStep";
 import { createHash } from "node:crypto";
 import { lockShiftPeriod, lockShiftPreferenceRules } from "../shiftDb";
+import {
+  MAX_PREFERENCE_BATCH, MAX_PREFERENCE_READ_DAYS, bucketRange, isShiftDate, monthEnd, monthStart, pickPeriod, periodsContaining,
+} from "../shiftBuckets";
 import { preferenceHoursError, preferenceHoursFromStore, type PreferenceHours } from "../preference-hours";
 import { notify, userIdsOfEmployees, userIdsOfStoreMembers } from "../notify";
 import * as msg from "@/lib/notify/messages";
@@ -58,6 +61,80 @@ async function managerPeriod(db: Db, actor: Actor, periodId: string, write = fal
   return { ...period, ...current };
 }
 
+/** 日付から期間を引くための指定。periodId があれば従来どおりその期間、なければ「店舗+日付」で決める */
+export type PeriodTarget = { periodId?: string; storeId?: string; date?: string };
+
+type PeriodRow = { id: string; storeId: string; startDate: string; endDate: string; status: string; publishedVersion: number; shiftTimeStepMinutes?: number | null };
+const PERIOD_SELECT = { id: true, storeId: true, startDate: true, endDate: true, status: true, publishedVersion: true } as const;
+
+/** 店舗ごとの期間の新規作成を直列化する鍵(自動の月区切りの作成と、従来の期間作成の両方が使う) */
+const periodCreateKey = (companyId: string, storeId: string) => `shift-period-create:${companyId}:${storeId}`;
+
+/** 日付を含む暦月に重なる、店舗の期間(新しい期間を作る範囲の計算と、日付から期間を引くのに使う) */
+function periodsAroundMonth(db: Db, companyId: string, storeId: string, date: string): Promise<PeriodRow[]> {
+  return db.shiftPeriod.findMany({
+    where: { companyId, storeId, startDate: { lte: monthEnd(date) }, endDate: { gte: monthStart(date) } },
+    select: PERIOD_SELECT, orderBy: [{ startDate: "asc" }, { id: "asc" }],
+  });
+}
+
+/**
+ * 店舗の日付ごとに、使う期間を決める。含む期間があればそれ(重なる旧データは、その人の希望が既にある期間 → 開始日が新しい期間の順)。
+ * create=false なら、無い日は null のまま(読み取りでは行を作らない)。
+ * create=true なら、無い日だけ、店舗の鍵のもとで暦月を既存の期間と重ならない範囲に切り詰めて作る
+ * (鍵を取ってから読み直すので、同時に同じ月へ書き込む別の処理が作った期間を再利用する)。呼び出し側のトランザクション内で使うこと。
+ */
+async function resolveDatePeriods(
+  db: Db, actor: Actor, storeId: string, dates: string[], opts: { create: boolean; employeeId?: string },
+): Promise<Map<string, PeriodRow | null>> {
+  const months = [...new Set(dates.map((d) => d.slice(0, 7)))].sort();
+  const byMonth = new Map<string, PeriodRow[]>();
+  const load = async () => {
+    for (const m of months) byMonth.set(m, await periodsAroundMonth(db, actor.companyId, storeId, `${m}-01`));
+  };
+  await load();
+  const lacking = () => dates.filter((d) => periodsContaining(byMonth.get(d.slice(0, 7)) ?? [], d).length === 0);
+  if (opts.create && lacking().length > 0) {
+    await serializeOn(db, periodCreateKey(actor.companyId, storeId));
+    await load();
+    for (const date of [...new Set(lacking())].sort()) {
+      const list = byMonth.get(date.slice(0, 7)) ?? [];
+      if (periodsContaining(list, date).length) continue; // 同じ範囲で先に作った日
+      const range = bucketRange(date, list);
+      const created = await db.shiftPeriod.create({ data: { companyId: actor.companyId, storeId, ...range }, select: PERIOD_SELECT });
+      await auditLog(db, actor, "shift_period_auto", "ShiftPeriod", created.id, `${range.startDate}..${range.endDate}`);
+      // 作った期間は、隣の月の計算にも使う(月をまたぐ旧データがある場合)
+      for (const m of months) if (created.startDate.slice(0, 7) <= m && m <= created.endDate.slice(0, 7)) byMonth.get(m)?.push(created);
+    }
+  }
+  // 旧データで期間が重なる日: その人の希望が既にある期間を優先する(同じ日の希望が2つに分かれないように)
+  const prefer = new Map<string, Set<string>>();
+  const overlapped = dates.filter((d) => periodsContaining(byMonth.get(d.slice(0, 7)) ?? [], d).length > 1);
+  if (opts.employeeId && overlapped.length) {
+    const ids = [...new Set(overlapped.flatMap((d) => periodsContaining(byMonth.get(d.slice(0, 7)) ?? [], d).map((p) => p.id)))];
+    const rows = await db.shiftPreference.findMany({
+      where: { companyId: actor.companyId, employeeId: opts.employeeId, periodId: { in: ids }, date: { in: overlapped } },
+      select: { periodId: true, date: true },
+    });
+    for (const r of rows) {
+      const set = prefer.get(r.date) ?? new Set<string>();
+      set.add(r.periodId);
+      prefer.set(r.date, set);
+    }
+  }
+  return new Map(dates.map((d) => [d, pickPeriod(byMonth.get(d.slice(0, 7)) ?? [], d, prefer.get(d)) ?? null]));
+}
+
+/** 店長: 期間の指定(periodId または 店舗+日付)から、担当店舗の期間を引く。write なら行ロックつき。create なら日付に期間が無いとき作る */
+async function targetPeriod(db: Db, actor: Actor, target: PeriodTarget, write: boolean, create = true) {
+  if (target.periodId) return managerPeriod(db, actor, target.periodId, write);
+  if (!target.storeId || !target.date || !isShiftDate(target.date)) throw new HttpError(400, "店舗と日付を指定してください");
+  assertStoreManager(actor, target.storeId);
+  const found = (await resolveDatePeriods(db, actor, target.storeId, [target.date], { create: write && create })).get(target.date);
+  if (!found) throw new HttpError(404, "シフトが見つかりません");
+  return managerPeriod(db, actor, found.id, write);
+}
+
 /** 画面・APIの締切は JST の "YYYY-MM-DDTHH:mm"。DBにはUTCの時刻で保持する */
 function parseDeadline(local: string | null | undefined): Date | null {
   if (local === null || local === undefined || local === "") return null;
@@ -80,6 +157,8 @@ async function createPeriodImpl(
   if (daysBetween(input.startDate, input.endDate) + 1 > MAX_PERIOD_DAYS) {
     throw new HttpError(400, `対象期間は${MAX_PERIOD_DAYS}日以内にしてください`);
   }
+  // 日付から自動で作る期間と同じ鍵で直列化する(同時に同じ開始日の期間を作ろうとしても、片方が先に作った期間を返す)
+  await serializeOn(db, periodCreateKey(actor.companyId, input.storeId));
   const existing = await db.shiftPeriod.findUnique({
     where: { storeId_startDate: { storeId: input.storeId, startDate: input.startDate } },
   });
@@ -161,6 +240,10 @@ async function syncPreferenceDraft(
   const where = { periodId_employeeId_date_slot: key };
   const previous = await db.shiftAssignment.findUnique({ where });
   if (previous && (!previous.fromPreference || (published && !previous.isDraft))) return false;
+  // 旧データで期間が重なる日: 同じ人・同じ日の勤務が別の期間に既にあるなら、2つ目の自動下書きは作らない
+  if (!previous && await db.shiftAssignment.findFirst({
+    where: { companyId: actor.companyId, storeId: period.storeId, employeeId, date, periodId: { not: period.id } }, select: { id: true },
+  })) return false;
   // 公開後は、店舗の刻みに合わない希望を非公開の自動下書きにしない(希望は提出内容に残る)。公開前の反映は従来どおり
   const step = published ? readShiftTimeStep(period.shiftTimeStepMinutes) : null;
   const onGrid = step === null || (!!startTime && !!endTime && isOnShiftTimeGrid(startTime, step) && isOnShiftTimeGrid(endTime, step));
@@ -201,25 +284,12 @@ async function syncPreferenceDraft(
   return !!current;
 }
 
-/** 希望勤務・休み希望の提出(同じ日の再提出は上書き。1日1件) */
-async function submitPreferencesImpl(
-  db: Db,
-  actor: Actor,
-  input: { periodId: string; items: PreferenceInput[] }
-) {
-  const employeeId = requireEmployeeId(actor);
-  const period = await loadPeriod(db, actor, input.periodId);
-  // 自分が所属・応援する店舗の期間だけ(他店舗は存在も伏せて404)
-  const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
-  if (!storeIds.includes(period.storeId)) throw new HttpError(404, "シフト期間が見つかりません");
-  if (input.items.length === 0 || input.items.length > MAX_PERIOD_DAYS) {
-    throw new HttpError(400, "提出内容が正しくありません");
-  }
+/** 希望の入力検査(日付・種類・時刻)。範囲は呼び出し側が決める */
+function validatePreferenceItems(items: PreferenceInput[], bounds: { start: string; end: string } | null) {
   const seen = new Set<string>();
-  for (const it of input.items) {
-    if (!isValidDate(it.date) || it.date < period.startDate || it.date > period.endDate) {
-      throw new HttpError(400, "期間外の日付があります");
-    }
+  for (const it of items) {
+    if (!isShiftDate(it.date)) throw new HttpError(400, "日付が正しくありません");
+    if (bounds && (it.date < bounds.start || it.date > bounds.end)) throw new HttpError(400, "期間外の日付があります");
     if (seen.has(it.date)) throw new HttpError(400, "同じ日付が重複しています");
     seen.add(it.date);
     if (it.kind === "work" || it.kind === "standby") {
@@ -230,50 +300,140 @@ async function submitPreferencesImpl(
       throw new HttpError(400, "希望の種類が正しくありません");
     }
   }
-  // 公開や営業時間の変更と同時でも、書き込みは現在の店舗ルールで判定する。
-  const current = await lockShiftPreferenceRules(db, actor.companyId, period.id);
-  if (!current) throw new HttpError(404, "シフト期間が見つかりません");
-  const hours = preferenceHoursFromStore(current);
-  for (const it of input.items) {
-    if (it.kind === "off") continue;
-    const error = preferenceHoursError(hours, it.startTime!, it.endTime!);
-    if (error) throw new HttpError(400, error);
-  }
+}
 
-  await atomic(db, async (t) => {
-    // 下書きへ自動反映する勤務希望があるときだけ、法定休日の指定と同時にならないよう確認する(期間のロックの後)
-    const dates = input.items.filter((it) => it.kind === "work").map((it) => it.date).sort();
-    const designated = dates.length ? await loadDesignatedDays(t, actor.companyId, { from: dates[0], to: dates[dates.length - 1] }, [employeeId]) : null;
+/**
+ * 希望勤務・休み希望の提出(同じ日の再提出は上書き。1日1件)。
+ * 日付ベース(storeId): 店舗と日付だけで提出できる。日付を含む期間が無ければ、その場で暦月の期間を内部に作る(公開・通知はしない)。
+ *   複数の月にまたがる提出も、1回の提出としてすべて保存されるか、すべて保存されないかのどちらか。
+ * 従来(periodId): その期間の範囲内の日付だけ。
+ */
+async function submitPreferencesImpl(
+  db: Db,
+  actor: Actor,
+  input: { periodId?: string; storeId?: string; items: PreferenceInput[] }
+) {
+  const employeeId = requireEmployeeId(actor);
+  // 自分が所属・応援する店舗だけ(他店舗は存在も伏せて404)
+  const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
+  let legacy: Awaited<ReturnType<typeof loadPeriod>> | null = null;
+  let storeId: string;
+  if (input.periodId) {
+    legacy = await loadPeriod(db, actor, input.periodId);
+    if (!storeIds.includes(legacy.storeId)) throw new HttpError(404, "シフト期間が見つかりません");
+    storeId = legacy.storeId;
+  } else {
+    if (!input.storeId || !storeIds.includes(input.storeId)) throw new HttpError(404, "店舗が見つかりません");
+    storeId = input.storeId;
+  }
+  if (input.items.length === 0 || input.items.length > (legacy ? MAX_PERIOD_DAYS : MAX_PREFERENCE_BATCH)) {
+    throw new HttpError(400, "提出内容が正しくありません");
+  }
+  validatePreferenceItems(input.items, legacy ? { start: legacy.startDate, end: legacy.endDate } : null);
+
+  const saved = await atomic(db, async (t) => {
+    // 日付ごとの期間(無ければここで作る。この処理が失敗すれば、作った期間も取り消される)
+    const periodOf = legacy
+      ? new Map(input.items.map((it) => [it.date, legacy as PeriodRow]))
+      : await resolveDatePeriods(t, actor, storeId, input.items.map((it) => it.date), { create: true, employeeId });
+    const groups = new Map<string, { period: PeriodRow; items: PreferenceInput[] }>();
     for (const it of input.items) {
-      const previous = it.kind === "standby" ? await t.shiftPreference.findUnique({
-        where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
-        select: { kind: true, startTime: true, endTime: true },
-      }) : null;
-      const preference = await t.shiftPreference.upsert({
-        where: { periodId_employeeId_date: { periodId: period.id, employeeId, date: it.date } },
-        create: {
-          companyId: actor.companyId,
-          periodId: period.id,
-          employeeId,
-          date: it.date,
-          kind: it.kind,
-          startTime: it.kind !== "off" ? it.startTime : null,
-          endTime: it.kind !== "off" ? it.endTime : null,
-          note: it.note?.slice(0, 100) ?? null,
-        },
-        update: {
-          kind: it.kind,
-          startTime: it.kind !== "off" ? it.startTime : null,
-          endTime: it.kind !== "off" ? it.endTime : null,
-          note: it.note?.slice(0, 100) ?? null,
-        },
-      });
-      if (previous?.kind === "standby" && previous.startTime === it.startTime && previous.endTime === it.endTime) continue;
-      await syncPreferenceDraft(t, actor, { ...period, status: current.status, publishedVersion: current.publishedVersion, shiftTimeStepMinutes: current.shiftTimeStepMinutes }, preference, designated);
+      const period = periodOf.get(it.date);
+      if (!period) throw new HttpError(404, "シフト期間が見つかりません");
+      const group = groups.get(period.id) ?? { period, items: [] };
+      group.items.push(it);
+      groups.set(period.id, group);
     }
+    const result: { periodId: string; count: number }[] = [];
+    // 期間のロックは先にすべて ID 順に取る(複数の提出が同じ期間の組を逆順に待ち合わない)。
+    // 給与入力のロック(法定休日の読み取り)は、すべての期間ロックの後に1回だけ取る。公開や営業時間の変更と同時でも、現在の店舗ルールで判定する
+    const periodIds = [...groups.keys()].sort();
+    const locked = new Map<string, NonNullable<Awaited<ReturnType<typeof lockShiftPreferenceRules>>>>();
+    for (const periodId of periodIds) {
+      const current = await lockShiftPreferenceRules(t, actor.companyId, periodId);
+      if (!current) throw new HttpError(404, "シフト期間が見つかりません");
+      locked.set(periodId, current);
+      const hours = preferenceHoursFromStore(current);
+      for (const it of groups.get(periodId)!.items) {
+        if (it.kind === "off") continue;
+        const error = preferenceHoursError(hours, it.startTime!, it.endTime!);
+        if (error) throw new HttpError(400, error);
+      }
+    }
+    // 下書きへ自動反映する勤務希望があるときだけ、法定休日の指定と同時にならないよう確認する(期間のロックの後・1回だけ)
+    const workDates = input.items.filter((it) => it.kind === "work").map((it) => it.date).sort();
+    const designated = workDates.length ? await loadDesignatedDays(t, actor.companyId, { from: workDates[0], to: workDates[workDates.length - 1] }, [employeeId]) : null;
+    for (const periodId of periodIds) {
+      const { period, items } = groups.get(periodId)!;
+      const current = locked.get(periodId)!;
+      for (const it of items) {
+        const previous = it.kind === "standby" ? await t.shiftPreference.findUnique({
+          where: { periodId_employeeId_date: { periodId, employeeId, date: it.date } },
+          select: { kind: true, startTime: true, endTime: true },
+        }) : null;
+        const preference = await t.shiftPreference.upsert({
+          where: { periodId_employeeId_date: { periodId, employeeId, date: it.date } },
+          create: {
+            companyId: actor.companyId,
+            periodId,
+            employeeId,
+            date: it.date,
+            kind: it.kind,
+            startTime: it.kind !== "off" ? it.startTime : null,
+            endTime: it.kind !== "off" ? it.endTime : null,
+            note: it.note?.slice(0, 100) ?? null,
+          },
+          update: {
+            kind: it.kind,
+            startTime: it.kind !== "off" ? it.startTime : null,
+            endTime: it.kind !== "off" ? it.endTime : null,
+            note: it.note?.slice(0, 100) ?? null,
+          },
+        });
+        if (previous?.kind === "standby" && previous.startTime === it.startTime && previous.endTime === it.endTime) continue;
+        await syncPreferenceDraft(t, actor, { ...period, status: current.status, publishedVersion: current.publishedVersion, shiftTimeStepMinutes: current.shiftTimeStepMinutes }, preference, designated);
+      }
+      result.push({ periodId, count: items.length });
+    }
+    return result;
   });
-  await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", period.id, `count=${input.items.length}`);
+  for (const { periodId, count } of saved) await auditLog(db, actor, "shift_preference_submit", "ShiftPeriod", periodId, `count=${count}`);
   return { saved: input.items.length };
+}
+
+/**
+ * 従業員: 日付範囲の希望と、勤務先の設定(提出画面用)。期間の作成・選択は不要で、読み取りでは何も作らない。
+ * periods は範囲にかかる既存の期間(公開済みかどうかの案内用)。希望が複数の期間に重複する旧データは、開始日が新しい期間を採用する。
+ */
+async function getMyPreferenceCalendarImpl(db: Db, actor: Actor, input: { from: string; to: string }) {
+  const employeeId = requireEmployeeId(actor);
+  if (!isShiftDate(input.from) || !isShiftDate(input.to) || input.from > input.to) throw new HttpError(400, "対象期間が正しくありません");
+  if (daysBetween(input.from, input.to) + 1 > MAX_PREFERENCE_READ_DAYS) throw new HttpError(400, `対象期間は${MAX_PREFERENCE_READ_DAYS}日以内にしてください`);
+  const storeIds = await employeeStoreIds(db, employeeId, actor.companyId);
+  const stores = await db.store.findMany({
+    where: { companyId: actor.companyId, id: { in: storeIds } }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 50,
+    select: { id: true, name: true, preferenceHoursMode: true, preferenceHoursOpen: true, preferenceHoursClose: true, shiftPatterns: true },
+  });
+  const periods = await db.shiftPeriod.findMany({
+    where: { companyId: actor.companyId, storeId: { in: stores.map((s) => s.id) }, startDate: { lte: input.to }, endDate: { gte: input.from } },
+    select: PERIOD_SELECT, orderBy: [{ startDate: "asc" }, { id: "asc" }],
+  });
+  const prefs = periods.length === 0 ? [] : await db.shiftPreference.findMany({
+    where: { companyId: actor.companyId, employeeId, periodId: { in: periods.map((p) => p.id) }, date: { gte: input.from, lte: input.to } },
+    orderBy: [{ date: "asc" }, { id: "asc" }],
+  });
+  const periodById = new Map(periods.map((p) => [p.id, p]));
+  const chosen = new Map<string, (typeof prefs)[number]>();
+  for (const pref of prefs) {
+    const key = `${periodById.get(pref.periodId)!.storeId}|${pref.date}`;
+    const held = chosen.get(key);
+    if (!held || periodById.get(held.periodId)!.startDate < periodById.get(pref.periodId)!.startDate) chosen.set(key, pref);
+  }
+  return {
+    stores: stores.map((s) => ({ id: s.id, name: s.name, preferenceHours: preferenceHoursFromStore(s), patterns: readShiftPatterns(s.shiftPatterns) })),
+    periods: periods.map((p) => ({ storeId: p.storeId, startDate: p.startDate, endDate: p.endDate, status: p.status })),
+    preferences: [...chosen.values()].map((x) => ({ storeId: periodById.get(x.periodId)!.storeId, date: x.date, kind: x.kind, startTime: x.startTime, endTime: x.endTime, note: x.note })),
+  };
 }
 
 /** 本人の所属・応援先の公開シフト。同一法人の勤務だけを照会する。 */
@@ -371,17 +531,48 @@ async function assertNoPublishedStoreConflict(db: Db, actor: Actor, storeId: str
   }
 }
 
-/** 店長: 希望・割当・固定勤務・必要人数を1画面分まとめて返す */
+/** 店長: 希望・割当・固定勤務・必要人数を1画面分まとめて返す(従来: 期間ID指定) */
 async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
-  const period = await managerPeriod(db, actor, periodId);
+  return buildBoard(db, actor, await managerPeriod(db, actor, periodId));
+}
+
+/**
+ * 店長: 店舗と日付からシフト表を開く。その日を含む期間があればその期間、無ければ「作成される範囲」の空のシフト表を返す
+ * (読み取りでは期間を作らない。period.id が空なら未作成。最初の保存・公開で作られる)。
+ */
+async function getStoreBoardForDateImpl(db: Db, actor: Actor, input: { storeId: string; date: string; periodId?: string }) {
+  assertStoreManager(actor, input.storeId);
+  if (!isShiftDate(input.date)) throw new HttpError(400, "日付が正しくありません");
+  const found = (await resolveDatePeriods(db, actor, input.storeId, [input.date], { create: false })).get(input.date);
+  if (found) {
+    // 旧データで期間が重なる日: 既定は開始日が新しい期間。periodId を指定すると、その日を含む別の期間(元の期間)を開ける
+    const around = await periodsAroundMonth(db, actor.companyId, input.storeId, input.date);
+    const overlapping = periodsContaining(around, input.date);
+    const chosen = input.periodId ? overlapping.find((p) => p.id === input.periodId) : undefined;
+    if (input.periodId && !chosen) throw new HttpError(404, "シフトが見つかりません");
+    const board = await buildBoard(db, actor, await managerPeriod(db, actor, (chosen ?? found).id));
+    return { ...board, overlapping: overlapping.length > 1 ? overlapping.map((p) => ({ id: p.id, startDate: p.startDate, endDate: p.endDate })) : [] };
+  }
+  const store = await tenantDb(db, actor).stores.get(input.storeId);
+  if (!store) throw new HttpError(403, "この店舗の操作を行う権限がありません");
+  const range = bucketRange(input.date, await periodsAroundMonth(db, actor.companyId, input.storeId, input.date));
+  return buildBoard(db, actor, { id: "", storeId: input.storeId, ...range, status: "draft", publishedVersion: 0, store });
+}
+
+async function buildBoard(
+  db: Db, actor: Actor,
+  period: { id: string; storeId: string; startDate: string; endDate: string; status: string; publishedVersion: number; store: NonNullable<Awaited<ReturnType<ReturnType<typeof tenantDb>["stores"]["get"]>>> },
+) {
+  const periodId = period.id;
   const members = await db.employeeStore.findMany({
     where: { storeId: period.storeId },
     include: { employee: { select: { id: true, name: true } } },
   });
   const memberIds = members.map((m) => m.employeeId);
   // 1つのトランザクション(=1接続)の中なので、問い合わせは直列に実行する(並列だとpgが非推奨警告を出し、pg 9で失敗する)
-  const prefs = await db.shiftPreference.findMany({ where: { periodId, companyId: actor.companyId } });
-  const assignments = await db.shiftAssignment.findMany({ where: { periodId, companyId: actor.companyId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] });
+  // 未作成の期間(periodId が空)には、希望も勤務もまだ無い
+  const prefs = periodId ? await db.shiftPreference.findMany({ where: { periodId, companyId: actor.companyId } }) : [];
+  const assignments = periodId ? await db.shiftAssignment.findMany({ where: { periodId, companyId: actor.companyId }, orderBy: [{ date: "asc" }, { startAt: "asc" }] }) : [];
   const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId, employeeId: { in: memberIds } } });
   const staffingRows = await tenantDb(db, actor).staffingRequirements.listByStore(period.storeId);
   const slots: StaffingSlot[] = staffingRows.map((r) => ({ weekday: r.weekday, startTime: r.startTime, endTime: r.endTime, headcount: r.headcount }));
@@ -401,6 +592,7 @@ async function getStoreBoardImpl(db: Db, actor: Actor, periodId: string) {
   const conflicts = await overlappingOtherStoreShifts(db, actor, period.storeId, assignments);
   return {
     period: { id: period.id, storeId: period.storeId, storeName: period.store.name, startDate: period.startDate, endDate: period.endDate, status: period.status, publishedVersion: period.publishedVersion },
+    created: !!period.id,
     patterns: readShiftPatterns(period.store.shiftPatterns),
     shiftTimeStepMinutes: effectiveShiftTimeStep(period.store.shiftTimeStepMinutes),
     positions: positions.map((p) => p.name),
@@ -534,13 +726,15 @@ function normalizeReason(raw: string | undefined): string | null {
 async function saveAssignmentImpl(
   db: Db,
   actor: Actor,
-  input: { periodId: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string; position?: string | null; slot?: number; addSlot?: boolean; draft?: boolean; expectedDraft?: boolean } & Partial<PlannedBreak>
+  input: { periodId?: string; storeId?: string; employeeId: string; date: string; startTime: string; endTime: string; reason?: string; position?: string | null; slot?: number; addSlot?: boolean; draft?: boolean; expectedDraft?: boolean } & Partial<PlannedBreak>
 ) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
-  if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
+  if (!isValidDate(input.date)) throw new HttpError(400, "期間外の日付です");
+  if (!isValidTime(input.startTime) || !isValidTime(input.endTime)) throw new HttpError(400, "時刻が正しくありません");
+  // periodId を送る従来の呼び出しはその期間の範囲内だけ。店舗+日付なら、その日を含む期間(無ければ作る)に保存する
+  const period = await targetPeriod(db, actor, { periodId: input.periodId, storeId: input.storeId, date: input.date }, true);
+  if (input.date < period.startDate || input.date > period.endDate) {
     throw new HttpError(400, "期間外の日付です");
   }
-  if (!isValidTime(input.startTime) || !isValidTime(input.endTime)) throw new HttpError(400, "時刻が正しくありません");
   await assertEmployeeInStore(db, actor.companyId, input.employeeId, period.storeId);
   const published = period.status === "published";
   const reason = normalizeReason(input.reason);
@@ -626,8 +820,8 @@ async function saveAssignmentImpl(
   });
 }
 
-async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: string; employeeId: string; date: string; reason?: string; slot?: number; expectedDraft?: boolean }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId?: string; storeId?: string; employeeId: string; date: string; reason?: string; slot?: number; expectedDraft?: boolean }) {
+  const period = await targetPeriod(db, actor, { periodId: input.periodId, storeId: input.storeId, date: input.date }, true, false);
   const published = period.status === "published";
   const reason = normalizeReason(input.reason);
   return atomic(db, async (t) => {
@@ -670,8 +864,8 @@ async function deleteAssignmentImpl(db: Db, actor: Actor, input: { periodId: str
 }
 
 /** 固定勤務をシフト案に反映(休み希望の日・既にシフトがある日は飛ばす) */
-async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: string }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function applyFixedShiftsImpl(db: Db, actor: Actor, input: PeriodTarget) {
+  const period = await targetPeriod(db, actor, input, true);
   if (period.status === "published") throw new HttpError(409, "公開済みのため一括反映できません");
   const fixed = await db.fixedShift.findMany({ where: { storeId: period.storeId, companyId: actor.companyId } });
   const prefs = await db.shiftPreference.findMany({ where: { periodId: period.id, companyId: actor.companyId, OR: [{ kind: { in: ["off", "standby"] } }, { draftSuppressed: true }] } });
@@ -699,8 +893,13 @@ async function applyFixedShiftsImpl(db: Db, actor: Actor, input: { periodId: str
   return { created };
 }
 
-async function reflectExistingPreferencesImpl(db: Db, actor: Actor, input: { periodId: string }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function reflectExistingPreferencesImpl(db: Db, actor: Actor, input: PeriodTarget) {
+  // 期間がまだ無い日には、反映する希望も無い(作らずに0件で返す)
+  if (!input.periodId && input.storeId && input.date && isShiftDate(input.date)) {
+    assertStoreManager(actor, input.storeId);
+    if (!(await resolveDatePeriods(db, actor, input.storeId, [input.date], { create: false })).get(input.date)) return { saved: 0 };
+  }
+  const period = await targetPeriod(db, actor, input, true, false);
   if (period.status === "published") throw new HttpError(409, "公開済みのため希望を一括反映できません");
   const prefs = await db.shiftPreference.findMany({
     where: { periodId: period.id, companyId: actor.companyId, kind: "work", draftSuppressed: false },
@@ -717,9 +916,9 @@ async function reflectExistingPreferencesImpl(db: Db, actor: Actor, input: { per
   return { saved };
 }
 
-async function fillStaffingGapsImpl(db: Db, actor: Actor, input: { periodId: string; date: string }) {
+async function fillStaffingGapsImpl(db: Db, actor: Actor, input: PeriodTarget & { date: string }) {
   const { date } = input;
-  const period = await managerPeriod(db, actor, input.periodId, true);
+  const period = await targetPeriod(db, actor, input, true);
   if (period.status === "published") throw new HttpError(409, "公開済みのため不足枠を割り当てられません");
   if (!isValidDate(date) || date < period.startDate || date > period.endDate) throw new HttpError(400, "期間外の日付です");
   const midnight = parseJst(date, "00:00").getTime();
@@ -800,8 +999,8 @@ async function fillStaffingGapsImpl(db: Db, actor: Actor, input: { periodId: str
   return { created: added.length, remaining: day().gaps };
 }
 
-async function copyPreviousWeekImpl(db: Db, actor: Actor, input: { periodId: string; date: string }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function copyPreviousWeekImpl(db: Db, actor: Actor, input: PeriodTarget & { date: string }) {
+  const period = await targetPeriod(db, actor, input, true);
   if (period.status === "published") throw new HttpError(409, "公開済みのため前週のシフトをコピーできません");
   if (!isValidDate(input.date) || input.date < period.startDate || input.date > period.endDate) {
     throw new HttpError(400, "期間外の日付です");
@@ -855,8 +1054,12 @@ async function copyPreviousWeekImpl(db: Db, actor: Actor, input: { periodId: str
  * 期間の公開・再公開。公開するのは確定した勤務だけで、未公開の下書き(isDraft)は含めない
  * (下書きを公開するのは confirmDrafts の明示的な確定だけ)。最初の公開では、期間の状態が公開前なので全勤務が対象。
  */
-async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function publishPeriodImpl(db: Db, actor: Actor, input: PeriodTarget) {
+  // まだ作られていない空のシフト表(日付だけの指定で期間が無い)は公開しない。公開のために期間を作ることもしない
+  if (!input.periodId && !(await targetPeriod(db, actor, input, false, false).then(() => true, (e) => (e instanceof HttpError && e.status === 404 ? false : Promise.reject(e))))) {
+    throw new HttpError(400, "公開するシフトがありません。先にシフトを入力してください");
+  }
+  const period = await targetPeriod(db, actor, input, true);
   let pendingDrafts = 0;
   const version = await atomic(db, async (t) => {
     const assignments = await t.shiftAssignment.findMany({
@@ -886,8 +1089,11 @@ async function publishPeriodImpl(db: Db, actor: Actor, input: { periodId: string
  * expectedCount を送ると、画面で確認した件数と今の件数が違うときは409(確認後に下書きが増減した場合に、見ていないものを公開しない)。
  * 確定は公開中の勤務との重複を確認し、新しい公開版・履歴・対象の従業員への通知を残す。
  */
-async function confirmDraftsImpl(db: Db, actor: Actor, input: { periodId: string; expectedCount?: number; expectedRevision?: string }) {
-  const period = await managerPeriod(db, actor, input.periodId, true);
+async function confirmDraftsImpl(db: Db, actor: Actor, input: PeriodTarget & { expectedCount?: number; expectedRevision?: string }) {
+  const period = await targetPeriod(db, actor, input, true, false).catch((e) => {
+    if (e instanceof HttpError && e.status === 404) throw new HttpError(409, "確定する下書きがありません。画面を読み直してください");
+    throw e;
+  });
   if (period.status !== "published") throw new HttpError(409, "公開前の期間は「公開」で全体を公開してください");
   const result = await atomic(db, async (t) => {
     const drafts = await t.shiftAssignment.findMany({
@@ -1080,8 +1286,17 @@ async function setSubmitDeadlineImpl(db: Db, actor: Actor, input: { periodId: st
   return { periodId: period.id, submitDeadline: input.submitDeadline || null };
 }
 
-async function listChangeLogsImpl(db: Db, actor: Actor, periodId: string) {
-  await managerPeriod(db, actor, periodId);
+async function listChangeLogsImpl(db: Db, actor: Actor, target: string | { storeId: string; date: string }) {
+  let periodId: string;
+  if (typeof target === "string") {
+    periodId = (await managerPeriod(db, actor, target)).id;
+  } else {
+    assertStoreManager(actor, target.storeId);
+    if (!isShiftDate(target.date)) throw new HttpError(400, "日付が正しくありません");
+    const found = (await resolveDatePeriods(db, actor, target.storeId, [target.date], { create: false })).get(target.date);
+    if (!found) return [];
+    periodId = (await managerPeriod(db, actor, found.id)).id;
+  }
   const logs = await db.shiftChangeLog.findMany({ where: { periodId }, orderBy: { createdAt: "asc" } });
   const emp = await tenantDb(db, actor).employees.names(logs.map((l) => l.employeeId).filter((x): x is string => !!x));
   const names = new Map(emp.map((e) => [e.id, e.name]));
@@ -1153,6 +1368,8 @@ export const listMyPeriods = scoped(listMyPeriodsImpl);
 export const submitPreferences = scoped(submitPreferencesImpl);
 export const getMyShifts = scoped(getMyShiftsImpl);
 export const getStoreBoard = scoped(getStoreBoardImpl);
+export const getStoreBoardForDate = scoped(getStoreBoardForDateImpl);
+export const getMyPreferenceCalendar = scoped(getMyPreferenceCalendarImpl);
 export const saveAssignment = scoped(saveAssignmentImpl);
 export const deleteAssignment = scoped(deleteAssignmentImpl);
 export const applyFixedShifts = scoped(applyFixedShiftsImpl);

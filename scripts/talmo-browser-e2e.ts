@@ -51,7 +51,7 @@ const dayLabel = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10
 const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * 86400000).toISOString().slice(0, 10);
 const prefWork = addDays(jstToday, jstToday === lastDay ? -1 : 1);
 const prefOff = addDays(prefWork, jstToday === lastDay ? -1 : 1);
-let submissionPeriodId = "";
+let submissionStoreId = "";
 
 // ---------- Chrome DevTools Protocol(最小実装) ----------
 class Cdp {
@@ -342,12 +342,11 @@ async function main() {
     if (await ev<boolean>(bodyHas("架空・駅前店"))) throw new Error("担当外店舗が見える");
     await shot("manager-top");
   });
-  await check("店長: シフト期間を作成", async () => {
-    await setById("np-start", first); await setById("np-end", lastDay);
-    await clickText("期間を作成");
-    await waitFor(bodyHas("期間を作成しました"), "作成完了");
+  await check("店長: 期間を作らなくても、今日の日付のシフト表が開く(期間の作成・選択の入力欄は無い)", async () => {
     await waitFor(bodyHas("シフト表"), "シフト作成画面");
-    submissionPeriodId = await ev("document.getElementById('mgr-period').value");
+    if (await ev<boolean>("!!document.getElementById('mgr-period') || !!document.getElementById('np-start') || document.body.innerText.includes('期間を追加')")) throw new Error("シフト期間の選択・追加の画面が残っている");
+    await waitFor("document.getElementById('shift-jump-date')", "日付を指定して開く入力欄");
+    submissionStoreId = await ev("document.getElementById('mgr-store').value");
     return `${first}〜${lastDay}`;
   });
   const configureHours = async (mode: "within" | "fixed", opening: string, closing: string) => {
@@ -361,7 +360,7 @@ async function main() {
   };
   const submitWork = (startTime: string, endTime: string) => fetchJson("/api/talmo/employee/preferences", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ periodId: submissionPeriodId, items: [{ date: prefWork, kind: "work", startTime, endTime }] }),
+    body: JSON.stringify({ storeId: submissionStoreId, items: [{ date: prefWork, kind: "work", startTime, endTime }] }),
   });
   await check("勤務希望時間を店舗ごとに固定・範囲指定できる", async () => {
     await configureHours("fixed", "08:00", "22:00");
@@ -446,7 +445,7 @@ async function main() {
     }
     // ?tab= の直接指定(お知らせ等のリンク)は従来どおり。未知の値はホーム
     await nav("/talmo/employee?tab=prefs");
-    await waitFor(`document.getElementById('pref-period') || document.body.innerText.includes('提出できるシフト期間がありません')`, "?tab=prefs");
+    await waitFor(`document.querySelector('[data-testid=pref-panel]') || document.body.innerText.includes('所属している店舗がありません')`, "?tab=prefs");
     await nav("/talmo/employee?tab=unknown");
     await waitFor(`document.querySelector('[data-testid=employee-home]')`, "未知のtabはホーム");
     const stored = await ev<number>(`localStorage.length + sessionStorage.length`);
@@ -875,7 +874,7 @@ async function main() {
         seen.add(d);
       }
       // WAI-ARIAのタブは「選択中のタブだけがTab順に入り、他のタブは矢印キーで移動」する
-      const need = ["mgr-store", "mgr-period", "期間を追加", "メニュー", "shift-add-button"];
+      const need = ["mgr-store", "shift-jump-date", "メニュー", "shift-add-button"];
       const miss = need.filter((n) => ![...seen].some((s) => s.includes(n)));
       if (miss.length) throw new Error(`Tab順で到達できない: ${miss.join(",")} / 到達:${[...seen].join("|")}`);
       const add = `document.getElementById("shift-add-button")`;
@@ -1097,15 +1096,11 @@ async function main() {
       body: JSON.stringify({ storeId, slots: [{ weekday: storeWeekday, startTime: "12:00", endTime: "14:00", headcount: 1 }] }),
     });
     if (requirements.status !== 200) throw new Error("試験日の必要人数を保存できない");
-    await openContext();
-    await clickText("期間を追加");
-    await setById("np-start", date);
-    await setById("np-end", date);
-    await clickText("期間を作成");
-    await waitFor(bodyHas("期間を作成しました"), "追加のシフト期間");
+    // 期間は作らない: 従業員が日付を選んで提出すれば、その月のシフト表が内部に作られる
 
     await login("emp-a1", "/talmo/employee");
     await nav("/talmo/employee?tab=prefs");
+    await setById("pref-month", date.slice(0, 7));
     await waitFor(`document.querySelector('[data-pref-date=${q(date)}]')`, "応援可能を提出する日");
     await ev(`document.querySelector('[data-pref-date=${q(date)}]').click()`);
     await setById("pref-kind", "standby");
@@ -1115,7 +1110,7 @@ async function main() {
     await waitFor(bodyHas("1日分を提出しました"), "応援可能の提出完了");
 
     await login("mgr-a1", "/talmo/manager");
-    await selectOptionText("mgr-period", date);
+    await setById("shift-jump-date", date);
     await monthView();
     await waitFor(dayCell(date), "シフト表の日付");
     await ev(`${dayCell(date)}.click()`);
@@ -1198,8 +1193,10 @@ async function main() {
     await shot("employee-slot-correction");
 
     await login("mgr-a1", "/talmo/manager");
-    await selectOptionText("mgr-period", `${from} 〜 ${date}`);
     await managementTab("修正申請");
+    await openContext();
+    await setById("mgr-range-start", from);
+    await setById("mgr-range-end", date);
     await waitFor(`${bodyHas("1枠目の退勤を押し忘れた")} && ${bodyHas("退勤 追加")}`, "対象勤務枠と追加打刻を確認");
     await clickText("承認", "__h.section('打刻の確認・修正申請')");
     await waitFor(bodyHas("承認しました"), "勤務枠の修正を承認");

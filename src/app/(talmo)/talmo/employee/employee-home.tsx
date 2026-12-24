@@ -17,7 +17,6 @@ type PunchStateRes = {
   state: "off" | "working" | "break";
   events: { id: string; type: string; workDate: string; occurredAt: string }[];
 };
-type PeriodRes = { id: string; storeName: string; status: string; submitDeadline: string | null; preferences: unknown[] }[];
 type TodayShift = { id: string; startAt: string; endAt: string; storeName: string };
 type ProfileStatus =
   | { applicable: false }
@@ -211,17 +210,10 @@ function PasswordCard() {
 export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => void }) {
   // 描画のたびに時刻が変わらないよう、開いた時点の日付・時刻を固定する(ホームを開き直すと更新される)
   const [today] = useState(() => todayJst());
-  const [openedAt] = useState(() => Date.now());
   const punch = useApi<PunchStateRes>("employee/punch");
-  const periods = useApi<PeriodRes>("employee/periods");
   const profile = useApi<ProfileStatus>("employee/private-profile/status");
   const month = useApi<MonthSummary>("employee/month-summary");
   const todayShifts = useApi<TodayShift[]>(`employee/shifts?from=${today}&to=${today}`);
-
-  // 締切前で、まだ1日も出していない受付中の期間だけを「未提出」として出す(締切が無い・過ぎている・取得できない場合は出さない)
-  const pendingPrefs = periods.s.status === "ok"
-    ? periods.s.data.filter((p) => p.status === "draft" && p.submitDeadline && new Date(p.submitDeadline).getTime() > openedAt && p.preferences.length === 0)
-    : [];
 
   // APIのeventsは昇順(古い順)。該当日の最後(=最新)のイベントを出す
   const lastEvent = punch.s.status === "ok" ? punch.s.data.events.filter((e) => e.workDate === today).at(-1) : undefined;
@@ -275,25 +267,9 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
         </button>
         <button type="button" className="flex min-h-12 w-full items-center gap-3 text-left text-sm font-semibold" onClick={() => go("prefs")}>
           <ClipboardList className="size-5 shrink-0 text-primary" aria-hidden="true" />希望を出す
-          {pendingPrefs.length > 0 && <span className="ml-auto text-xs text-warn-text">未提出 {pendingPrefs.length}件</span>}
-          <ChevronRight className={`size-4 text-muted-foreground ${pendingPrefs.length === 0 ? "ml-auto" : ""}`} aria-hidden="true" />
+          <ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" />
         </button>
       </section>
-
-      {periods.s.status === "ok" && pendingPrefs.length > 0 && (
-        <section className="-mt-4 bg-talmo-paper px-3 py-2" aria-label="希望シフトの締切" data-testid="home-pref-pending">
-          <ul className="flex flex-col gap-1 text-sm">
-            {pendingPrefs.map((p) => (
-              <li key={p.id}>
-                <span className="mr-2">{p.storeName}</span>
-                <span className="font-semibold">
-                  締切 {new Date(p.submitDeadline as string).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
 
       <MonthCard month={month} />
 

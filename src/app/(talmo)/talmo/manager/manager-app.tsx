@@ -17,6 +17,7 @@ import { ShiftViews, type BoardView } from "./shift-views";
 import { LegalHolidayPanel } from "./legal-holiday-panel";
 import { useLegalHolidays } from "./use-legal-holidays";
 import { addDays } from "@/lib/talmo/time";
+import { PREF_MAX_DATE, PREF_MIN_DATE } from "@/lib/talmo/preferenceDraft";
 import { ShiftEditor, type ProposedTimes, type ShiftTarget } from "./shift-editor";
 import { AccountsPanel } from "../accounts-panel";
 import { ManagerCoverPanel } from "../cover-panel";
@@ -29,13 +30,15 @@ import { ShiftPlanningSettings } from "./shift-planning-settings";
 import { PreferenceHoursEditor } from "./preference-hours-editor";
 import { PublishedArchive } from "./published-archive";
 
-type PeriodInfo = { id: string; startDate: string; endDate: string; status: string; submitDeadline: string | null };
 type ShiftDrag = ShiftTarget & { proposedTimes: ProposedTimes };
-type StoreInfo = { id: string; name: string; periods: PeriodInfo[]; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; shiftTimeStepMinutes: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
+type StoreInfo = { id: string; name: string; preferenceHours: PreferenceHours | null; patterns: ShiftPattern[]; planningHourlyRate: number | null; planningDailyBudget: number | null; shiftTimeStepMinutes: number | null; positionStaffing: { name: string; slots: StaffingSlot[] }[] };
 type Board = BoardView & {
+  /** id が空なら、この日を含むシフト表はまだ作られていない(最初の保存・公開で作られる。範囲は作られるときの範囲) */
   period: { id: string; storeId: string; storeName: string; startDate: string; endDate: string; status: string; publishedVersion: number };
   /** 未公開の下書き一式の版。件数が同じでも差し替え・編集で変わる(公開前の期間は null) */
   draftRevision?: string | null;
+  /** 旧データで期間が重なる日だけ: その日を含む表の一覧(通常は空) */
+  overlapping?: { id: string; startDate: string; endDate: string }[];
 };
 type LoggedShift = { startAt: string; endAt: string; plannedBreakMinutes?: number | null };
 type ChangeLog = { id: string; action: string; employeeName: string; date: string | null; before: LoggedShift | null; after: LoggedShift | null; version: number; reason: string | null; createdAt: string };
@@ -54,13 +57,26 @@ type AttBoard = {
   summary: { needsReview: number; noPunch: number; total: number };
 };
 
+/** 暦月(YYYY-MM-DD の日付を含む月)の初日と末日。勤怠の確認・締めの既定の対象期間 */
+function monthRange(date: string) {
+  const last = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 0)).getUTCDate();
+  return { startDate: `${date.slice(0, 7)}-01`, endDate: `${date.slice(0, 7)}-${String(last).padStart(2, "0")}` };
+}
+const MAX_RANGE_DAYS = 62;
+/** 勤怠の対象期間の入力の誤り(なければ空)。サーバーの上限(62日)と同じ */
+function rangeProblem(range: { startDate: string; endDate: string }) {
+  if (!range.startDate || !range.endDate) return "開始日と終了日を入力してください";
+  if (range.startDate > range.endDate) return "開始日は終了日以前の日付にしてください";
+  const days = Math.round((Date.parse(`${range.endDate}T00:00:00Z`) - Date.parse(`${range.startDate}T00:00:00Z`)) / 86_400_000);
+  return days > MAX_RANGE_DAYS ? "対象期間は2か月以内にしてください" : "";
+}
+
 export function ManagerApp() {
   const [stores, setStores] = useState<StoreInfo[] | null>(null);
   const [storeError, setStoreError] = useState("");
   const [storeId, setStoreId] = useState("");
-  const [periodId, setPeriodId] = useState("");
-  const [newPeriod, setNewPeriod] = useState(false);
-  const [created, setCreated] = useState(false);
+  // 勤怠の確認・修正申請・締めの対象期間(シフト期間とは無関係。既定は今月)
+  const [range, setRange] = useState(() => monthRange(todayJst()));
   const loadStores = useCallback(async () => {
     const r = await api<StoreInfo[]>("manager/stores");
     setStoreError(r.ok ? "" : r.error);
@@ -74,14 +90,7 @@ export function ManagerApp() {
     void loadStores();
   }, [loadStores]);
 
-  useEffect(() => {
-    if (!created) return;
-    const timer = setTimeout(() => setCreated(false), 6000);
-    return () => clearTimeout(timer);
-  }, [created]);
-
   const store = stores?.find((s) => s.id === storeId);
-  const period = store?.periods.find((p) => p.id === periodId) ?? store?.periods[0];
 
   if (!stores) return storeError ? (
     <div className="flex flex-wrap items-center gap-3 lg:col-start-2" role="alert">
@@ -90,44 +99,29 @@ export function ManagerApp() {
     </div>
   ) : <p className="text-sm lg:col-start-2">読み込み中…</p>;
   if (stores.length === 0) return <p className="text-sm text-muted-foreground lg:col-start-2">担当店舗がありません</p>;
-  const deadlineText = period?.submitDeadline ? new Date(period.submitDeadline).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
-  const onCreated = async (id: string) => { setPeriodId(id); setNewPeriod(false); setCreated(true); await loadStores(); };
-  // 機能ごとに必要な絞り込みだけを出す。period: 店舗+期間 / store: 店舗のみ / それ以外(店舗に依存しない機能)は何も出さない
-  const SCOPE: Record<string, "period" | "store"> = { shift: "period", att: "period", fix: "period", close: "period", archive: "store", cover: "store", commute: "store", planning: "store", positions: "store", hours: "store", periods: "store" };
+  // 機能ごとに必要な絞り込みだけを出す。range: 店舗+対象期間(勤怠) / store: 店舗のみ / それ以外(店舗に依存しない機能)は何も出さない。シフト作成は日付を画面内で選ぶ
+  const SCOPE: Record<string, "range" | "store"> = { shift: "store", att: "range", fix: "range", close: "range", archive: "store", cover: "store", commute: "store", planning: "store", positions: "store", hours: "store" };
+  const problem = rangeProblem(range);
+  const withRange = (node: React.ReactNode) => (problem ? <p role="alert" className="text-sm text-error-text">{problem}</p> : node);
   const archiveTab = { value: "archive", label: "公開シフト", content: <PublishedArchive key={storeId} storeId={storeId} /> };
   const filters = (active: string) => {
     const scope = SCOPE[active];
     if (!scope) return null;
-    return (
-      <ManagerContext key={active} scope={scope} stores={stores} store={store} period={scope === "period" ? period : undefined} deadlineText={deadlineText} created={created} newPeriod={newPeriod}
-        onStore={(id) => { setStoreId(id); setPeriodId(""); setNewPeriod(false); setCreated(false); }}
-        onPeriod={(id) => { setPeriodId(id); setCreated(false); }}
-        onToggleNewPeriod={() => { setNewPeriod((open) => !open); setCreated(false); }}
-        newPeriodForm={<NewPeriod key={storeId} storeId={storeId} onCreated={onCreated} />} />
-    );
+    return <ManagerContext key={active} scope={scope} stores={stores} store={store} range={range} problem={problem} onStore={setStoreId} onRange={setRange} />;
   };
   return (
     <ManagementMenu
-      key={period ? "with-period" : "no-period"}
+      key={store ? "with-store" : "no-store"}
       filters={filters}
       tabs={[
-        ...(period ? [{ value: "shift", label: "シフト作成", content: <ShiftBuilder key={period.id} periodId={period.id} onChanged={loadStores} /> }] : []),
-        // 期間が1つもない店舗でも公開シフトの履歴は見られる
-        ...(period || store ? [archiveTab] : []),
-        ...(period
-          ? [
-              { value: "att", label: "勤怠確認", content: <Attendance key={`a${period.id}`} storeId={storeId} period={period} /> },
-              { value: "fix", label: "修正申請", content: <Corrections key={`c${period.id}`} storeId={storeId} period={period} /> },
-              { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
-              { value: "close", label: "勤怠締め", content: <Closing key={`x${period.id}`} storeId={storeId} period={period} /> },
-            ]
-          : []),
-        ...(store ? [{ value: "periods", label: "シフト期間の追加", content: (
-          <Section title="シフト期間の追加">
-            {deadlineText && <p className="mb-2 text-sm text-muted-foreground">表示中の期間の希望提出の目安 {deadlineText}</p>}
-            <NewPeriod key={storeId} storeId={storeId} onCreated={onCreated} />
-          </Section>
-        ) }] : []),
+        ...(store ? [
+          { value: "shift", label: "シフト作成", content: <ShiftBuilder key={store.id} storeId={store.id} onChanged={loadStores} /> },
+          archiveTab,
+          { value: "att", label: "勤怠確認", content: withRange(<Attendance key={`a${storeId}${range.startDate}${range.endDate}`} storeId={storeId} period={range} />) },
+          { value: "fix", label: "修正申請", content: withRange(<Corrections key={`c${storeId}${range.startDate}${range.endDate}`} storeId={storeId} period={range} />) },
+          { value: "cover", label: "代打の承認", content: <ManagerCoverPanel key={storeId} storeId={storeId} onChanged={loadStores} /> },
+          { value: "close", label: "勤怠締め", content: withRange(<Closing key={`x${storeId}${range.startDate}${range.endDate}`} storeId={storeId} period={range} />) },
+        ] : []),
         ...(store ? [{ value: "hours", label: "営業時間と提出ルール", content: <PreferenceHoursEditor key={store.id} storeId={store.id} hours={store.preferenceHours} onChanged={loadStores} /> }] : []),
         ...(store ? [{ value: "planning", label: "勤務パターン・予算", content: <ShiftPlanningSettings key={store.id} storeId={store.id} current={store} onSaved={loadStores} /> }] : []),
         ...(store ? [{ value: "positions", label: "持ち場別の必要人数", content: <PositionStaffingEditor key={store.id} storeId={store.id} positions={store.positionStaffing} onSaved={loadStores} /> }] : []),
@@ -144,35 +138,28 @@ export function ManagerApp() {
 const md = (date: string) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
 
 /**
- * 店舗・期間の文脈。スマホは「店舗名 ・ 期間」の1行と「変更」ボタンだけ。押すと同じ入力欄がその場で開く(入力欄は1組だけで、CSSで出し分けるだけ)。
- * PCは同じ入力欄を1行に並べて常に出す。
+ * 店舗(と、勤怠の機能では対象期間)の文脈。スマホは「店舗名 ・ 対象期間」の1行と「変更」ボタンだけ。押すと同じ入力欄がその場で開く(入力欄は1組だけで、CSSで出し分けるだけ)。
+ * PCは同じ入力欄を1行に並べて常に出す。シフト期間の選択・追加はない。
  */
-function ManagerContext({ scope, stores, store, period, deadlineText, created, newPeriod, onStore, onPeriod, onToggleNewPeriod, newPeriodForm }: {
-  scope: "period" | "store";
+function ManagerContext({ scope, stores, store, range, problem, onStore, onRange }: {
+  scope: "range" | "store";
   stores: StoreInfo[];
   store: StoreInfo | undefined;
-  period: PeriodInfo | undefined;
-  deadlineText: string;
-  created: boolean;
-  newPeriod: boolean;
+  range: { startDate: string; endDate: string };
+  problem: string;
   onStore: (id: string) => void;
-  onPeriod: (id: string) => void;
-  onToggleNewPeriod: () => void;
-  newPeriodForm: React.ReactNode;
+  onRange: (range: { startDate: string; endDate: string }) => void;
 }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
   const toggle = useRef<HTMLButtonElement>(null);
-  const summary = [store?.name, scope === "period" && period ? `${md(period.startDate)}〜${md(period.endDate)}` : null].filter(Boolean).join(" ・ ");
+  const summary = [store?.name, scope === "range" && !problem ? `${md(range.startDate)}〜${md(range.endDate)}` : null].filter(Boolean).join(" ・ ");
   return (
-    <section aria-label="店舗とシフト期間" onKeyDown={(e) => { if (open && e.key === "Escape") { setOpen(false); toggle.current?.focus(); } }}>
+    <section aria-label={scope === "range" ? "店舗と対象期間" : "店舗"} onKeyDown={(e) => { if (open && e.key === "Escape") { setOpen(false); toggle.current?.focus(); } }}>
       <div className="flex min-h-11 items-center justify-between gap-2 rounded-lg bg-talmo-leaf px-3 md:hidden">
-        <p className="min-w-0 truncate text-sm font-bold text-primary" data-testid="manager-context-summary">
-          {summary}
-          {scope === "period" && period && <span className="ml-2 text-xs font-medium">{period.status === "published" ? "公開済み" : "下書き"}</span>}
-        </p>
+        <p className="min-w-0 truncate text-sm font-bold text-primary" data-testid="manager-context-summary">{summary}</p>
         <button ref={toggle} type="button" aria-expanded={open} aria-controls={panelId} data-testid="manager-context-toggle"
-          aria-label={scope === "period" ? "店舗とシフト期間を変更する" : "店舗を変更する"}
+          aria-label={scope === "range" ? "店舗と対象期間を変更する" : "店舗を変更する"}
           onClick={() => setOpen((cur) => !cur)}
           className="flex min-h-11 shrink-0 items-center gap-1 px-2 text-sm font-bold text-primary focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none">
           <SlidersHorizontal className="size-4" aria-hidden="true" />変更
@@ -184,44 +171,24 @@ function ManagerContext({ scope, stores, store, period, deadlineText, created, n
             {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
         </Field>
-        {scope === "period" && (
+        {scope === "range" && (
           <>
-            <Field label="シフト期間" htmlFor="mgr-period" className="md:w-72">
-              <select id="mgr-period" className={selectCls} value={period?.id ?? ""} onChange={(e) => onPeriod(e.target.value)} disabled={!store?.periods.length}>
-                {store?.periods.length ? store.periods.map((p) => <option key={p.id} value={p.id}>{p.startDate} 〜 {p.endDate}　{p.status === "published" ? "公開済み" : "下書き"}</option>) : <option value="">期間がありません</option>}
-              </select>
+            <Field label="対象期間の開始日" htmlFor="mgr-range-start" className="md:w-44">
+              <Input id="mgr-range-start" type="date" value={range.startDate} onChange={(e) => onRange({ ...range, startDate: e.target.value })} />
             </Field>
-            <Button variant="outline" className="min-h-11 justify-self-start" aria-expanded={newPeriod} onClick={onToggleNewPeriod}><Plus aria-hidden="true" />期間を追加</Button>
-            {deadlineText && <p className="text-xs text-muted-foreground md:pb-3">希望提出の目安 {deadlineText}</p>}
+            <Field label="終了日" htmlFor="mgr-range-end" className="md:w-44">
+              <Input id="mgr-range-end" type="date" value={range.endDate} onChange={(e) => onRange({ ...range, endDate: e.target.value })} />
+            </Field>
+            <Button variant="outline" className="min-h-11 justify-self-start" onClick={() => onRange(monthRange(todayJst()))}>今月にする</Button>
           </>
         )}
       </div>
-      {created && <p role="status" className="mt-2 text-sm font-medium text-primary">期間を作成しました</p>}
-      {scope === "period" && newPeriod && newPeriodForm}
     </section>
   );
 }
 
-function NewPeriod({ storeId, onCreated }: { storeId: string; onCreated: (id: string) => Promise<void> }) {
-  const [f, setF] = useState({ startDate: "", endDate: "", submitDeadline: "" });
-  const act = useAction();
-  async function create(e: React.FormEvent) {
-    e.preventDefault();
-    const r = await act.run(() => api<{ id: string }>("manager/periods", { method: "POST", body: { storeId, startDate: f.startDate, endDate: f.endDate, submitDeadline: f.submitDeadline || null } }), "期間を作成しました");
-    if (r.ok) await onCreated(r.data.id);
-  }
-  return (
-    <form onSubmit={create} className="mt-4 grid items-end gap-3 border-y border-talmo-divider py-4 sm:grid-cols-4">
-      <Field label="新しい期間の開始日" htmlFor="np-start"><Input id="np-start" type="date" value={f.startDate} required onChange={(e) => { setF({ ...f, startDate: e.target.value }); act.markUnsaved(); }} /></Field>
-      <Field label="終了日" htmlFor="np-end"><Input id="np-end" type="date" value={f.endDate} required onChange={(e) => { setF({ ...f, endDate: e.target.value }); act.markUnsaved(); }} /></Field>
-      <Field label="希望の提出締切(任意・日本時間)" htmlFor="np-deadline"><Input id="np-deadline" type="datetime-local" value={f.submitDeadline} onChange={(e) => { setF({ ...f, submitDeadline: e.target.value }); act.markUnsaved(); }} /></Field>
-      <Button type="submit" variant="outline" className="h-10" disabled={act.phase === "saving"}>期間を作成</Button>
-      <div className="sm:col-span-4"><StatusLine phase={act.phase} message={act.message} /></div>
-    </form>
-  );
-}
-
-function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: () => Promise<void> }) {
+/** シフト期間は意識させない: 店舗と日付でシフト表を開く。日付が表の範囲の外へ動いたら、その日を含む表を読み込み直す */
+function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () => Promise<void> }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [logs, setLogs] = useState<ChangeLog[]>([]);
   const [loadError, setLoadError] = useState("");
@@ -231,20 +198,32 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   /** 確定ダイアログを開いた時点で確認した下書きの件数と版。開いている間に画面が更新されても固定する */
   const [confirmSnap, setConfirmSnap] = useState<{ count: number; revision: string | null } | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>();
+  const [navTo, setNavTo] = useState<string | null>(null);
+  const boardPeriod = useRef<string | undefined>(undefined); // 旧データの重なりで、別の表を選んで開いているときだけ
+  const boardDate = useRef(todayJst()); // いま表示しているシフト表を引いた日付(保存・公開のあとの読み直しにも使う)
+  const loadSeq = useRef(0);
   const returnFocus = useRef<HTMLElement | null>(null);
   const act = useAction();
   const dragAct = useAction();
   const dragWrite = useRef(false);
   const [drag, setDrag] = useState<ShiftDrag | null>(null);
   const [dragReason, setDragReason] = useState("");
-  const load = useCallback(async () => {
-    const [b, l] = await Promise.all([api<Board>(`manager/board?periodId=${periodId}`), api<ChangeLog[]>(`manager/changes?periodId=${periodId}`)]);
-    if (b.ok) setBoard(b.data);
+  const fetchBoard = useCallback(async (date: string, pickId?: string) => {
+    const seq = ++loadSeq.current;
+    const query = `storeId=${encodeURIComponent(storeId)}&date=${date}${pickId ? `&periodId=${encodeURIComponent(pickId)}` : ""}`;
+    const [b, l] = await Promise.all([api<Board>(`manager/board?${query}`), api<ChangeLog[]>(pickId ? `manager/changes?periodId=${encodeURIComponent(pickId)}` : `manager/changes?${query}`)]);
+    if (seq !== loadSeq.current) return false; // 新しい読み込みが始まっている
+    if (b.ok) {
+      boardDate.current = date;
+      boardPeriod.current = pickId;
+      setBoard(b.data);
+      setLogs(l.ok ? l.data : []);
+    }
     setLoadError(b.ok ? "" : b.error);
-    if (l.ok) setLogs(l.data);
-  }, [periodId]);
+    return b.ok;
+  }, [storeId]);
+  const load = useCallback(() => fetchBoard(boardDate.current, boardPeriod.current), [fetchBoard]);
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
   // 法定休日の一覧は、シフト表の行と下の指定欄で1回の取得・同じ更新を共有する(日付の移動では読み直さない)
@@ -266,6 +245,24 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   const { startDate, endDate } = board.period;
   const today = todayJst();
   const initialDate = today >= startDate && today <= endDate ? today : startDate;
+  const periodId = board.period.id;
+  // 保存・公開などの宛先: 作成済みの表なら期間ID、まだなら 店舗+日付(サーバーが、その日を含む表を作る)。従来の期間IDだけの呼び出しも変わらず使える
+  const bucketTarget = periodId ? { periodId, storeId } : { storeId, date: startDate };
+
+  // 日付を動かす。表の範囲内ならそのまま、範囲の外ならその日を含む表を読み込んでから切り替える
+  // force: 日付の直接指定は、表の範囲内でも必ずサーバーで引き直す(旧データで期間が重なる日の曖昧さをサーバーが決める)
+  // 書き込み中は日付を動かさない(書き込みの結果が、別の日の表に反映されないように)
+  async function navigate(next: string, force = false, pickId?: string) {
+    if (act.phase === "saving" || dragAct.phase === "saving" || dragWrite.current) return;
+    if (!force && !pickId && next >= startDate && next <= endDate) {
+      setSelectedDate(next);
+      return;
+    }
+    setNavTo(next);
+    const ok = await fetchBoard(next, pickId);
+    if (ok) setSelectedDate(next);
+    setNavTo((cur) => (cur === next ? null : cur));
+  }
 
   function openEditor(shift: ShiftTarget) {
     if (drag || dragWrite.current) return;
@@ -307,7 +304,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
       const result = await dragAct.run(() => api("manager/assignments", {
         method: "POST",
         body: {
-          periodId, employeeId, date, startTime, endTime, reason, slot: change.slot,
+          ...(periodId ? { periodId } : {}), storeId, employeeId, date, startTime, endTime, reason, slot: change.slot,
           plannedBreakMinutes: original?.plannedBreakMinutes ?? null, plannedBreakStartTime,
           // 下書きだけを動かすつもりの操作は、同時に確定されていたら公開中の勤務を書き換えず失敗させる
           ...(published && original?.isDraft ? { expectedDraft: true } : {}),
@@ -334,7 +331,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   }
 
   async function publish() {
-    const result = await act.run(() => api("manager/publish", { method: "POST", body: { periodId } }), published ? "シフトを再公開しました" : "シフトを公開しました");
+    const result = await act.run(() => api("manager/publish", { method: "POST", body: bucketTarget }), published ? "シフトを再公開しました" : "シフトを公開しました");
     if (result.ok) {
       setPublishOpen(false);
       await refreshAfterChange();
@@ -353,7 +350,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
   async function confirmDrafts() {
     if (!confirmSnap?.revision) return;
     const { count, revision } = confirmSnap;
-    const result = await act.run(() => api<{ confirmed: number }>("manager/confirm-drafts", { method: "POST", body: { periodId, expectedCount: count, expectedRevision: revision } }), `下書き${count}件を確定して公開しました`);
+    const result = await act.run(() => api<{ confirmed: number }>("manager/confirm-drafts", { method: "POST", body: { ...bucketTarget, expectedCount: count, expectedRevision: revision } }), `下書き${count}件を確定して公開しました`);
     if (result.ok) {
       setConfirmOpen(false);
       await refreshAfterChange();
@@ -368,7 +365,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
 
   async function applyFixed() {
     dragAct.setPhase("idle");
-    const result = await act.run(() => api("manager/apply-fixed", { method: "POST", body: { periodId } }), "固定勤務を反映しました");
+    const result = await act.run(() => api("manager/apply-fixed", { method: "POST", body: bucketTarget }), "固定勤務を反映しました");
     if (result.ok) await refreshAfterChange();
   }
 
@@ -376,7 +373,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
     dragAct.setPhase("idle");
     const result = await act.run(() => api<{ saved?: number; created?: number }>(`manager/${path}`, {
       method: "POST",
-      body: { periodId, date: selectedDate ?? initialDate },
+      body: { ...(periodId ? { periodId } : { storeId }), date: selectedDate ?? initialDate },
     }));
     if (result.ok) {
       const count = result.data.saved ?? result.data.created ?? 0;
@@ -395,7 +392,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" id="shift-add-button" variant="outline" className="min-h-11" disabled={board.members.length === 0 || act.phase === "saving"} onClick={() => openEditor({ employeeId: board.members[0].employeeId, date: selectedDate ?? initialDate })}><Plus aria-hidden="true" />勤務を追加</Button>
-            {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving"} onClick={openPublish}>公開する</Button>}
+            {!published && <Button type="button" className="min-h-11" disabled={act.phase === "saving" || !periodId} onClick={openPublish}>公開する</Button>}
           </div>
         </div>
         {!published && (
@@ -417,9 +414,26 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
             <Button type="button" variant="outline" className="min-h-11 bg-card" disabled={act.phase === "saving"} onClick={openConfirmDrafts} data-testid="shift-confirm-drafts">下書き{draftCount}件を確定して公開</Button>
           </div>
         )}
+        <div className="mb-3 flex flex-wrap items-end gap-2">
+          <Field label="日付を指定して開く" htmlFor="shift-jump-date" className="w-44">
+            <Input id="shift-jump-date" type="date" min={PREF_MIN_DATE} max={PREF_MAX_DATE} value={selectedDate ?? initialDate} disabled={act.phase === "saving" || dragAct.phase === "saving"}
+              onChange={(e) => { if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value) && e.target.value >= PREF_MIN_DATE && e.target.value <= PREF_MAX_DATE) void navigate(e.target.value, true); }} />
+          </Field>
+          <Button type="button" variant="outline" className="min-h-11" disabled={(selectedDate ?? initialDate) === today || act.phase === "saving" || dragAct.phase === "saving"} onClick={() => void navigate(today, true)}>今日へ</Button>
+          {(board.overlapping?.length ?? 0) > 1 && (
+            <Field label="この日を含むシフト表(旧データ)" htmlFor="shift-overlap-pick" className="w-60">
+              <select id="shift-overlap-pick" className={selectCls} value={periodId} disabled={act.phase === "saving"}
+                onChange={(e) => void navigate(selectedDate ?? initialDate, true, e.target.value)}>
+                {board.overlapping!.map((o) => <option key={o.id} value={o.id}>{md(o.startDate)}〜{md(o.endDate)}</option>)}
+              </select>
+            </Field>
+          )}
+          {navTo && <span role="status" className="pb-3 text-sm text-muted-foreground">{dayLabel(navTo)}のシフト表を読み込み中…</span>}
+        </div>
+        {!periodId && <p className="mb-3 text-sm text-muted-foreground" data-testid="shift-board-new">{md(startDate)}〜{md(endDate)}のシフト表はまだ作成されていません。勤務の追加や公開をすると、自動で作成されます。</p>}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
         {!publishOpen && !confirmOpen && <StatusLine phase={act.phase} message={act.message} />}
-        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={setSelectedDate} onEdit={openEditor} drag={drag} holidays={holidays}
+        <ShiftViews board={board} date={selectedDate ?? initialDate} onDateChange={(date) => void navigate(date)} onEdit={openEditor} drag={drag} holidays={holidays}
           dragNotice={(
             <>
               {published && drag && (
@@ -468,6 +482,7 @@ function ShiftBuilder({ periodId, onChanged }: { periodId: string; onChanged: ()
         holidays={holidays}
         onHolidaySaved={(date) => setSelectedDate(date)}
         periodId={periodId}
+        storeId={storeId}
         target={target}
         onClose={() => { setTarget(null); requestAnimationFrame(() => returnFocus.current?.focus()); }}
         onSaved={async (message) => { act.setMessage(message); act.setPhase("saved"); await refreshAfterChange(); }}

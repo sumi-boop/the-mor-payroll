@@ -51,6 +51,9 @@ const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 /** JSTの日時 "YYYY-MM-DDTHH:mm" */
 const datetime = z.string().regex(/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/);
 const text = z.string().max(200);
+/** シフト期間の指定: 従来の periodId、または 店舗+日付(期間を意識せず、日付からシフト表を引く) */
+const hasPeriodTarget = (i: { periodId?: string; storeId?: string; date?: string }) => !!i.periodId || (!!i.storeId && !!i.date);
+const periodTarget = { periodId: id.optional(), storeId: id.optional(), date: date.optional() };
 
 function route<S extends z.ZodType>(
   roles: TalmoRole[],
@@ -120,12 +123,18 @@ export const ROUTES: Record<string, Route> = {
   "GET manager/commute": route(["manager", "payroll"], null, ({ db, actor, query }) => commute.listCommuteApprovals(db, actor, query.get("storeId"))),
   "POST manager/commute": route(["manager", "payroll"], z.object({ id, approved: z.boolean() }), ({ db, actor }, input) => commute.decideCommute(db, actor, input)),
   "GET employee/periods": route(["employee", "manager"], null, ({ db, actor }) => shift.listMyPeriods(db, actor)),
+  // 日付ベースの希望提出(期間の作成・選択・締切なし)。読み取りでは何も作らない
+  "GET employee/preference-calendar": route(["employee", "manager"], null, ({ db, actor, query }) =>
+    shift.getMyPreferenceCalendar(db, actor, { from: query.get("from") ?? "", to: query.get("to") ?? "" })
+  ),
+  // storeId(日付ベース。最大62日分・複数の月にまたがってよい) または 従来の periodId(その期間内・最大31日分)
   "POST employee/preferences": route(
     ["employee", "manager"],
     z.object({
-      periodId: id,
-      items: z.array(z.object({ date, kind: z.enum(["work", "standby", "off"]), startTime: time.nullish(), endTime: time.nullish(), note: z.string().max(100).nullish() })).min(1).max(31),
-    }),
+      periodId: id.optional(),
+      storeId: id.optional(),
+      items: z.array(z.object({ date, kind: z.enum(["work", "standby", "off"]), startTime: time.nullish(), endTime: time.nullish(), note: z.string().max(100).nullish() })).min(1).max(62),
+    }).refine((i) => !!i.periodId || !!i.storeId),
     ({ db, actor }, input) => shift.submitPreferences(db, actor, input)
   ),
   "GET employee/shift-cover": route(["employee", "manager"], null, ({ db, actor }) => shift.listMyCover(db, actor)),
@@ -215,31 +224,40 @@ export const ROUTES: Record<string, Route> = {
     z.object({ storeId: id, rows: positionRowsSchema }),
     ({ db, actor }, input) => shiftPlanning.savePositionStaffing(db, actor, input)
   ),
-  "POST manager/reflect-preferences": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.reflectExistingPreferences(db, actor, input)),
-  "POST manager/fill-staffing-gaps": route(["manager"], z.object({ periodId: id, date }), ({ db, actor }, input) => shift.fillStaffingGaps(db, actor, input)),
-  "POST manager/copy-previous-week": route(["manager"], z.object({ periodId: id, date }), ({ db, actor }, input) => shift.copyPreviousWeek(db, actor, input)),
+  "POST manager/reflect-preferences": route(["manager"], z.object(periodTarget).refine(hasPeriodTarget), ({ db, actor }, input) => shift.reflectExistingPreferences(db, actor, input)),
+  "POST manager/fill-staffing-gaps": route(["manager"], z.object({ ...periodTarget, date }).refine(hasPeriodTarget), ({ db, actor }, input) => shift.fillStaffingGaps(db, actor, input)),
+  "POST manager/copy-previous-week": route(["manager"], z.object({ ...periodTarget, date }).refine(hasPeriodTarget), ({ db, actor }, input) => shift.copyPreviousWeek(db, actor, input)),
   "POST manager/periods": route(
     ["manager"],
     z.object({ storeId: id, startDate: date, endDate: date, submitDeadline: datetime.nullish() }),
     ({ db, actor }, input) => shift.createPeriod(db, actor, input)
   ),
   "POST manager/period-deadline": route(["manager"], z.object({ periodId: id, submitDeadline: datetime.nullable() }), ({ db, actor }, input) => shift.setSubmitDeadline(db, actor, input)),
-  "GET manager/board": route(["manager"], null, ({ db, actor, query }) => shift.getStoreBoard(db, actor, query.get("periodId") ?? "")),
+  // periodId(従来) または storeId+date(その日を含むシフト表。無ければ作成前の空のシフト表を返し、何も作らない)
+  "GET manager/board": route(["manager"], null, ({ db, actor, query }) =>
+    (query.get("periodId") && !query.get("storeId")) || !query.get("storeId")
+      ? shift.getStoreBoard(db, actor, query.get("periodId") ?? "")
+      : shift.getStoreBoardForDate(db, actor, { storeId: query.get("storeId") ?? "", date: query.get("date") ?? "", periodId: query.get("periodId") || undefined })
+  ),
   "POST manager/assignments": route(
     ["manager"],
     z.object({
-      periodId: id, employeeId: id, date, startTime: time, endTime: time, reason: text.optional(), position: z.string().trim().min(1).max(24).nullable().optional(),
+      periodId: id.optional(), storeId: id.optional(), employeeId: id, date, startTime: time, endTime: time, reason: text.optional(), position: z.string().trim().min(1).max(24).nullable().optional(),
       plannedBreakMinutes: z.number().int().min(0).max(1439).nullish(),
       plannedBreakStartTime: time.nullish(), slot: z.number().int().min(1).max(24).optional(), addSlot: z.boolean().optional(),
       draft: z.boolean().optional(), expectedDraft: z.boolean().optional(),
-    }),
+    }).refine((i) => !!i.periodId || !!i.storeId),
     ({ db, actor }, input) => shift.saveAssignment(db, actor, input)
   ),
-  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id, employeeId: id, date, reason: text.optional(), slot: z.number().int().min(1).max(24).optional(), expectedDraft: z.boolean().optional() }), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
-  "POST manager/apply-fixed": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.applyFixedShifts(db, actor, input)),
-  "POST manager/publish": route(["manager"], z.object({ periodId: id }), ({ db, actor }, input) => shift.publishPeriod(db, actor, input)),
-  "POST manager/confirm-drafts": route(["manager"], z.object({ periodId: id, expectedCount: z.number().int().min(1).max(5000).optional(), expectedRevision: z.string().regex(/^[0-9a-f]{32}$/).optional() }), ({ db, actor }, input) => shift.confirmDrafts(db, actor, input)),
-  "GET manager/changes": route(["manager"], null, ({ db, actor, query }) => shift.listChangeLogs(db, actor, query.get("periodId") ?? "")),
+  "POST manager/assignments/delete": route(["manager"], z.object({ periodId: id.optional(), storeId: id.optional(), employeeId: id, date, reason: text.optional(), slot: z.number().int().min(1).max(24).optional(), expectedDraft: z.boolean().optional() }).refine((i) => !!i.periodId || !!i.storeId), ({ db, actor }, input) => shift.deleteAssignment(db, actor, input)),
+  "POST manager/apply-fixed": route(["manager"], z.object(periodTarget).refine(hasPeriodTarget), ({ db, actor }, input) => shift.applyFixedShifts(db, actor, input)),
+  "POST manager/publish": route(["manager"], z.object(periodTarget).refine(hasPeriodTarget), ({ db, actor }, input) => shift.publishPeriod(db, actor, input)),
+  "POST manager/confirm-drafts": route(["manager"], z.object({ ...periodTarget, expectedCount: z.number().int().min(1).max(5000).optional(), expectedRevision: z.string().regex(/^[0-9a-f]{32}$/).optional() }).refine(hasPeriodTarget), ({ db, actor }, input) => shift.confirmDrafts(db, actor, input)),
+  "GET manager/changes": route(["manager"], null, ({ db, actor, query }) =>
+    query.get("periodId") || !query.get("storeId")
+      ? shift.listChangeLogs(db, actor, query.get("periodId") ?? "")
+      : shift.listChangeLogs(db, actor, { storeId: query.get("storeId") ?? "", date: query.get("date") ?? "" })
+  ),
   "GET manager/attendance": route(["manager"], null, (ctx) =>
     att.getAttendanceBoard(ctx.db, ctx.actor, { storeId: q(ctx, "storeId"), from: q(ctx, "from"), to: q(ctx, "to") })
   ),

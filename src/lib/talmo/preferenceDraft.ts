@@ -232,8 +232,47 @@ export function clearSubmitted(edits: Record<string, PrefEntry>, items: SubmitIt
   return out;
 }
 
+/* ---- 期間のない提出(日付と勤務先だけ)。サーバーの上限(shiftBuckets.ts)と同じ値 ---- */
+
+/** 選べる日付の範囲と、1回の提出日数の上限 */
+export const PREF_MIN_DATE = "0100-01-01";
+export const PREF_MAX_DATE = "9998-12-31";
+export const MAX_SUBMIT_DAYS = 62;
+
+/** 月選択(YYYY-MM)の値から、その月の1日。範囲外・不正な値は null */
+export function monthAnchor(value: string): string | null {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return null;
+  const date = `${value}-01`;
+  return date >= PREF_MIN_DATE && date <= PREF_MAX_DATE ? date : null;
+}
+
+/** 表示ブロックの前後へ移動できるか(日付の範囲の端だけが行き止まり) */
+export const canMoveBlock = (block: Block, dir: -1 | 1) => (dir < 0 ? block.start > PREF_MIN_DATE : block.end < PREF_MAX_DATE);
+
+/** 勤務先と日付で、期間を持たない提出の公開済み判定: その日を含む既存の期間のうち、開始日が最も新しいものが公開済みか */
+export function publishedOn(coverage: { storeId: string; startDate: string; endDate: string; status: string }[], storeId: string, date: string): boolean {
+  let best: { startDate: string; status: string } | undefined;
+  for (const c of coverage) {
+    if (c.storeId === storeId && inPeriod(date, c.startDate, c.endDate) && (!best || c.startDate > best.startDate)) best = c;
+  }
+  return best?.status === "published";
+}
+
 export function isDeadlinePassed(deadlineIso: string | null, nowMs: number): boolean {
   if (!deadlineIso) return false;
   const t = Date.parse(deadlineIso);
   return Number.isFinite(t) && t < nowMs;
+}
+
+/** 読み込み済みの日付範囲を、重なる・隣り合うものどうし1つにまとめる(読み込みを重ねても件数が増え続けない) */
+export function mergeRanges(ranges: { from: string; to: string }[]): { from: string; to: string }[] {
+  const next = (d: string) => new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  const out: { from: string; to: string }[] = [];
+  for (const r of [...ranges].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))) {
+    const last = out[out.length - 1];
+    if (last && r.from <= next(last.to)) {
+      if (r.to > last.to) last.to = r.to;
+    } else out.push({ ...r });
+  }
+  return out;
 }
