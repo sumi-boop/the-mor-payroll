@@ -42,7 +42,11 @@ export type AuthUserRow = {
   sessionVersion: number;
   /** 2FAの登録・再設定・無効化で増える */
   twoFactorVersion: number;
+  /** TOTP またはパスキーのどちらかが有効(どちらかがあれば、第二要素の確認までは業務へ進めない) */
   twoFactorEnabled: boolean;
+  totpEnabled: boolean;
+  /** 有効なパスキーの数(店長・給与担当のみ登録できる。失効済みは数えない) */
+  passkeyCount: number;
 };
 
 /**

@@ -73,7 +73,7 @@ async function tenantTables(): Promise<string[]> {
 }
 
 /** 2FA・break-glass の表: RLSは有効だが、ポリシーも表権限もどのロールにも無い(DB関数だけが読み書きする。専用の試験: tests/talmo/two-factor-db.test.ts) */
-const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access"];
+const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access", "admin_passkeys", "admin_passkey_challenges"];
 /** アプリ通常ロールが表として読み書きするテナント表 */
 async function appTables(): Promise<string[]> {
   return (await tenantTables()).filter((t) => !FUNCTION_ONLY.includes(t));
@@ -160,7 +160,8 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
     const tables = await tenantTables();
     expect(tables).toContain("commute_requests");
     expect(tables).toContain("employee_legal_holidays");
-    expect(tables.length).toBe(45);
+    for (const name of ["user_payroll_access", "admin_passkeys", "admin_passkey_challenges"]) expect(tables).toContain(name);
+    expect(tables.length).toBe(47);
     await withClient("admin", async (c) => {
       const all = await c.query(
         `SELECT n.nspname AS schema, c.relname AS name, c.relrowsecurity AS rls,
@@ -211,7 +212,7 @@ describe("RLSの網羅(全テナント表・旧表)", () => {
       );
       expect(fk.rows.filter((row) => row.child === "commute_requests")).toHaveLength(3);
       expect(fk.rows.filter((row) => row.child === "employee_legal_holidays")).toHaveLength(2);
-      expect(fk.rows.length).toBe(58);
+      expect(fk.rows.length).toBe(60);
       const trg = await c.query(`SELECT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'trg_same_company_refs'`);
       expect(trg.rows.map((r) => r.t).sort()).toEqual(
         ["account_invitations", "password_reset_tokens", "attendance_closes", "attendance_corrections", "audit_logs", "deduction_decisions", "holiday_dates", "monthly_overtime_inputs", "pay_rules", "payroll_outputs", "payroll_run_lines", "payroll_runs", "punch_display_sessions", "punch_reviews", "shift_change_logs", "shift_publications"].sort()

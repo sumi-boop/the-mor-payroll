@@ -3,7 +3,7 @@ import { z } from "zod";
 import { fail, guardPublic, json, limitBy, readJson } from "@/lib/auth/publicApi";
 import { prisma } from "@/lib/db";
 import { getPartialSession } from "@/lib/auth/dal";
-import { createSession } from "@/lib/auth/session";
+import { createSession, newSessionId } from "@/lib/auth/session";
 import { hashIfWellFormed } from "@/lib/auth/secretToken";
 import { safeRelativeNext } from "@/lib/auth/safeNext";
 import { clearTrustedDeviceCookie, readTrustedDeviceToken, setTrustedDeviceCookie } from "@/lib/auth/trustedDevice";
@@ -66,6 +66,7 @@ async function handle(request: NextRequest) {
     authAt: Math.floor(now.getTime() / 1000),
     // この端末に結び付ける。以後は毎リクエスト端末の有効性をDBで確認し(ログアウトで即失効)、本人情報・口座・給与明細はstep-upが必須になる
     trustedDeviceId: r.deviceId,
+    sid: newSessionId(),
   });
   // 端末保持のCookieの期限は、DBが返した規則どおり(最後の使用から30日・初回から90日の早い方)に揃える。トークンは変えない
   await setTrustedDeviceCookie(token, new Date(r.expiresAtMs));

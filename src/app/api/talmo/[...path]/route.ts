@@ -33,11 +33,11 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
     // 高感度操作(給与確定・口座CSV・他人のパスワード再設定リンクの発行など)は、直近の第二要素の確認(step-up)が有効時間内であること
     // 端末保持から復旧したセッション(trustedDeviceId つき)では、給与明細・本人情報・振込口座の読取と更新にも同じ確認を求める
     if (requiresStepUp(request.method, path.join("/"), isRestoredSession(session)) && !isStepUpFresh(session)) {
-      return NextResponse.json({ error: "この操作には追加の本人確認が必要です。認証アプリのコードを入力してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
+      return NextResponse.json({ error: "この操作には追加の本人確認が必要です。パスキーまたは認証アプリのコードで確認してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
     }
     // 本人宛てのパスワード再設定の申請: 2FAが有効な利用者だけ step-up を求める(2FA未設定の従業員は従来どおり。認証済みセッションと本人の連絡先だけが宛先になる)
     if (requiresStepUpWhen2fa(request.method, path.join("/")) && !isStepUpFresh(session) && (await getPartialSession())?.twoFactorEnabled) {
-      return NextResponse.json({ error: "この操作には追加の本人確認が必要です。認証アプリのコードを入力してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
+      return NextResponse.json({ error: "この操作には追加の本人確認が必要です。パスキーまたは認証アプリのコードで確認してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
     }
     // TALMO_ENFORCE_SUBSCRIPTION が false 以外のとき、契約が有効でない法人の業務APIは403(DBの契約状態から判定)
     await enforceSubscription(prisma, actor, `${request.method} ${path.join("/")}`);

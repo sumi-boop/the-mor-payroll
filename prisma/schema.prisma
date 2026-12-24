@@ -74,6 +74,8 @@ model User {
   twoFactor        UserTwoFactor[] // 実際は利用者あたり最大1行(userId が主キー)
   recoveryCodes    TwoFactorRecoveryCode[]
   trustedDevices   TrustedDevice[]
+  adminPasskeys    AdminPasskey[]
+  adminPasskeyChallenges AdminPasskeyChallenge[]
   managedStores   StoreManager[]
   auditLogs        AuditLog[]
   billingCheckouts BillingCheckoutSession[]
@@ -1280,6 +1282,51 @@ model UserTwoFactor {
 
   @@index([companyId])
   @@map("user_two_factor")
+  @@schema("public")
+}
+
+// 店長・給与担当のパスキー(WebAuthn)。公開鍵のみ。表権限は無く、読み書きは app_auth.passkey_* 関数だけ(docs/TALMO_ADMIN_PASSKEYS.md)
+model AdminPasskey {
+  id           String    @id @default(cuid())
+  userId       String
+  companyId    String
+  user         User      @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  credentialId String    @unique // base64url
+  publicKey    Bytes // COSE公開鍵
+  counter      BigInt    @default(0)
+  transports   String[]  @default([])
+  deviceType   String // singleDevice | multiDevice
+  backedUp     Boolean   @default(false)
+  rpId         String
+  label        String
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+  revokedAt    DateTime?
+
+  @@index([companyId, userId])
+  @@map("admin_passkeys")
+  @@schema("public")
+}
+
+// パスキーの短命・一回限りのチャレンジ(用途 register / login / step_up。法人・利用者・セッション・版に結び付く)。表権限は無く、app_auth.passkey_* 関数だけ
+model AdminPasskeyChallenge {
+  id               String    @id @default(cuid())
+  userId           String
+  companyId        String
+  user             User      @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Cascade, onUpdate: Restrict)
+  purpose          String
+  mode             String?
+  challenge        String    @unique
+  sessionAuthAt    BigInt
+  sessionBinding   String
+  sessionVersion   Int
+  twoFactorVersion Int
+  createdAt        DateTime
+  expiresAt        DateTime
+  consumedAt       DateTime?
+
+  @@index([companyId, userId])
+  @@map("admin_passkey_challenges")
   @@schema("public")
 }
 

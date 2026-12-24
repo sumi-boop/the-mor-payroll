@@ -5,7 +5,7 @@ import { fail, guardPublic, json, limitBy, readJson } from "@/lib/auth/publicApi
 import { prisma } from "@/lib/db";
 import { findTenantUserByLogin } from "@/lib/talmo/authz";
 import { verifyPassword } from "@/lib/auth/password";
-import { createSession, credentialFingerprint } from "@/lib/auth/session";
+import { createSession, credentialFingerprint, newSessionId } from "@/lib/auth/session";
 import { recordAuditLog } from "@/lib/audit";
 import { isEligiblePersonalUser } from "@/lib/talmo/personalScope";
 
@@ -70,6 +70,7 @@ async function handle(request: NextRequest) {
     stepUpAt: null,
     authAt: Math.floor(Date.now() / 1000),
     scope: "personal",
+    sid: newSessionId(), // 署名済みの識別子だけ(権限は与えない。個人の範囲は通常の入口・パスキーAPIでは常に未ログイン扱い)
   });
   await recordAuditLog({ userId: user.id, action: "login_personal" });
   return json({ ok: true, next: "/talmo/employee" });

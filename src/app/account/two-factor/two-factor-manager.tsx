@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { QrCode } from "./qr-code";
+import { PasskeySection } from "./passkey-section";
 
 type Status = { state: string; enabled: boolean; required: boolean; pending: boolean; recoveryRemaining: number; enabledAt: string | null; lockedUntil: string | null; stepUpActive?: boolean };
 type Post<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
@@ -184,7 +185,7 @@ export function TwoFactorManager({ required, setupRequired, homePath }: { requir
   if (!status) return <p className="text-sm text-muted-foreground" role="status">読み込み中…</p>;
 
   const reasonText = required
-    ? "店長・給与担当は、従業員の給与や振込口座などの重要な情報を扱うため、2段階認証が必須です。パスワードが漏れても、認証アプリを持つ本人以外は操作できないようにします。"
+    ? "店長・給与担当は、従業員の給与や振込口座などの重要な情報を扱うため、2段階認証が必須です。パスワードが漏れても、パスキーや認証アプリを持つ本人以外は操作できないようにします。パスキーの利用をおすすめします。"
     : "2段階認証は任意です。設定すると、パスワードに加えて認証アプリのコードが必要になり、アカウントをより安全に守れます。";
 
   return (
@@ -197,17 +198,19 @@ export function TwoFactorManager({ required, setupRequired, homePath }: { requir
       {setupRequired && flow !== "codes" && (
         <Alert variant="warn">
           <AlertTitle>2段階認証の設定が必要です</AlertTitle>
-          <AlertDescription>設定が完了するまで、他の画面は利用できません。スマートフォンに認証アプリ(Google Authenticator・Microsoft Authenticator など)を用意してください。</AlertDescription>
+          <AlertDescription>設定が完了するまで、他の画面は利用できません。下の「パスキー」で設定するか、スマートフォンに認証アプリ(Google Authenticator・Microsoft Authenticator など)を用意してください。</AlertDescription>
         </Alert>
       )}
       {error && <Alert variant="error"><AlertDescription>{error}</AlertDescription></Alert>}
       {message && <Alert variant="success"><AlertDescription>{message}</AlertDescription></Alert>}
 
+      {required && <PasskeySection setupRequired={setupRequired} homePath={homePath} onChanged={() => { void load(); }} />}
+
       <section className="rounded-lg border border-border bg-card p-4" aria-labelledby="tf-status">
         <h2 id="tf-status" className="text-base font-bold">現在の状況</h2>
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-          <dt className="text-muted-foreground">2段階認証</dt>
-          <dd><span className={status.enabled ? "font-semibold text-primary" : "font-semibold text-warn-text"}>{status.enabled ? "✓ 有効" : "未設定"}</span>{required ? "(必須)" : "(任意)"}</dd>
+          <dt className="text-muted-foreground">認証アプリ</dt>
+          <dd><span className={status.enabled ? "font-semibold text-primary" : "font-semibold text-warn-text"}>{status.enabled ? "✓ 有効" : "未設定"}</span>{required ? "(2段階認証は必須。パスキーでも可)" : "(任意)"}</dd>
           {status.enabled && (<>
             <dt className="text-muted-foreground">回復コード</dt>
             <dd>未使用 {status.recoveryRemaining} 個{status.recoveryRemaining <= 2 && <span className="ml-1 text-warn-text">(残りが少なくなっています。再発行してください)</span>}</dd>

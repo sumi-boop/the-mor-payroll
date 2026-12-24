@@ -33,6 +33,8 @@ export const BODY_LIMITS = {
   stripeWebhook: 512 * 1024,
   /** 2FA(コード・パスワード) */
   twoFactor: 4 * 1024,
+  /** パスキー(WebAuthn の応答JSON。attestationObject・authenticatorData を含む) */
+  passkey: 32 * 1024,
   /** パスワード変更 */
   passwordChange: 8 * 1024,
   /** checkout(プランIDのみ) */

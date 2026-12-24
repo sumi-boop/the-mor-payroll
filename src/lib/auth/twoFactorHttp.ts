@@ -24,7 +24,7 @@ export const secondFactorFields = { code: z.string().max(32).optional(), recover
 /** 認証済み(2FA未完了も可)の利用者だけを通す。旧管理者(legacy)は2FAの対象外 */
 export async function openTwoFactorRequest<S extends z.ZodType>(
   request: Request,
-  opts: { schema?: S; allowStates: AuthState[]; method?: "GET" | "POST" }
+  opts: { schema?: S; allowStates: AuthState[]; method?: "GET" | "POST"; bodyLimit?: number }
 ): Promise<{ ctx: TfCtx; body: S extends z.ZodType ? z.infer<S> : undefined } | { error: NextResponse }> {
   if ((opts.method ?? "POST") === "POST" && !isSameOriginRequest(request.headers)) return { error: json({ error: "この操作を行う権限がありません" }, 403) };
   const auth = await requireApiPartialSession();
@@ -38,7 +38,7 @@ export async function openTwoFactorRequest<S extends z.ZodType>(
   if (opts.schema) {
     let raw: unknown;
     try {
-      raw = await readJsonBody(request, BODY_LIMITS.twoFactor);
+      raw = await readJsonBody(request, opts.bodyLimit ?? BODY_LIMITS.twoFactor);
     } catch (e) {
       if (e instanceof BodyLimitError) return { error: json({ error: e.message }, 413) };
       raw = undefined; // 不正なJSONは下の入力検証で400

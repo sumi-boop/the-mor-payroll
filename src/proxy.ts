@@ -76,7 +76,7 @@ async function gate(request: NextRequest, pathname: string) {
   // 2FA未完了のセッションは、検証・設定の画面とAPI以外に進めない(署名済みCookieの tf=false で判定。DBの状態確認は dal.ts)
   if (!session.tf && !isTwoFactorPath(pathname)) {
     if (pathname.startsWith("/api/")) {
-      return NextResponse.json({ error: "2段階認証が必要です。認証アプリのコードで確認してください", code: "two_factor_required" }, { status: 403 });
+      return NextResponse.json({ error: "2段階認証が必要です。パスキーまたは認証アプリのコードで確認してください", code: "two_factor_required" }, { status: 403 });
     }
     return NextResponse.redirect(new URL("/login/two-factor", request.url));
   }

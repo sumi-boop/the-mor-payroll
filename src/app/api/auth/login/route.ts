@@ -5,7 +5,7 @@ import { fail, guardPublic, json, limitBy, readJson } from "@/lib/auth/publicApi
 import { prisma } from "@/lib/db";
 import { findTenantUserByLogin } from "@/lib/talmo/authz";
 import { verifyPassword } from "@/lib/auth/password";
-import { createSession, credentialFingerprint } from "@/lib/auth/session";
+import { createSession, credentialFingerprint, newSessionId } from "@/lib/auth/session";
 import { recordAuditLog } from "@/lib/audit";
 import { requiresTwoFactor } from "@/lib/auth/twoFactorPolicy";
 
@@ -79,6 +79,7 @@ async function handle(request: NextRequest) {
     tf: !enabled && !mustSetUp,
     stepUpAt: null,
     authAt: Math.floor(Date.now() / 1000),
+    sid: newSessionId(),
   });
 
   // 第二要素が必要な利用者は、パスワードの確認だけでは「ログイン完了」としない(完了は two_factor_verified として別に残る)

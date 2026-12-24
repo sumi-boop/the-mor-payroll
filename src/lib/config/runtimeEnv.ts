@@ -12,6 +12,7 @@
  * 秘密の値はメッセージにもログにも出さない(環境変数の「名前」と理由だけ)。
  */
 import { describeUrl, isEncryptedMode, LOOPBACK, readDbLimits } from "./dbConfig";
+import { loadWebAuthnConfig } from "./webauthnEnv";
 
 export type Issue = { code: string; severity: "error" | "warn"; message: string };
 export type EnvCheck = { ok: boolean; production: boolean; issues: Issue[] };
@@ -156,6 +157,12 @@ export function validateRuntimeEnv(env: NodeJS.ProcessEnv, opts: ValidateOptions
   // --- 公開URL ---
   const base = env.TALMO_PUBLIC_BASE_URL?.trim();
   if (base && !/^https:\/\/[^/\s]+$/.test(base)) err("public_base_url_not_https", "TALMO_PUBLIC_BASE_URL は https の origin(パス・末尾スラッシュなし)にしてください");
+
+  // --- パスキー(WebAuthn)。未設定は警告(パスキーが使えないだけ。TOTP・既存アカウントは従来どおり)。設定があって不正なら起動拒否 ---
+  const wa = loadWebAuthnConfig(env);
+  if (!wa.ok && wa.reason === "unset") warn("webauthn_unconfigured", "TALMO_WEBAUTHN_RP_ID / TALMO_WEBAUTHN_ORIGINS が未設定です(店長・給与担当のパスキーは使えません。認証アプリ(TOTP)は従来どおり使えます)");
+  else if (!wa.ok) err("webauthn_config_invalid", `パスキーの設定が正しくありません(${wa.problems.join(", ")})。TALMO_WEBAUTHN_RP_ID は小文字のドメイン名、TALMO_WEBAUTHN_ORIGINS は RP ID と同じドメイン配下の https の origin(カンマ区切り)にしてください`);
+  else if (base && !wa.config.origins.includes(base)) warn("webauthn_origin_vs_public_base", "TALMO_PUBLIC_BASE_URL が TALMO_WEBAUTHN_ORIGINS に含まれていません(公開URLでパスキーを使えません)");
 
   return { ok: !issues.some((i) => i.severity === "error"), production, issues };
 }

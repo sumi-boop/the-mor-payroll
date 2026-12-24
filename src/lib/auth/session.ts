@@ -1,6 +1,7 @@
 import "server-only";
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
+import { randomBytes } from "node:crypto";
 
 const SESSION_COOKIE = "mor_session";
 export const SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8時間(2FA完了済み)
@@ -47,7 +48,16 @@ export type SessionPayload = {
    * 明示的に許可された入口(個人のシフト・希望・打刻)以外では常に未ログインとして扱う(src/lib/auth/dal.ts)。
    */
   scope?: "personal";
+  /**
+   * ログイン・端末復旧のたびに作る、署名済みのランダムなセッション識別子(任意。無い既存のセッションはそのまま有効だが、パスキーの操作には再ログインが必要)。
+   * 同じ秒に始まった別のセッションを区別するためのもの(パスキーのチャレンジの結び付き)。再発行では引き継ぐ。有効期間の判定には使わない(それは authAt)。
+   * 個人の範囲のセッションに付いていても、パスキーの操作や特権の判断には使われない(個人の範囲は通常の入口で常に未ログイン扱い)
+   */
+  sid?: string;
 };
+
+/** 新しいセッション識別子(128ビットのランダム値, base64url) */
+export const newSessionId = (): string => randomBytes(16).toString("base64url");
 
 /** この復旧セッションで、本人情報・振込口座・給与明細に step-up を必須にするか */
 export function isRestoredSession(session: { trustedDeviceId?: string }): boolean {
@@ -101,7 +111,8 @@ export async function decryptSession(
       (payload.trustedDeviceId === undefined || (typeof payload.trustedDeviceId === "string" && payload.trustedDeviceId.length >= 8 && payload.trustedDeviceId.length <= 64)) &&
       // 個人の範囲の印: 値は "personal" だけ。第二要素の確認(step-up)・端末保持とは両立しない(不正な組み合わせは無効)
       (payload.scope === undefined ||
-        (payload.scope === "personal" && payload.tf === false && payload.stepUpAt === null && payload.trustedDeviceId === undefined))
+        (payload.scope === "personal" && payload.tf === false && payload.stepUpAt === null && payload.trustedDeviceId === undefined)) &&
+      (payload.sid === undefined || (typeof payload.sid === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(payload.sid)))
     ) {
       return {
         userId: payload.userId,
@@ -116,6 +127,7 @@ export async function decryptSession(
         authAt: payload.authAt,
         ...(typeof payload.trustedDeviceId === "string" ? { trustedDeviceId: payload.trustedDeviceId } : {}),
         ...(payload.scope === "personal" ? { scope: "personal" as const } : {}),
+        ...(typeof payload.sid === "string" ? { sid: payload.sid } : {}),
       };
     }
     return null;

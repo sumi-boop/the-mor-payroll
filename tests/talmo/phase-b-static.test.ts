@@ -46,7 +46,7 @@ describe("生SQLと RLS を越える読取の入口", () => {
     expect(users.sort()).toEqual(
       [
         "src/lib/talmo/authz.ts", "src/lib/talmo/tenantContext.ts", "src/lib/billing/db.ts", "src/lib/billing/webhookDb.ts", "src/lib/billing/health.ts",
-        "src/lib/auth/accountDb.ts", "src/lib/auth/twoFactorDb.ts", "src/lib/auth/trustedDeviceDb.ts", "src/lib/notify/notifyDb.ts", "src/lib/talmo/punchDb.ts", "src/lib/talmo/shiftDb.ts",
+        "src/lib/auth/accountDb.ts", "src/lib/auth/twoFactorDb.ts", "src/lib/auth/trustedDeviceDb.ts", "src/lib/auth/passkeyDb.ts", "src/lib/notify/notifyDb.ts", "src/lib/talmo/punchDb.ts", "src/lib/talmo/shiftDb.ts",
       ].sort()
     );
     const trustedDeviceDb = read("src/lib/auth/trustedDeviceDb.ts");
@@ -116,8 +116,8 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
     const tenant = models.filter((m) => !m.legacy && m.name !== "Company" && !m.name.startsWith("Billing"));
     expect(tenant.some((m) => m.name === "CommuteRequest")).toBe(true);
     expect(tenant.some((m) => m.name === "EmployeeLegalHoliday")).toBe(true);
-    expect(tenant.some((m) => m.name === "UserPayrollAccess")).toBe(true);
-    expect(tenant.length).toBe(43);
+    for (const name of ["UserPayrollAccess", "AdminPasskey", "AdminPasskeyChallenge"]) expect(tenant.some((m) => m.name === name), name).toBe(true);
+    expect(tenant.length).toBe(45);
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);

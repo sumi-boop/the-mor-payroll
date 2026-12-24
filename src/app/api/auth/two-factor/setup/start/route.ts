@@ -2,6 +2,9 @@ import { z } from "zod";
 import { openTwoFactorRequest, checkSecondFactor, json, reconfirmPassword, secondFactorFields } from "@/lib/auth/twoFactorHttp";
 import { getTwoFactorStatus, startSetup } from "@/lib/auth/twoFactor";
 import { isTotpEncryptionConfigured } from "@/lib/auth/totpCrypto";
+import { getPartialSession } from "@/lib/auth/dal";
+import { isStepUpFresh } from "@/lib/auth/session";
+import { STEP_UP_REQUIRED_BODY } from "@/lib/auth/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -21,6 +24,10 @@ export async function POST(request: Request) {
   if (status.enabled) {
     const { error } = await checkSecondFactor(ctx, body, "setup");
     if (error) return error;
+  }
+  // パスキーだけを持つ利用者が認証アプリを追加する場合も、「すでに第二要素がある」ので、直近のstep-up(パスキーまたはTOTP)が済んだ2FA完了済みセッションだけに許す
+  else if (((await getPartialSession())?.passkeyCount ?? 0) > 0 && !(ctx.state === "ok" && isStepUpFresh(ctx.session))) {
+    return json(STEP_UP_REQUIRED_BODY, 403);
   }
   const out = await startSetup(ctx.user);
   return json({ ok: true, reset: status.enabled, secret: out.secret, otpauthUri: out.otpauthUri });

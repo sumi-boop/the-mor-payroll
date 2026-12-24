@@ -5,8 +5,8 @@ import { getPartialSession, type AuthState, type ValidatedSession } from "./dal"
 
 const NO_STORE = { "Cache-Control": "no-store, private" } as const;
 
-export const TWO_FACTOR_REQUIRED_BODY = { error: "2段階認証が必要です。認証アプリのコードで確認してください", code: "two_factor_required" } as const;
-export const STEP_UP_REQUIRED_BODY = { error: "この操作には追加の本人確認が必要です。認証アプリのコードを入力してください", code: "step_up_required" } as const;
+export const TWO_FACTOR_REQUIRED_BODY = { error: "2段階認証が必要です。パスキーまたは認証アプリのコードで確認してください", code: "two_factor_required" } as const;
+export const STEP_UP_REQUIRED_BODY = { error: "この操作には追加の本人確認が必要です。パスキーまたは認証アプリのコードで確認してください", code: "step_up_required" } as const;
 
 /** 2FA完了済みのセッションだけ通す(既定)。2FA未完了は403(code: two_factor_required) */
 export async function requireApiSession(): Promise<{ session: SessionPayload } | { error: NextResponse }> {

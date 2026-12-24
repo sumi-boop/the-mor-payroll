@@ -11,18 +11,23 @@ import { isEligiblePersonalUser } from "@/lib/talmo/personalScope";
 /**
  * セッションの2FA状態(DBの現在値で決める。Cookieの値は「この版の2FAを完了したか」の申告にだけ使う)
  *  - ok              : 業務へ進める(2FA不要、または完了済み)
- *  - verify_required : 2FAが有効だが、このセッションでは未確認 → /login/two-factor
+ *  - verify_required : 2FA(TOTP またはパスキー)が有効だが、このセッションでは未確認 → /login/two-factor
  *  - setup_required  : 店長・給与担当で2FA未設定 → /account/two-factor(設定するまで業務へ進めない)
  */
 export type AuthState = "ok" | "verify_required" | "setup_required";
 
 export { requiresTwoFactor };
 
-/** payrollAccess: 店長への給与管理の明示付与(毎リクエストDBの現在値。Cookieには入れない。付与・取消は sessionVersion も増やす。個人セッションは常に false) */
+/**
+ * payrollAccess: 店長への給与管理の明示付与(毎リクエストDBの現在値。Cookieには入れない。付与・取消は sessionVersion も増やす。個人セッションは常に false)。
+ * totpEnabled / passkeyCount: 2FAの方法の選択用(DBの現在値)。twoFactorEnabled はどちらかが有効なら true
+ */
 export type ValidatedSession = {
   session: SessionPayload;
   state: AuthState;
   twoFactorEnabled: boolean;
+  totpEnabled: boolean;
+  passkeyCount: number;
   companyId: string | null;
   payrollAccess: boolean;
   /** 「従業員としてログイン」の個人セッション(店長のまま、個人のシフト・希望・打刻だけ)。通常の入口(getPartialSession 等)は常に未ログインとして扱う */
@@ -42,7 +47,7 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
     });
     if (!legacy?.isActive) return null;
     if ((await credentialFingerprint(legacy.passwordHash)) !== session.credentialVersion) return null;
-    return { session: { ...session, role: legacy.role }, state: "ok", twoFactorEnabled: false, companyId: null, payrollAccess: false };
+    return { session: { ...session, role: legacy.role }, state: "ok", twoFactorEnabled: false, totpEnabled: false, passkeyCount: 0, companyId: null, payrollAccess: false };
   }
   const user = await findTenantUserById(prisma, session.userId);
   if (!user?.isActive) return null;
@@ -53,7 +58,7 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
   // 役割はDBの現在値(店長)のまま。通常の入口はこのセッションを受け付けない(下の getPartialSession)
   if (session.scope === "personal") {
     if (!(await isEligiblePersonalUser(prisma, user))) return null;
-    return { session: { ...session, role: user.role }, state: "ok", twoFactorEnabled: user.twoFactorEnabled, companyId: user.companyId, payrollAccess: false, personal: true };
+    return { session: { ...session, role: user.role }, state: "ok", twoFactorEnabled: user.twoFactorEnabled, totpEnabled: user.totpEnabled, passkeyCount: user.passkeyCount, companyId: user.companyId, payrollAccess: false, personal: true };
   }
   // 端末保持から復旧したセッションは、その端末がいまも有効(未失効・期限内・本人と法人が一致)であることを毎回DBで確認する。
   // ログアウトで失効すれば、同時の復旧で発行された業務Cookieも使えない。端末を持たない従来のセッションは対象外(従来どおり)
@@ -63,7 +68,7 @@ async function loadValidatedSession(): Promise<ValidatedSession | null> {
   if (user.twoFactorEnabled) state = session.tf ? "ok" : "verify_required";
   else if (requiresTwoFactor(user.role)) state = "setup_required"; // 2FA未設定の特権ロールは、tf の値にかかわらず業務へ進めない
   const payrollAccess = user.role === "manager" && (await findPayrollAccess(prisma, user.id, session.sessionVersion));
-  return { session: { ...session, role: user.role }, state, twoFactorEnabled: user.twoFactorEnabled, companyId: user.companyId, payrollAccess };
+  return { session: { ...session, role: user.role }, state, twoFactorEnabled: user.twoFactorEnabled, totpEnabled: user.totpEnabled, passkeyCount: user.passkeyCount, companyId: user.companyId, payrollAccess };
 }
 
 /** 1リクエスト内で1回だけDBを引く(個人セッションも含む。直接使わない。下の2つの入口を通す) */

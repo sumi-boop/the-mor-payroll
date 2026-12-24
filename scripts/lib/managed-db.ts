@@ -34,7 +34,7 @@ export const NOTIFY_ACCOUNT_POLICIES: Array<[string, string]> = [
  * 2FA(TOTP秘密の暗号文・回復コードhash)と break-glass の記録。RLSは有効だが、ポリシーも表権限もどのロールにも無い。
  * 読み書きは SECURITY DEFINER の DB関数(app_auth.two_factor_* は本人の検証済みコンテキスト内の talmo_app だけ / app_auth.break_glass_execute は talmo_batch だけ)。
  */
-export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access"] as const;
+export const FUNCTION_ONLY_TABLES = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access", "admin_passkeys", "admin_passkey_challenges"] as const;
 
 export const TENANT_TABLES = [
   "users", "employees", "stores", "store_managers", "employee_stores", "fixed_shifts",
@@ -267,6 +267,7 @@ export const RELATIONS_ADDED_BY: Record<string, string[]> = {
   "20261217000700_two_factor_auth": ["public.user_two_factor", "public.two_factor_recovery_codes", "public.break_glass_events", "app_private.break_glass_approver"],
   "20261217000900_dynamic_qr_punch": ["public.punch_display_sessions", "public.punch_reviews"],
   "20261217001000_trusted_devices": ["public.trusted_devices"],
+  "20261224000400_admin_passkeys": ["public.admin_passkeys", "public.admin_passkey_challenges"],
   "20261217000200_billing_stripe": ["public.billing_accounts", "public.billing_checkout_sessions", "app_billing.webhook_events"],
 };
 
