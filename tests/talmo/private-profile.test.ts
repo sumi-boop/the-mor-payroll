@@ -93,12 +93,27 @@ describe("本人の保存・取得", () => {
     expect(full).toContain(`"${ACCT}"`);
   });
 
-  it("現住所が住民票と同じなら、現住所の入力は保存しない。異なる場合は分割項目が必須になる", async () => {
+  it("現住所が住民票と同じなら、現住所の入力は保存しない。異なる現住所が空でも住所は任意なので完了のまま", async () => {
     const r = json(await save(w.emp1, { currentSameAsResident: true, currentPrefecture: "大阪府", currentCity: "大阪市", currentStreet: "x", currentPostalCode: "5300001" }));
     expect(r.complete).toBe(true);
     const diff = json(await save(w.emp1, { expectedVersion: 1, currentSameAsResident: false }));
-    expect(diff.complete).toBe(false);
-    expect(diff.missing).toEqual(["住所"]);
+    expect(diff.complete).toBe(true);
+    expect(diff.missing).toEqual([]);
+  });
+
+  it("住民票・現住所とも空のまま通常のAPI保存でき、get/status/給与担当の一覧すべてで完了(住所は任意)", async () => {
+    const blank = { postalCode: "", prefecture: "", city: "", street: "", building: "", currentSameAsResident: false, currentPostalCode: "", currentPrefecture: "", currentCity: "", currentStreet: "", currentBuilding: "" };
+    const r = json(await save(w.emp1, blank));
+    expect(r).toMatchObject({ saved: true, version: 1, complete: true, missing: [] });
+    const got = json(await call(w.emp1, "GET", "employee/private-profile"));
+    expect(got).toMatchObject({ exists: true, complete: true, missing: [] });
+    expect(got.profile).toMatchObject({ postalCode: "", street: "" });
+    const st = json(await call(w.emp1, "GET", "employee/private-profile/status"));
+    expect(st).toMatchObject({ complete: true, missing: [] });
+    expect(st.items.map((i: { key: string }) => i.key)).toEqual(["identity", "station", "bank"]);
+    const list = json(await call(w.payA, "GET", "payroll/private-profiles"));
+    expect(list.employees.find((e: { employeeId: string }) => e.employeeId === employeeId(w.emp1))).toMatchObject({ registered: true, complete: true, missing: [] });
+    expect(list.completeCount).toBe(1);
   });
 
   it("不正な入力・未知のキー(マイナンバー・法人ID・従業員ID)は400で、保存されない", async () => {
@@ -501,7 +516,7 @@ describe("ホームの入力状況(employee/private-profile/status): 状態だ�
   it("未登録は全項目が未。保存後は済になり、住所・口座番号・氏名などの値は応答に一切含まれない", async () => {
     const none = json(await call(w.emp1, "GET", "employee/private-profile/status"));
     expect(none).toMatchObject({ applicable: true, exists: false, version: 0, complete: false, bankAccountConfigured: false });
-    expect(none.items.map((i: { key: string; done: boolean }) => [i.key, i.done])).toEqual([["identity", false], ["address", false], ["station", false], ["bank", false]]);
+    expect(none.items.map((i: { key: string; done: boolean }) => [i.key, i.done])).toEqual([["identity", false], ["station", false], ["bank", false]]);
 
     await save(w.emp1);
     const done = json(await call(w.emp1, "GET", "employee/private-profile/status"));

@@ -395,7 +395,7 @@ async function main() {
     // 未登録の項目: 本人の保存済み完了状況(DB)と一致する項目だけが「未登録」として並ぶ
     await waitFor(`document.querySelector('[data-testid=home-profile]')`, "個人情報の入力状況");
     const c = (await adminDb!.query<{ completeness: number }>(`SELECT p.completeness FROM employee_private_profiles p JOIN users u ON u."employeeId" = p."employeeId" WHERE u."loginId" = 'emp-a1'`)).rows[0]?.completeness ?? 0;
-    const want = [["identity", 1], ["address", 2], ["station", 4], ["bank", 16]].filter(([, bit]) => !((c as number) & (bit as number))).map(([k]) => k as string);
+    const want = [["identity", 1], ["station", 4], ["bank", 16]].filter(([, bit]) => !((c as number) & (bit as number))).map(([k]) => k as string);
     const got = await ev<string[]>(`[...document.querySelectorAll('[data-testid^=home-missing-]')].map(e=>e.getAttribute('data-testid').slice('home-missing-'.length))`);
     if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`未登録の項目が保存状況と違う: 画面=${got} / 期待=${want}`);
     if (want.length === 0 && !(await ev<boolean>(`!!document.querySelector('[data-testid=home-profile-complete]')`))) throw new Error("すべて登録済みの表示がない");

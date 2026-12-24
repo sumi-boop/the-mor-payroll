@@ -90,17 +90,17 @@ export function normalizeStored(raw: unknown): ProfilePayload {
 }
 
 /**
- * 入力完了状況のbitset。1=本人情報 2=住所 4=最寄駅 8=(旧)連絡先 16=振込口座。
- * 登録完了に必要なのは 1・2・4・16。8(旧「電話・メール」)は、電話番号を使わなくなったため必須から外した
- * (個人メールは任意の自己申告。入力があれば参考として立てるだけ)。保存済みの旧データは bit 8 の有無にかかわらず、必須の4つだけで判定する。
+ * 入力完了状況のbitset。1=本人情報 2=住所(任意・入力済みの参考) 4=最寄駅 8=(旧)連絡先(任意) 16=振込口座。
+ * 登録完了に必要なのは 1・4・16 だけ。住所(bit 2)は任意で、空のままでも未入力・未完了として扱わない
+ * (住民票・現住所とも全項目がそろっているときだけ参考として bit 2 を立てる)。8(旧「電話・メール」)も同様に必須外。
+ * 保存済みの旧データは bit 2・8 の有無にかかわらず、必須の3つだけで判定する(ビットの意味・保存値は変えない)。
  */
 export const COMPLETENESS_BITS = [
   { bit: 1, key: "identity", label: "氏名・カナ・生年月日" },
-  { bit: 2, key: "address", label: "住所" },
   { bit: 4, key: "station", label: "最寄駅" },
   { bit: 16, key: "bank", label: "振込口座" },
 ] as const;
-export const COMPLETE_ALL = 1 | 2 | 4 | 16;
+export const COMPLETE_ALL = 1 | 4 | 16;
 /** 保存済みの完了状況(旧データ含む)が「すべて登録済み」か */
 export const isComplete = (completeness: number) => (completeness & COMPLETE_ALL) === COMPLETE_ALL;
 
@@ -155,7 +155,7 @@ export function completenessOf(p: ProfilePayload): number {
   if (filled(p.name, p.nameKana, p.birthDate)) bits |= 1;
   const resident = filled(p.postalCode, p.prefecture, p.city, p.street);
   const current = p.currentSameAsResident || filled(p.currentPostalCode, p.currentPrefecture, p.currentCity, p.currentStreet);
-  if (resident && current) bits |= 2;
+  if (resident && current) bits |= 2; // 参考(任意。必須ではない)
   if (filled(p.stationName)) bits |= 4;
   if (filled(p.email)) bits |= 8; // 参考(必須ではない)
   if (hasCompleteBank(p)) bits |= 16;

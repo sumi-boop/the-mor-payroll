@@ -94,17 +94,17 @@ export function PrivateProfilePanel() {
     <form onSubmit={save} className="flex flex-col gap-6" autoComplete="off">
       <Section title="入力状況">
         <div className="flex flex-wrap items-center gap-2">
-          {complete ? <StateBadge kind="ok">すべて入力済み</StateBadge> : <StateBadge kind="warn">未入力の項目があります</StateBadge>}
+          {complete ? <StateBadge kind="ok">必須項目は入力済み</StateBadge> : <StateBadge kind="warn">未入力の必須項目があります</StateBadge>}
           {version > 0 && <StateBadge kind="done">保存済み</StateBadge>}
         </div>
         {missing.length > 0 && (
-          <p className="mt-2 text-sm text-warn-text">未入力: {missing.join("、")}</p>
+          <p className="mt-2 text-sm text-warn-text">未入力(必須): {missing.join("、")}</p>
         )}
         <p className="mt-2 text-xs text-muted-foreground">
           入力した内容は暗号化して保存され、本人と給与担当者だけが扱います(店長には表示されません)。マイナンバーはこの画面では入力しません。
         </p>
         <p className="mt-1 text-xs text-muted-foreground" data-testid="pp-required-legend">
-          <span className="font-semibold text-foreground">※</span> は、「すべて入力済み」になるために必要な項目です。途中まででも保存できます。ついていない項目は任意です。
+          <span className="font-semibold text-foreground">※</span> は、「必須項目は入力済み」になるために必要な項目です。途中まででも保存できます。ついていない項目(住所を含む)は任意です。
         </p>
       </Section>
 
@@ -116,27 +116,27 @@ export function PrivateProfilePanel() {
         </div>
       </Section>
 
-      <Section title="住民票の住所">
+      <Section title="住民票の住所(任意)">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="郵便番号(7桁)※" htmlFor="pp-zip"><Input id="pp-zip" inputMode="numeric" maxLength={8} placeholder="1234567" {...text("postalCode")} /></Field>
-          <Field label="都道府県※" htmlFor="pp-pref"><Input id="pp-pref" maxLength={10} placeholder="東京都" {...text("prefecture")} /></Field>
-          <Field label="市区町村※" htmlFor="pp-city"><Input id="pp-city" maxLength={60} {...text("city")} /></Field>
-          <Field label="町名・番地※" htmlFor="pp-street"><Input id="pp-street" maxLength={100} {...text("street")} /></Field>
+          <Field label="郵便番号(7桁)" htmlFor="pp-zip"><Input id="pp-zip" inputMode="numeric" maxLength={8} placeholder="1234567" {...text("postalCode")} /></Field>
+          <Field label="都道府県" htmlFor="pp-pref"><Input id="pp-pref" maxLength={10} placeholder="東京都" {...text("prefecture")} /></Field>
+          <Field label="市区町村" htmlFor="pp-city"><Input id="pp-city" maxLength={60} {...text("city")} /></Field>
+          <Field label="町名・番地" htmlFor="pp-street"><Input id="pp-street" maxLength={100} {...text("street")} /></Field>
           <Field label="建物名・部屋番号(任意)" htmlFor="pp-bldg" className="sm:col-span-2"><Input id="pp-bldg" maxLength={100} {...text("building")} /></Field>
         </div>
       </Section>
 
-      <Section title="現住所">
+      <Section title="現住所(任意)">
         <label className="flex min-h-10 items-center gap-2 text-sm">
           <Checkbox checked={f.currentSameAsResident} onCheckedChange={(v) => set({ currentSameAsResident: v === true })} aria-label="現住所は住民票の住所と同じ" />
           現住所は住民票の住所と同じ
         </label>
         {!f.currentSameAsResident && (
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <Field label="郵便番号(7桁)※" htmlFor="pp-czip"><Input id="pp-czip" inputMode="numeric" maxLength={8} {...text("currentPostalCode")} /></Field>
-            <Field label="都道府県※" htmlFor="pp-cpref"><Input id="pp-cpref" maxLength={10} {...text("currentPrefecture")} /></Field>
-            <Field label="市区町村※" htmlFor="pp-ccity"><Input id="pp-ccity" maxLength={60} {...text("currentCity")} /></Field>
-            <Field label="町名・番地※" htmlFor="pp-cstreet"><Input id="pp-cstreet" maxLength={100} {...text("currentStreet")} /></Field>
+            <Field label="郵便番号(7桁)" htmlFor="pp-czip"><Input id="pp-czip" inputMode="numeric" maxLength={8} {...text("currentPostalCode")} /></Field>
+            <Field label="都道府県" htmlFor="pp-cpref"><Input id="pp-cpref" maxLength={10} {...text("currentPrefecture")} /></Field>
+            <Field label="市区町村" htmlFor="pp-ccity"><Input id="pp-ccity" maxLength={60} {...text("currentCity")} /></Field>
+            <Field label="町名・番地" htmlFor="pp-cstreet"><Input id="pp-cstreet" maxLength={100} {...text("currentStreet")} /></Field>
             <Field label="建物名・部屋番号(任意)" htmlFor="pp-cbldg" className="sm:col-span-2"><Input id="pp-cbldg" maxLength={100} {...text("currentBuilding")} /></Field>
           </div>
         )}

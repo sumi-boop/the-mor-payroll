@@ -81,7 +81,7 @@ export function PrivateProfilesPanel() {
     <>
       <Section title="入力状況">
         <p className="text-sm">
-          在籍 {data.total}人のうち、すべて入力済み <span className="font-bold tabular-nums">{data.completeCount}</span>人
+          在籍 {data.total}人のうち、必須項目が入力済み <span className="font-bold tabular-nums">{data.completeCount}</span>人
         </p>
         <p className="mt-1 text-xs text-muted-foreground">口座番号は表示しません。マイナンバーは扱いません。</p>
       </Section>
@@ -97,7 +97,7 @@ export function PrivateProfilesPanel() {
                 />
                 <div className="min-w-0 flex-1">
                   <p className="font-semibold">{e.employeeNumber ? `${e.employeeNumber} ` : ""}{e.name}</p>
-                  {!e.registered ? <p className="text-xs text-warn-text">未登録</p> : e.complete ? <p className="text-xs text-muted-foreground">すべて入力済み</p> : <p className="text-xs text-warn-text">未入力: {e.missing.join("、")}</p>}
+                  {!e.registered ? <p className="text-xs text-warn-text">未登録</p> : e.complete ? <p className="text-xs text-muted-foreground">必須項目は入力済み</p> : <p className="text-xs text-warn-text">未入力(必須): {e.missing.join("、")}</p>}
                 </div>
                 {e.registered ? (e.complete ? <StateBadge kind="ok">入力済み</StateBadge> : <StateBadge kind="warn">一部未入力</StateBadge>) : <StateBadge kind="warn">未登録</StateBadge>}
               </li>

@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { randomBytes } from "node:crypto";
 import { PiiCryptoError, decryptPii, encryptPii, isPiiEncryptionConfigured, currentKeyVersion } from "./pii";
-import { EMPTY_PROFILE, buildCsv, completenessOf, csvCell, saveProfileInput, toView } from "./privateProfile";
+import { EMPTY_PROFILE, buildCsv, completenessOf, csvCell, isComplete, missingLabels, saveProfileInput, toView } from "./privateProfile";
 import { isSameOriginRequest } from "./csrf";
 import { checkRateLimit, resetRateLimits } from "./rateLimit";
 
@@ -132,6 +132,20 @@ describe("入力検証(Zod strict)", () => {
     expect(completenessOf(EMPTY_PROFILE)).toBe(0);
     expect(completenessOf(saveProfileInput.parse(valid) as never)).toBe(31);
     expect(completenessOf({ ...(saveProfileInput.parse(valid) as never as typeof EMPTY_PROFILE), currentSameAsResident: false })).toBe(31 - 2);
+  });
+  it("住所は任意: 空のまま保存でき、未入力・未完了にならない。入力した住所の検証は残り、旧データ(bit 2なし)も完了のまま", () => {
+    const blank = saveProfileInput.parse({ ...valid, postalCode: "", prefecture: "", city: "", street: "", building: "" });
+    expect(blank.postalCode).toBe("");
+    const c = completenessOf(blank as never);
+    expect(c).toBe(31 - 2); // bit 2 は「住所入力済み」の参考のまま
+    expect(isComplete(c)).toBe(true);
+    expect(missingLabels(c)).toEqual([]);
+    expect(missingLabels(1 | 4 | 16)).toEqual([]); // 旧データ
+    expect(isComplete(31)).toBe(true);
+    expect(missingLabels(0)).not.toContain("住所");
+    expect(missingLabels(0)).toEqual(["氏名・カナ・生年月日", "最寄駅", "振込口座"]);
+    expect(saveProfileInput.safeParse({ ...valid, postalCode: "12345" }).success).toBe(false);
+    expect(saveProfileInput.safeParse({ ...valid, currentSameAsResident: false, currentPostalCode: "abc" }).success).toBe(false);
   });
 });
 

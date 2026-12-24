@@ -182,11 +182,12 @@ describe("当月の勤務集計(実働時間・勤務日数)", () => {
 });
 
 describe("個人情報: 電話番号の廃止と完了判定の互換", () => {
-  it("必須は 本人情報・住所・最寄駅・振込口座。電話・メールが空でも完了。旧データ(bit 8 あり/なし)も同じ判定", () => {
-    expect(COMPLETE_ALL).toBe(1 | 2 | 4 | 16);
+  it("必須は 本人情報・最寄駅・振込口座(住所は任意)。電話・メールが空でも完了。旧データ(bit 8 あり/なし)も同じ判定", () => {
+    expect(COMPLETE_ALL).toBe(1 | 4 | 16);
     expect(isComplete(31)).toBe(true); // 旧: 電話・メールまで入力済み
     expect(isComplete(23)).toBe(true); // 旧データで連絡先なし = いまは完了
     expect(isComplete(15)).toBe(false); // 口座なし
+    expect(isComplete(1 | 4 | 16)).toBe(true); // 住所なしでも完了
     expect(missingLabels(23)).toEqual([]);
     expect(missingLabels(7)).toEqual(["振込口座"]);
     const full = { ...EMPTY_PROFILE, name: "a", nameKana: "ア", birthDate: "1990-01-01", postalCode: "1000001", prefecture: "東京都", city: "千代田区", street: "1-1", stationName: "東京", bankCode: "0001", bankName: "b", branchCode: "001", branchName: "c", accountType: "ordinary" as const, accountNumber: "1234567", accountHolderKana: "ア" };

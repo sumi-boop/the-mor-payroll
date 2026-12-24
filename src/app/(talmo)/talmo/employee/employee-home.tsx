@@ -4,7 +4,7 @@
  * 従業員のホーム: 今日の日付と打刻状況、来店時のQR導線、シフト・希望提出への近道、未登録の個人情報。
  * - 個人情報は「状態」だけを使う(employee/private-profile/status)。住所・連絡先・口座などの値はこの画面に届かない。
  * - 取得に失敗したときは「未登録」とは表示しない(取得できなかったことだけを伝える)。従業員との紐付けが無い人には入力状況を出さない。
- * - 任意項目(建物名・路線名)は未登録として扱わない(サーバーの完了状況に含まれないため)。
+ * - 任意項目(住所・建物名・路線名)は未登録として扱わない(サーバーの完了状況に含まれないため)。
  * - 通信できないときに打刻・保存はしない(この画面は読み取り専用)。
  */
 import { useEffect, useState } from "react";
@@ -28,7 +28,6 @@ const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中"
 /** 未登録の項目をタップしたとき、個人情報の画面で最初に入力する欄 */
 export const PROFILE_FOCUS: Record<string, string> = {
   identity: "pp-name",
-  address: "pp-zip",
   station: "pp-station",
   bank: "pp-bcode",
 };
@@ -284,7 +283,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
         <section className={card} aria-labelledby="home-profile-title" data-testid="home-profile">
           <h2 id="home-profile-title" className={cardTitle}>個人情報・振込口座</h2>
           {profile.s.data.complete ? (
-            <p className="text-sm" data-testid="home-profile-complete">すべて登録済みです。</p>
+            <p className="text-sm" data-testid="home-profile-complete">必須の項目はすべて登録済みです。</p>
           ) : (
             <>
               <ul className="divide-y divide-talmo-divider">
