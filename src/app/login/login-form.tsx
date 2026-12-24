@@ -70,12 +70,12 @@ export function LoginForm({ tryRestore = false, next }: { tryRestore?: boolean; 
   const [loading, setLoading] = useState(false);
   const restoring = useDeviceRestore(tryRestore, next);
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent, endpoint = "/api/auth/login") {
     e.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/auth/login", {
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ loginId, password }),
@@ -135,6 +135,13 @@ export function LoginForm({ tryRestore = false, next }: { tryRestore?: boolean; 
       <Button type="submit" disabled={loading} className="mt-2 h-12 text-base">
         {loading ? "ログイン中..." : "ログイン"}
       </Button>
+      {/* 店長が、自分のシフト・希望・打刻だけをパスワードのみで使う入口。店長・給与の業務は上の通常のログイン(2段階認証)が必要 */}
+      <div className="mt-2 flex flex-col gap-1.5 border-t border-border pt-4">
+        <Button type="button" variant="outline" disabled={loading} className="h-12 text-base" onClick={(e) => void handleSubmit(e, "/api/auth/login/personal")}>
+          店長のシフト・打刻用
+        </Button>
+        <p className="text-xs text-muted-foreground">従業員紐付けのある店長が、自分のシフト・打刻だけ使う入口です(パスワードのみ)。</p>
+      </div>
     </form>
   );
 }

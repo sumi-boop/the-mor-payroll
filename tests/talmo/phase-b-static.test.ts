@@ -62,7 +62,7 @@ describe("生SQLと RLS を越える読取の入口", () => {
     expect(sqlUsers).toEqual(["src/lib/talmo/authz.ts"]);
     const callers = srcFiles.filter((f) => /findTenantUserBy(Id|Login)\(/.test(read(f)) && f !== "src/lib/talmo/authz.ts");
     expect(callers.sort()).toEqual(
-      ["src/app/api/auth/change-password/route.ts", "src/app/api/auth/login/route.ts", "src/lib/audit.ts", "src/lib/auth/dal.ts", "src/lib/auth/twoFactorHttp.ts"].sort()
+      ["src/app/api/auth/change-password/route.ts", "src/app/api/auth/login/personal/route.ts", "src/app/api/auth/login/route.ts", "src/lib/audit.ts", "src/lib/auth/dal.ts", "src/lib/auth/twoFactorHttp.ts", "src/lib/talmo/personalScope.ts"].sort()
     );
   });
 

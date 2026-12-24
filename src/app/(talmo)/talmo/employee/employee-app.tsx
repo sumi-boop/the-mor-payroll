@@ -30,6 +30,8 @@ const PUNCH_LABEL: Record<string, string> = { clock_in: "出勤", break_start: "
 const STATE_LABEL = { off: "勤務外", working: "勤務中", break: "休憩中" } as const;
 
 /** 画面の種類。home=既定。more=スマホの「その他」メニュー(PCでは使わない) */
+/** 個人セッション(「従業員としてログイン」)で使う画面: 打刻・希望提出・シフトだけ */
+const PERSONAL_TAB_KEYS = ["punch", "prefs", "shifts"];
 const TAB_KEYS = ["home", "punch", "prefs", "shifts", "fix", "slips", "commute", "private", "more"];
 /** スマホの「その他」の下に置く画面 */
 const MORE_ITEMS = [
@@ -52,6 +54,11 @@ const BOTTOM_NAV = [
   { value: "more", label: "その他", Icon: Ellipsis },
 ] as const;
 
+const PERSONAL_BOTTOM_NAV = [
+  { value: "shifts", label: "シフト", Icon: CalendarDays },
+  { value: "punch", label: "打刻", Icon: QrCode },
+  { value: "prefs", label: "希望提出", Icon: CalendarPlus },
+] as const;
 const MOBILE_QUERY = "(max-width: 767px)";
 const SIDEBAR_QUERY = "(min-width: 64rem)";
 function useMediaQuery(query: string) {
@@ -72,10 +79,11 @@ function useOnline() {
 }
 
 /** タブはURLと揃える。お知らせやTALMOロゴからの画面移動も同じ状態を使う。 */
-export function EmployeeApp() {
+export function EmployeeApp({ personal = false }: { personal?: boolean }) {
   const identity = useApi<{ companyName: string }>("me");
   const requestedTab = useSearchParams().get("tab");
-  const tab = requestedTab && TAB_KEYS.includes(requestedTab) ? requestedTab : "home";
+  const tabKeys = personal ? PERSONAL_TAB_KEYS : TAB_KEYS;
+  const tab = requestedTab && tabKeys.includes(requestedTab) ? requestedTab : personal ? "punch" : "home";
   const pendingFocus = useRef<string | null>(null);
   const mobile = useMediaQuery(MOBILE_QUERY);
   const sidebar = useMediaQuery(SIDEBAR_QUERY);
@@ -111,9 +119,9 @@ export function EmployeeApp() {
     return () => clearInterval(timer);
   }, [tab]);
 
-  const contents: Record<string, React.ReactNode> = {
+  const allContents: Record<string, React.ReactNode> = {
     home: <EmployeeHome go={go} />,
-    punch: <PunchPanel go={go} />,
+    punch: <PunchPanel go={go} personal={personal} />,
     prefs: <PreferencePanel />,
     shifts: <><EmployeeCoverPanel /><ShiftCalendar /></>,
     fix: <CorrectionPanel />,
@@ -122,7 +130,10 @@ export function EmployeeApp() {
     private: <PrivateProfilePanel />,
     more: <MorePanel go={go} />,
   };
-  const inMore = MORE_ITEMS.some((m) => m.value === current);
+  const contents = personal ? Object.fromEntries(Object.entries(allContents).filter(([k]) => PERSONAL_TAB_KEYS.includes(k))) : allContents;
+  const desktopTabs = personal ? PERSONAL_TAB_KEYS : DESKTOP_TABS;
+  const bottomNav = personal ? PERSONAL_BOTTOM_NAV : BOTTOM_NAV;
+  const inMore = !personal && MORE_ITEMS.some((m) => m.value === current);
   const activeNav = inMore ? "more" : current;
 
   return (
@@ -135,7 +146,7 @@ export function EmployeeApp() {
       )}
       {!mobile && (
         <Tabs.List aria-label="機能の切り替え" className="flex gap-x-4 overflow-x-auto border-b border-talmo-divider sm:gap-x-6 lg:sticky lg:top-6 lg:col-start-1 lg:row-span-4 lg:row-start-1 lg:flex-col lg:gap-y-1 lg:self-start lg:overflow-visible lg:border-b-0">
-          {DESKTOP_TABS.map((v) => (
+          {desktopTabs.map((v) => (
             <Tabs.Trigger
               key={v}
               value={v}
@@ -169,8 +180,8 @@ export function EmployeeApp() {
           aria-label="メインメニュー"
           className="fixed inset-x-0 bottom-0 z-40 border-t border-talmo-divider bg-card pb-[env(safe-area-inset-bottom)]"
         >
-          <ul className="mx-auto grid max-w-md grid-cols-4">
-            {BOTTOM_NAV.map(({ value, label, Icon }) => (
+          <ul className={cn("mx-auto grid max-w-md", bottomNav.length === 3 ? "grid-cols-3" : "grid-cols-4")}>
+            {bottomNav.map(({ value, label, Icon }) => (
               <li key={value}>
                 <button
                   type="button"
@@ -241,7 +252,7 @@ function AddToHomeGuide() {
   );
 }
 
-function PunchPanel({ go }: { go: (tab: string) => void }) {
+function PunchPanel({ go, personal = false }: { go: (tab: string) => void; personal?: boolean }) {
   const [st, setSt] = useState<PunchStateRes | null>(null);
   const act = useAction();
 
@@ -290,7 +301,7 @@ function PunchPanel({ go }: { go: (tab: string) => void }) {
               </ul>
             )}
           </div>
-          <Button type="button" variant="outline" className="min-h-11 self-start" onClick={() => go("fix")}>打刻の修正を申請</Button>
+          {!personal && <Button type="button" variant="outline" className="min-h-11 self-start" onClick={() => go("fix")}>打刻の修正を申請</Button>}
         </div>
       )}
     </Section>

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { decryptSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
+import { PERSONAL_API_PREFIXES, PERSONAL_PAGE_PATHS } from "@/lib/talmo/personalPaths";
 
 // 認証不要のパス
 // 料金・成功/キャンセル・規約・プライバシー・ヘルスチェックは未ログインでも見える。
@@ -59,6 +60,17 @@ async function gate(request: NextRequest, pathname: string) {
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("next", pathname + request.nextUrl.search);
     return NextResponse.redirect(loginUrl);
+  }
+
+  // 個人セッション(「従業員としてログイン」)は、個人の画面と業務API・ログアウト以外に進めない(署名済みCookieの scope で判定。最終判定は dal.ts と業務APIの入口)
+  if (session.scope === "personal") {
+    const under = (p: string) => pathname === p || pathname.startsWith(p + "/");
+    if (pathname.startsWith("/api/")) {
+      if (!PERSONAL_API_PREFIXES.some(under)) return NextResponse.json({ error: "この操作を行う権限がありません" }, { status: 403 });
+    } else if (!PERSONAL_PAGE_PATHS.some(under)) {
+      return NextResponse.redirect(new URL("/talmo/employee", request.url));
+    }
+    return NextResponse.next();
   }
 
   // 2FA未完了のセッションは、検証・設定の画面とAPI以外に進めない(署名済みCookieの tf=false で判定。DBの状態確認は dal.ts)

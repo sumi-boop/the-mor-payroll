@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { getOptionalSession, getPartialSession } from "@/lib/auth/dal";
+import { getPartialSession, getPersonalAwareSession } from "@/lib/auth/dal";
 import { HttpError, loadActor } from "@/lib/talmo/authz";
+import { isPersonalRoute, loadPersonalActor } from "@/lib/talmo/personalScope";
 import { dispatch, requiresStepUp, requiresStepUpWhen2fa } from "@/lib/talmo/api";
 import { isRestoredSession, isStepUpFresh } from "@/lib/auth/session";
 import { isSameOriginRequest } from "@/lib/talmo/csrf";
@@ -20,11 +21,15 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
       return NextResponse.json({ error: "この操作を行う権限がありません" }, { status: 403, headers: PRIVATE_HEADERS });
     }
     // 認証 → 本人の権限範囲をDBから引く(リクエストの会社ID・店舗IDは使わない)
-    const session = await getOptionalSession();
-    if (!session) return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: PRIVATE_HEADERS });
-    const actor = await loadActor(prisma, session.userId, session.sessionVersion);
-
+    // 個人セッション(「従業員としてログイン」)もここだけは受け付ける。許可リスト以外の操作は、実効Actorを作る前に拒否する
+    const auth = await getPersonalAwareSession();
+    const session = auth?.session;
+    if (!auth || !session) return NextResponse.json({ error: "認証が必要です" }, { status: 401, headers: PRIVATE_HEADERS });
     const { path } = await context.params;
+    if (auth.personal && !isPersonalRoute(request.method, path.join("/"))) {
+      return NextResponse.json({ error: "この操作を行う権限がありません" }, { status: 403, headers: PRIVATE_HEADERS });
+    }
+    const actor = auth.personal ? await loadPersonalActor(prisma, session.userId, { sessionVersion: session.sessionVersion, twoFactorVersion: session.twoFactorVersion }) : await loadActor(prisma, session.userId, session.sessionVersion);
     // 高感度操作(給与確定・口座CSV・他人のパスワード再設定リンクの発行など)は、直近の第二要素の確認(step-up)が有効時間内であること
     // 端末保持から復旧したセッション(trustedDeviceId つき)では、給与明細・本人情報・振込口座の読取と更新にも同じ確認を求める
     if (requiresStepUp(request.method, path.join("/"), isRestoredSession(session)) && !isStepUpFresh(session)) {

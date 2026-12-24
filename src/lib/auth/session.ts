@@ -3,7 +3,7 @@ import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 
 const SESSION_COOKIE = "mor_session";
-const SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8時間(2FA完了済み)
+export const SESSION_DURATION_MS = 8 * 60 * 60 * 1000; // 8時間(2FA完了済み)
 /** 2FA未完了のセッションの有効期間。設定・検証以外には使えず、短く切る */
 export const PENDING_SESSION_DURATION_MS = 30 * 60 * 1000;
 /** step-up(追加の本人確認)の有効時間。給与確定・口座CSV・2FA変更などの高感度操作はこの間に確認済みであること */
@@ -41,6 +41,12 @@ export type SessionPayload = {
    * 値は端末トークンではない(トークンはCookie専用)。
    */
   trustedDeviceId?: string;
+  /**
+   * 「従業員としてログイン」(パスワードのみ)で発行した、個人の範囲だけのセッションの印。無い=通常のセッション。
+   * 役割(role)は実際の役割(店長)のまま保持し、権限はDBの現在値で決める。この印のあるセッションは、
+   * 明示的に許可された入口(個人のシフト・希望・打刻)以外では常に未ログインとして扱う(src/lib/auth/dal.ts)。
+   */
+  scope?: "personal";
 };
 
 /** この復旧セッションで、本人情報・振込口座・給与明細に step-up を必須にするか */
@@ -92,7 +98,10 @@ export async function decryptSession(
       typeof payload.authAt === "number" &&
       Number.isFinite(payload.authAt) &&
       // 任意項目: 無ければ従来どおり。あるなら文字列(8〜64文字)でなければ無効
-      (payload.trustedDeviceId === undefined || (typeof payload.trustedDeviceId === "string" && payload.trustedDeviceId.length >= 8 && payload.trustedDeviceId.length <= 64))
+      (payload.trustedDeviceId === undefined || (typeof payload.trustedDeviceId === "string" && payload.trustedDeviceId.length >= 8 && payload.trustedDeviceId.length <= 64)) &&
+      // 個人の範囲の印: 値は "personal" だけ。第二要素の確認(step-up)・端末保持とは両立しない(不正な組み合わせは無効)
+      (payload.scope === undefined ||
+        (payload.scope === "personal" && payload.tf === false && payload.stepUpAt === null && payload.trustedDeviceId === undefined))
     ) {
       return {
         userId: payload.userId,
@@ -106,6 +115,7 @@ export async function decryptSession(
         stepUpAt: payload.stepUpAt as number | null,
         authAt: payload.authAt,
         ...(typeof payload.trustedDeviceId === "string" ? { trustedDeviceId: payload.trustedDeviceId } : {}),
+        ...(payload.scope === "personal" ? { scope: "personal" as const } : {}),
       };
     }
     return null;
@@ -116,7 +126,8 @@ export async function decryptSession(
 
 export async function createSession(payload: SessionPayload) {
   // 期限は認証した時刻(authAt)から数える。再発行(step-up・2FAの変更)で延びない。すでに過ぎていれば発行しない
-  const expiresAt = new Date(payload.authAt * 1000 + (payload.tf ? SESSION_DURATION_MS : PENDING_SESSION_DURATION_MS));
+  // 個人の範囲は tf=false だが、完了済みの通常セッションと同じ有効期間(2FA待ちの短い期間ではない)
+  const expiresAt = new Date(payload.authAt * 1000 + (payload.tf || payload.scope === "personal" ? SESSION_DURATION_MS : PENDING_SESSION_DURATION_MS));
   if (expiresAt.getTime() <= Date.now()) throw new Error("session expired");
   const token = await encryptSession(payload, expiresAt);
   const store = await cookies();
