@@ -17,6 +17,8 @@ import * as display from "./services/punchDisplay";
 import * as att from "./services/attendance";
 import * as pay from "./services/payroll";
 import * as out from "./services/outputs";
+import * as payImport from "./services/payrollImport";
+import { MAX_PAYROLL_CSV_CHARS } from "./payrollCsv";
 import * as profile from "./services/privateProfile";
 import * as accounts from "./services/accounts";
 import * as recovery from "./services/recoveryEmail";
@@ -426,6 +428,19 @@ export const ROUTES: Record<string, Route> = {
     ["payroll"],
     z.object({ employeeId: id, targetMonth: month, kind: z.string().max(20), state: z.string().max(20), amount: z.number().int().optional(), label: z.string().max(30).optional() }),
     ({ db, actor }, input) => pay.setDeduction(db, actor, input)
+  )),
+  // 条件・控除のCSV一括登録。preview は書き込まない。commit はサーバーで再検証し、preview 後にデータが変わっていれば登録しない
+  "POST payroll/import/preview": payrollWorkspace(sensitive(
+    ["payroll"],
+    z.strictObject({ targetMonth: month, csv: z.string().max(MAX_PAYROLL_CSV_CHARS, "CSVが大きすぎます") }),
+    20,
+    ({ db, actor }, input) => payImport.previewPayrollImport(db, actor, input)
+  )),
+  "POST payroll/import/commit": payrollWorkspace(sensitive(
+    ["payroll"],
+    z.strictObject({ targetMonth: month, csv: z.string().max(MAX_PAYROLL_CSV_CHARS, "CSVが大きすぎます"), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+    10,
+    ({ db, actor }, input) => payImport.commitPayrollImport(db, actor, input)
   )),
   "GET payroll/runs": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.listRuns(db, actor, query.get("month") ?? ""))),
   "GET payroll/run": payrollWorkspace(route(["payroll"], null, ({ db, actor, query }) => pay.getRun(db, actor, query.get("id") ?? ""))),

@@ -84,6 +84,19 @@ export function tenantDb(db: Db, who: Pick<Actor, "companyId"> | TenantContext) 
             },
           })
         ),
+      /** 給与CSVの一括登録用: 自法人の従業員を従業員番号の完全一致で引く(退職・休職も返し、呼び出し側で拒否する) */
+      byNumbersForImport: (numbers: string[], targetMonth: string) =>
+        run((tx) =>
+          tx.employee.findMany({
+            relationLoadStrategy: "join",
+            where: { companyId, employeeNumber: { in: numbers } },
+            include: {
+              payTerms: { where: { companyId }, orderBy: { effectiveFrom: "asc" } },
+              deductionDecisions: { where: { companyId, targetMonth }, orderBy: { kind: "asc" } },
+            },
+            orderBy: { id: "asc" },
+          })
+        ),
       /** 給与の入力・計算対象(在籍中)。控除・給与条件・月次入力を月で絞って付ける */
       activeForPay: (targetMonth: string) =>
         run((tx) =>

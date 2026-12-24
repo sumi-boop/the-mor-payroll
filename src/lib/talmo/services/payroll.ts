@@ -334,6 +334,8 @@ async function setDeductionImpl(
       throw new HttpError(400, "金額は1円以上の整数で入力してください(0円の場合は「確認済み0円」を選択)");
     }
   }
+  // 給与確定・CSV一括登録と同じロック(確定の再計算と書き込みの間に控除が変わらないようにする)
+  await lockPayrollInputs(db, actor.companyId);
   const data = { state: input.state, amount, label: input.kind === "other" ? (input.label?.slice(0, 30) ?? null) : null, decidedById: actor.userId, decidedAt: new Date() };
   const row = await db.deductionDecision.upsert({
     where: { employeeId_targetMonth_kind: { employeeId: input.employeeId, targetMonth: input.targetMonth, kind: input.kind } },

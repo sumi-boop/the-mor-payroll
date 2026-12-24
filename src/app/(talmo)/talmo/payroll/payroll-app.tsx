@@ -16,6 +16,7 @@ import { PunchDisplayPanel } from "../punch-display-panel";
 import { PrivateProfilesPanel } from "./private-profiles-panel";
 import { NotificationAdminPanel } from "./notification-admin-panel";
 import { AccountsPanel } from "../accounts-panel";
+import { PayrollCsvImport } from "./payroll-csv-import";
 
 type Setup = {
   employeeId: string; name: string; employeeNumber: string | null; required: string[];
@@ -205,6 +206,7 @@ function SetupPanel({ month }: { month: string }) {
       <Section title="従業員ごとの給与条件と控除の承認">
         <p className="text-sm">未設定の控除: <b className={unset > 0 ? "text-error-text" : ""} data-testid="unset-count">{unset}</b>件(0件になるまで給与期間は確定できません)</p>
       </Section>
+      <PayrollCsvImport month={month} onSaved={load} />
       {list.map((e) => <EmployeeSetup key={e.employeeId} e={e} month={month} onSaved={load} />)}
     </>
   );
