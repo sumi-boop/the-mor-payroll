@@ -27,7 +27,7 @@ const deductionText = (state: string, amount: number) =>
 
 async function buildPlan(db: Db, actor: Actor, { targetMonth, csv }: Input) {
   if (!MONTH_RE.test(targetMonth)) throw new HttpError(400, "対象年月が正しくありません");
-  const finalized = await db.payrollRun.findFirst({ where: { companyId: actor.companyId, targetMonth, status: "finalized" }, select: { id: true } });
+  const finalized = await tenantDb(db, actor).payrollRuns.latestFinalized(targetMonth); // 法人条件つきrepository経由(tenant-boundary の ratchet)
   if (finalized) throw new HttpError(409, `${targetMonth}は確定済みの給与があるため、一括登録できません`);
 
   const parsed = parsePayrollCsv(csv, targetMonth);
@@ -129,12 +129,12 @@ async function buildPlan(db: Db, actor: Actor, { targetMonth, csv }: Input) {
   return { preview, writes };
 }
 
-async function previewImpl(db: Db, actor: Actor, input: Input): Promise<ImportPreview> {
+async function previewPayrollImportImpl(db: Db, actor: Actor, input: Input): Promise<ImportPreview> {
   requirePayrollAccess(actor);
   return (await buildPlan(db, actor, input)).preview;
 }
 
-async function commitImpl(db: Db, actor: Actor, input: Input & { digest: string }) {
+async function commitPayrollImportImpl(db: Db, actor: Actor, input: Input & { digest: string }) {
   requirePayrollAccess(actor);
   // 給与確定・1件ずつの登録と直列化してから読み直す。ここから先は1つのトランザクション(失敗したら全件取り消し)
   await lockPayrollInputs(db, actor.companyId);
@@ -151,5 +151,5 @@ async function commitImpl(db: Db, actor: Actor, input: Input & { digest: string 
   };
 }
 
-export const previewPayrollImport = scoped(previewImpl);
-export const commitPayrollImport = scoped(commitImpl);
+export const previewPayrollImport = scoped(previewPayrollImportImpl);
+export const commitPayrollImport = scoped(commitPayrollImportImpl);

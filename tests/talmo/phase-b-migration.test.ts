@@ -54,6 +54,31 @@ describe("migration の適用とロールバック(空のDB)", () => {
       return { rls: rls.n, policies: pol.n, helperSchemas: sch.n, triggers: trg.n, tables: tbl.n };
     };
 
+    // 2026-12-24 の後半4件(店長の給与管理付与・パスキー・兼用メール登録・店舗の並び順)。最も新しいmigrationなので最初に新しい順で外す。
+    // 外した後の状態は、このmigration群が無かった時点(下の固定件数の試験が前提にしてきた状態)と一致する。2回流しても失敗しない。再適用で元に戻る
+    const latest = ["20261224000600_store_staff_order", "20261224000500_recovery_email_registration", "20261224000400_admin_passkeys", "20261224000300_manager_payroll_access"];
+    const fullState = await state();
+    for (const m of latest) {
+      await exec(adminUrl, sql(`prisma/rollback/${m}.down.sql`));
+      await exec(adminUrl, sql(`prisma/rollback/${m}.down.sql`));
+    }
+    const latestPresence = () => query(adminUrl, `SELECT
+      to_regclass('public.user_payroll_access') IS NOT NULL AS payroll_access,
+      to_regclass('public.admin_passkeys') IS NOT NULL AS passkeys,
+      to_regclass('public.admin_passkey_challenges') IS NOT NULL AS passkey_challenges,
+      to_regclass('public.recovery_email_proposals') IS NOT NULL AS recovery_email,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'stores' AND column_name = 'staffOrder') AS staff_order,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'user_contacts' AND column_name = 'profileLinkedAt') AS profile_linked`);
+    const allGone = { payroll_access: false, passkeys: false, passkey_challenges: false, recovery_email: false, staff_order: false, profile_linked: false };
+    expect((await latestPresence())[0]).toEqual(allGone);
+    const withoutLatest = await state();
+    expect(withoutLatest.tables).toBeLessThan(fullState.tables);
+    for (const m of [...latest].reverse()) await exec(adminUrl, sql(`prisma/migrations/${m}/migration.sql`));
+    expect((await latestPresence())[0]).toEqual({ payroll_access: true, passkeys: true, passkey_challenges: true, recovery_email: true, staff_order: true, profile_linked: true });
+    expect(await state()).toEqual(fullState); // 再適用で元に戻る
+    for (const m of latest) await exec(adminUrl, sql(`prisma/rollback/${m}.down.sql`));
+    expect(await state()).toEqual(withoutLatest);
+
     // 未公開の下書き: 下書きが残る間はロールバックが何も変えずに失敗し、無くなれば列が外れ、再適用で既定 false の列が戻る
     const draftRollback = sql("prisma/rollback/20261224000200_shift_assignment_drafts.down.sql");
     const draftColumn = () => query(adminUrl, `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'shift_assignments' AND column_name = 'isDraft'`);

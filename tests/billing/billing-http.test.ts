@@ -13,7 +13,14 @@ import type { StripeLike } from "@/lib/billing/types";
 // ルートの prisma はアプリ通常ロール(talmo_app)の試験接続に固定。認証は試験ごとに差し替える
 let sessionUserId: string | null = null;
 vi.mock("@/lib/db", async () => ({ prisma: (await import("../testDb")).appPrisma }));
-vi.mock("@/lib/auth/dal", () => ({ getOptionalSession: async () => (sessionUserId ? { userId: sessionUserId, role: "payroll" } : null) }));
+// 業務APIのルートは getPersonalAwareSession(ValidatedSession) と DB の sessionVersion との一致で Actor を引く。課金ルートは getOptionalSession
+const mockSession = () => ({ userId: sessionUserId as string, role: "payroll", sessionVersion: 0, twoFactorVersion: 0, tf: true, stepUpAt: null });
+vi.mock("@/lib/auth/dal", () => ({
+  getOptionalSession: async () => (sessionUserId ? mockSession() : null),
+  getPersonalAwareSession: async () =>
+    sessionUserId ? { session: mockSession(), state: "ok", twoFactorEnabled: true, totpEnabled: true, passkeyCount: 0, companyId: null, payrollAccess: false } : null,
+  getPartialSession: async () => null,
+}));
 
 import { createCheckout, createPortal, getBillingStatus } from "@/lib/billing/service";
 import { enforceSubscription } from "@/lib/billing/enforce";

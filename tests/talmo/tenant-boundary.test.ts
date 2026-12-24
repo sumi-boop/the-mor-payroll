@@ -399,7 +399,9 @@ describe("旧admin APIとTALMO APIの境界", () => {
   it("TALMO API は旧管理者の認可を使わず、必ずDBから引いたActorで処理する", () => {
     const src = read("src/app/api/talmo/[...path]/route.ts");
     expect(src).not.toContain("requireApiAdmin");
-    expect(src).toContain("loadActor(prisma, session.userId)");
+    // セッション版(sessionVersion)もDBの現在値と突き合わせる。個人セッションだけは loadPersonalActor(本人の範囲に限定した実効Actor)
+    expect(src).toContain("loadActor(prisma, session.userId, session.sessionVersion)");
+    expect(src).toContain("loadPersonalActor(prisma, session.userId,");
     // 法人はリクエストから受け取らない
     expect(src).not.toMatch(/searchParams\.get\(["']companyId["']\)/);
     expect(src).not.toMatch(/body\??\.companyId/);

@@ -275,6 +275,8 @@ async function setup() {
     TALMO_PUNCH_QR_SECRET: E2E_QR_SECRET,
     TALMO_PUBLIC_BASE_URL: "https://talmo.example.test",
     TALMO_EMAIL_PROVIDER: "",
+    // 契約制限は未設定だと有効(fail closed)。この試験の架空法人は契約を持たないので、試験サーバーだけ制限を明示的に外す(アプリの既定は変えない。制限そのものは tests/billing で検証)
+    TALMO_ENFORCE_SUBSCRIPTION: "false",
   };
   try { await fetch(`${BASE}/login`); throw new Error(`ポート${PORT}が使用中です`); } catch (e) { if (e instanceof Error && e.message.startsWith("ポート")) throw e; }
   server = spawn("npx", ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"], { env: { ...serverEnv, NEXT_TELEMETRY_DISABLED: "1" }, stdio: process.env.E2E_SERVER_LOG ? ["ignore", fs.openSync(process.env.E2E_SERVER_LOG, "a"), fs.openSync(process.env.E2E_SERVER_LOG, "a")] : "ignore", detached: true });
@@ -590,7 +592,8 @@ async function main() {
         const hours = getComputedStyle(b.parentElement).backgroundSize;
         const hour = parseFloat(hours) / 100 * b.parentElement.getBoundingClientRect().width;
         const firstHour = parseInt(document.querySelector('[data-testid=shift-timeline] [aria-hidden=true].grid').textContent.slice(0, 2), 10);
-        return { x: Math.round(r.left + (11 - firstHour + 0.25) * hour), y: Math.round(r.top + r.height / 2) };
+        const targetHour = 11 + 7.5 / 60; // 11:00〜11:15の枠の中央
+        return { x: Math.round(r.left + (targetHour - firstHour) * hour), y: Math.round(r.top + r.height / 2) };
       })()`);
       await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
       await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
