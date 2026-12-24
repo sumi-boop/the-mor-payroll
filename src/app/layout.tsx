@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
+import { parsePublicBaseUrl } from "@/lib/billing/config";
 import "./globals.css";
 
 const notoSansJP = localFont({
@@ -19,7 +20,20 @@ const notoSansJP = localFont({
   display: "swap",
 });
 
+// LINEなどのリンクプレビュー(Open Graph)。og:url は指定しない(共有されたパスのまま開かせる)。
+// 画像は絶対URLが要るので、公開origin(TALMO_PUBLIC_BASE_URL)が使えるときだけ付ける。
+const publicOrigin = parsePublicBaseUrl(process.env.TALMO_PUBLIC_BASE_URL);
+
 export const metadata: Metadata = {
+  metadataBase: publicOrigin ? new URL(publicOrigin) : undefined,
+  openGraph: {
+    type: "website",
+    siteName: "TALMO",
+    locale: "ja_JP",
+    title: "TALMO シフト・勤怠・給与",
+    description: "シフトの確認・希望提出・打刻・給与明細をひとつに。",
+    images: publicOrigin ? [{ url: "/pwa-icon/512", width: 512, height: 512, type: "image/png", alt: "TALMO" }] : undefined,
+  },
   title: "TALMO 給与明細作成システム",
   description: "TALMO 給与明細自動作成Webアプリ",
   applicationName: "TALMO",
