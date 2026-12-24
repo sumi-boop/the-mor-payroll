@@ -6,7 +6,7 @@ export const sealContactEmail = (email: string, companyId: string, employeeId: s
 export const openContactEmail = (enc: string, keyVersion: number, companyId: string, employeeId: string) =>
   decryptBlob(enc, keyVersion, CONTACT_EMAIL_PURPOSE, [companyId, employeeId]);
 /** 秘密リンク(送信までの一時保管)。結び付け先 = 種別 + トークンの行ID(推測不能なUUID。別の行へコピーしても復号できない) */
-export const sealSecretLink = (link: string, kind: "account_invitation" | "password_reset", refId: string) =>
+export const sealSecretLink = (link: string, kind: "account_invitation" | "password_reset" | "recovery_email_confirm", refId: string) =>
   encryptBlob(link, SECRET_LINK_PURPOSE, [kind, refId]);
 
 /** メールアドレスの正規化。空は null、形式不正は undefined */

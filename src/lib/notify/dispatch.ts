@@ -42,7 +42,7 @@ export async function dispatchOutbox(opts: { limit?: number; now?: Date; db?: Pr
       }
       const to = decryptBlob(d.encryptedEmail, d.emailKeyVersion, CONTACT_EMAIL_PURPOSE, [d.companyId, d.employeeId]);
       let text: string;
-      if (d.kind === "account_invitation" || d.kind === "password_reset") {
+      if (d.kind === "account_invitation" || d.kind === "password_reset" || d.kind === "recovery_email_confirm") {
         if (!d.secretPayload || d.secretKeyVersion === null || !d.refId) throw new EmailSendError("secret_unavailable");
         const link = decryptBlob(d.secretPayload, d.secretKeyVersion, SECRET_LINK_PURPOSE, [d.kind, d.refId]);
         text = d.bodyText.replace(LINK_PLACEHOLDER, link);

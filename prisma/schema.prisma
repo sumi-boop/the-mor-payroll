@@ -83,6 +83,7 @@ model User {
   notificationDeliveries NotificationDelivery[]
   notificationPreferences NotificationPreference[]
   contact          UserContact?
+  recoveryEmailProposals RecoveryEmailProposal[]
   passwordResetTokens PasswordResetToken[]
   acceptedInvitations AccountInvitation[]
   commuteDecisions CommuteRequest[]
@@ -147,6 +148,7 @@ model Employee {
   bankSnapshots      PayrollLineBankSnapshot[]
   invitations        AccountInvitation[]
   contacts           UserContact[]
+  recoveryEmailProposals RecoveryEmailProposal[]
   notificationDeliveries NotificationDelivery[]
 
   @@unique([id, companyId])
@@ -991,6 +993,7 @@ model UserContact {
   encryptedEmail  String
   keyVersion      Int
   emailVerifiedAt DateTime?
+  profileLinkedAt DateTime? // 確認済みの兼用アドレスとしてプロフィールの連絡先に反映した時刻(未設定=従来どおり別管理)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @default(now()) @updatedAt
 
@@ -1399,5 +1402,30 @@ model BreakGlassEvent {
 
   @@index([companyId, createdAt(sort: Desc)])
   @@map("break_glass_events")
+  @@schema("public")
+}
+
+// 個人ページの兼用メール(連絡先 + 認証用)の確認待ちの申請。tokenHash(SHA-256)と暗号化アドレスだけを保存。表権限は無く、読み書きは app_auth.recovery_email_* 関数だけ
+model RecoveryEmailProposal {
+  id               String    @id
+  companyId        String
+  userId           String
+  user             User      @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId       String
+  employee         Employee  @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  tokenHash        String    @unique
+  encryptedEmail   String
+  keyVersion       Int
+  sessionVersion   Int
+  twoFactorVersion Int
+  createdAt        DateTime
+  expiresAt        DateTime
+  confirmedAt      DateTime?
+  revokedAt        DateTime?
+  revokeReason     String?
+
+  @@index([userId, companyId, createdAt(sort: Desc)])
+  @@index([companyId])
+  @@map("recovery_email_proposals")
   @@schema("public")
 }

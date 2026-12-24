@@ -19,6 +19,7 @@ import * as pay from "./services/payroll";
 import * as out from "./services/outputs";
 import * as profile from "./services/privateProfile";
 import * as accounts from "./services/accounts";
+import * as recovery from "./services/recoveryEmail";
 import * as notif from "./services/notifications";
 import * as commute from "./services/commute";
 import * as legalHoliday from "./services/legalHoliday";
@@ -44,6 +45,8 @@ type Route = {
   stepUpWhenRestored?: boolean;
   /** 本人の2FAが有効なときだけ step-up を要求する(2FA未設定の従業員は、確認に使う認証アプリが無いので要求しない) */
   stepUpWhen2fa?: boolean;
+  /** 店長・給与担当(2FAが必須の役割)は常に step-up を要求し、従業員は2FAが有効なときだけ要求する(連絡先・認証用メールの登録) */
+  stepUpPrivileged?: boolean;
   handler: (ctx: Ctx, input: never) => Promise<ApiResult | unknown> };
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -96,6 +99,14 @@ const stepUpIfRestored = (r: Route): Route => ({ ...r, stepUpWhenRestored: true 
 
 /** 本人の2FAが有効なときだけ step-up を必須にする印(本人宛てのパスワード再設定メールの申請) */
 const stepUpIf2fa = (r: Route): Route => ({ ...r, stepUpWhen2fa: true });
+
+/** 店長・給与担当は常に、従業員は2FAが有効なときだけ step-up を必須にする印(連絡先・認証用メールの登録の申請) */
+const stepUpPrivileged = (r: Route): Route => ({ ...r, stepUpPrivileged: true });
+
+/** この操作が、役割に応じた step-up(店長・給与担当は常に / 従業員は2FA有効時)を要求するか。HTTPの入口が役割と2FA状態で判定する */
+export function requiresStepUpPrivileged(method: string, path: string): boolean {
+  return ROUTES[`${method} ${path}`]?.stepUpPrivileged === true;
+}
 
 /** この操作が「2FAが有効な利用者にだけ」step-up を要求するか(HTTPの入口が、本人の2FA状態と合わせて判定する) */
 export function requiresStepUpWhen2fa(method: string, path: string): boolean {
@@ -348,6 +359,17 @@ export const ROUTES: Record<string, Route> = {
     3,
     ({ db, actor }) => accounts.requestOwnPasswordReset(db, actor)
   )),
+
+  // ---- 連絡先・認証用メールの登録(個人ページ)。アドレスは1回だけ入力し、確認リンクをそのアドレスにだけ送る。確定は確認ページ(/api/auth/recovery-email/confirm)の本人のPOSTだけ ----
+  // 個人セッション(店長の「従業員としてログイン」)の許可リストには入れない。店長・給与担当は通常ログイン+step-up、従業員は2FA有効時にstep-up、全員が現在のパスワードを確認する
+  "GET account/recovery-email": route(["employee", "manager", "payroll"], null, ({ db, actor }) => recovery.getRecoveryEmailStatus(db, actor)),
+  "POST account/recovery-email/request": stepUpPrivileged(sensitive(
+    ["employee", "manager", "payroll"],
+    z.strictObject({ email: z.string().max(254), currentPassword: z.string().min(1, "現在のパスワードを入力してください").max(500) }),
+    5,
+    ({ db, actor }, input) => recovery.requestRecoveryEmail(db, actor, input)
+  )),
+  "POST account/recovery-email/cancel": limited(["employee", "manager", "payroll"], z.strictObject({}), 5, ({ db, actor }) => recovery.cancelRecoveryEmail(db, actor)),
 
   // ---- アカウント招待・パスワード再発行(給与担当=自法人 / 店長=担当店舗の従業員)。リンクは作成した応答に1度だけ含める ----
   "GET accounts/candidates": route(["payroll", "manager"], null, ({ db, actor }) => accounts.listCandidates(db, actor)),

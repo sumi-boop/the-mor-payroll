@@ -7,6 +7,7 @@
  */
 import { type Actor, type Db, HttpError, atomic, auditLog, isUniqueViolation, requirePayrollAccess, requireRole, scoped } from "../authz";
 import { tenantDb } from "../tenant";
+import { recoveryEmailStatusDb } from "@/lib/auth/accountDb";
 import { PiiCryptoError, decryptPii, encryptPii } from "../pii";
 import {
   COMPLETENESS_BITS, type ProfilePayload, type SaveProfileInput, buildCsv, completenessOf, isComplete, last4, missingLabels, normalizeStored, toView,
@@ -43,8 +44,10 @@ const summary = (completeness: number) => ({ complete: isComplete(completeness),
 async function getMyProfileImpl(db: Db, actor: Actor) {
   const employeeId = selfEmployeeId(actor);
   const row = await db.employeePrivateProfile.findFirst({ where: { employeeId, companyId: actor.companyId } });
-  if (!row) return { exists: false, version: 0, profile: null, updatedAt: null, ...summary(0) };
-  return { exists: true, version: row.version, profile: toView(decrypt(row)), updatedAt: row.updatedAt.toISOString(), ...summary(row.completeness) };
+  // 連絡先・認証用の兼用メールに登録済みなら、プロフィールのメールは変更できない(変更は確認リンクの手順だけ)
+  const emailManaged = (await recoveryEmailStatusDb(db, new Date())).profileLinked;
+  if (!row) return { exists: false, version: 0, profile: null, updatedAt: null, emailManaged, ...summary(0) };
+  return { exists: true, version: row.version, profile: toView(decrypt(row)), updatedAt: row.updatedAt.toISOString(), emailManaged, ...summary(row.completeness) };
 }
 
 /**
@@ -84,6 +87,8 @@ async function saveMyProfileImpl(db: Db, actor: Actor, input: SaveProfileInput) 
   // 電話番号は画面から外した。送られてこなければ、保存済みの値(旧データ)を残す
   const payload: ProfilePayload = { ...fields, phone: fields.phone ?? prev?.phone ?? "" };
   if (prev && payload.accountNumber === "") payload.accountNumber = prev.accountNumber;
+  // 兼用に登録済みのメールは、プロフィールの保存では変えない(認証用の宛先と食い違わせない)。入力は無視して、保存済みの値を保つ
+  if ((await recoveryEmailStatusDb(db, new Date())).profileLinked) payload.email = prev?.email ?? "";
   if (payload.currentSameAsResident) {
     // 住民票と同じなら、現住所の入力は残さない
     Object.assign(payload, { currentPostalCode: "", currentPrefecture: "", currentCity: "", currentStreet: "", currentBuilding: "" });

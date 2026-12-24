@@ -14,7 +14,7 @@ const BATCH = "talmo_batch";
  * (給与担当/主所属店舗の管理者向けの専用 RLS ポリシーと監査ログ付き)。
  */
 export const APP_DELETE_ALLOWED = new Set(["employee_legal_holidays", "holiday_dates", "payroll_run_lines", "shift_assignments", "store_staffing_requirements"]);
-const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access", "admin_passkeys", "admin_passkey_challenges"];
+const FUNCTION_ONLY = ["user_two_factor", "two_factor_recovery_codes", "break_glass_events", "trusted_devices", "user_payroll_access", "admin_passkeys", "admin_passkey_challenges", "recovery_email_proposals"];
 const q = async <T extends Record<string, unknown>>(c: Client, sql: string, params: unknown[] = []) => (await c.query(sql, params)).rows as T[];
 
 export async function auditPrivileges(c: Client): Promise<Finding[]> {

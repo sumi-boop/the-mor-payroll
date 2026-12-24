@@ -4,7 +4,7 @@ import { prisma } from "@/lib/db";
 import { getPartialSession, getPersonalAwareSession } from "@/lib/auth/dal";
 import { HttpError, loadActor } from "@/lib/talmo/authz";
 import { isPersonalRoute, loadPersonalActor } from "@/lib/talmo/personalScope";
-import { dispatch, requiresStepUp, requiresStepUpWhen2fa } from "@/lib/talmo/api";
+import { dispatch, requiresStepUp, requiresStepUpPrivileged, requiresStepUpWhen2fa } from "@/lib/talmo/api";
 import { isRestoredSession, isStepUpFresh } from "@/lib/auth/session";
 import { isSameOriginRequest } from "@/lib/talmo/csrf";
 import { enforceSubscription } from "@/lib/billing/enforce";
@@ -37,6 +37,10 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
     }
     // 本人宛てのパスワード再設定の申請: 2FAが有効な利用者だけ step-up を求める(2FA未設定の従業員は従来どおり。認証済みセッションと本人の連絡先だけが宛先になる)
     if (requiresStepUpWhen2fa(request.method, path.join("/")) && !isStepUpFresh(session) && (await getPartialSession())?.twoFactorEnabled) {
+      return NextResponse.json({ error: "この操作には追加の本人確認が必要です。パスキーまたは認証アプリのコードで確認してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
+    }
+    // 連絡先・認証用メールの登録: 店長・給与担当は常に、従業員は2FAが有効なときだけ step-up(パスキー/認証アプリ)を求める
+    if (requiresStepUpPrivileged(request.method, path.join("/")) && !isStepUpFresh(session) && (actor.role !== "employee" || (await getPartialSession())?.twoFactorEnabled)) {
       return NextResponse.json({ error: "この操作には追加の本人確認が必要です。パスキーまたは認証アプリのコードで確認してください", code: "step_up_required" }, { status: 403, headers: PRIVATE_HEADERS });
     }
     // TALMO_ENFORCE_SUBSCRIPTION が false 以外のとき、契約が有効でない法人の業務APIは403(DBの契約状態から判定)

@@ -42,7 +42,7 @@ const nextConfig: NextConfig = {
     return [
       { source: "/:path*", headers: securityHeaders },
       // 招待・パスワード再設定の公開ページとAPI: 保存させない・検索に載せない(秘密のリンクを開くページ)。Referrer-Policy は全体の no-referrer
-      ...["/invite", "/forgot-password", "/reset-password", "/punch-display", "/api/auth/:path*", "/api/internal/:path*"].map((source) => ({
+      ...["/invite", "/forgot-password", "/reset-password", "/confirm-recovery-email", "/punch-display", "/api/auth/:path*", "/api/internal/:path*"].map((source) => ({
         source,
         headers: [
           { key: "Cache-Control", value: "no-store, private" },

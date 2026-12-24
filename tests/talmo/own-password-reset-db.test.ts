@@ -182,7 +182,7 @@ describe("個人情報: 電話番号を送らない保存で、旧電話番号�
       });
       const s = (await call(w.emp1, "GET", "employee/private-profile/status")) as { kind: "json"; data: { complete: boolean; items: { key: string }[] } };
       expect(s.data.complete, `completeness=${c}`).toBe(true);
-      expect(s.data.items.map((i) => i.key)).toEqual(["identity", "address", "station", "bank"]);
+      expect(s.data.items.map((i) => i.key)).toEqual(["identity", "station", "bank"]);
     }
   });
 });

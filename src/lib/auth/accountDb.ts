@@ -103,3 +103,49 @@ export async function completePasswordResetDb(db: Db, a: { tokenHash: string; no
   const rows = await db.$queryRaw<{ s: CompleteResetCode }[]>`SELECT app_auth.complete_password_reset(${a.tokenHash}, ${a.now}::timestamptz, ${a.passwordHash}) AS s`;
   return rows[0].s;
 }
+
+// ---- 連絡先・認証用の兼用メールの登録(ログイン中の本人。対象は DB の法人コンテキストの本人だけ。宛先の平文は渡さない) ----
+export type RecoveryRequestCode = "ok_mail" | "no_employee" | "inactive" | "rate_limited" | "forbidden" | "credentials_changed";
+
+export async function recoveryEmailRequestDb(
+  tx: Db,
+  a: {
+    id: string; tokenHash: string; now: Date; encryptedEmail: string; keyVersion: number; subject: string; body: string; cipher: string; cipherKeyVersion: number;
+    /** パスワード確認に使った利用者の行の版。DBがロック下で照合し、食い違えば申請を作らない */
+    expectedSessionVersion: number; expectedTwoFactorVersion: number; expectedEmployeeId: string;
+  }
+): Promise<RecoveryRequestCode> {
+  const rows = await tx.$queryRaw<{ s: RecoveryRequestCode }[]>`
+    SELECT app_auth.recovery_email_request(${a.id}, ${a.tokenHash}, ${a.now}::timestamptz, ${a.encryptedEmail}, ${a.keyVersion}::int, ${a.subject}, ${a.body}, ${a.cipher}, ${a.cipherKeyVersion}::int,
+      ${a.expectedSessionVersion}::int, ${a.expectedTwoFactorVersion}::int, ${a.expectedEmployeeId}) AS s`;
+  return rows[0].s;
+}
+
+export type RecoveryStatusRow = {
+  linked: boolean; registered: boolean; verified: boolean; profileLinked: boolean;
+  pending: boolean; pendingExpiresAt: string | null; mailStatus: string | null;
+};
+
+export async function recoveryEmailStatusDb(tx: Db, now: Date): Promise<RecoveryStatusRow> {
+  const rows = await tx.$queryRaw<{ s: RecoveryStatusRow }[]>`SELECT app_auth.recovery_email_status(${now}::timestamptz) AS s`;
+  return rows[0].s;
+}
+
+export async function recoveryEmailCancelDb(tx: Db, now: Date): Promise<"ok" | "not_open"> {
+  const rows = await tx.$queryRaw<{ s: "ok" | "not_open" }[]>`SELECT app_auth.recovery_email_cancel(${now}::timestamptz) AS s`;
+  return rows[0].s;
+}
+
+export type RecoveryLinkCode = "valid" | "invalid" | "wrong_account" | "used" | "revoked" | "expired";
+
+export async function recoveryEmailInspectDb(tx: Db, tokenHash: string, now: Date): Promise<RecoveryLinkCode> {
+  const rows = await tx.$queryRaw<{ s: RecoveryLinkCode }[]>`SELECT app_auth.recovery_email_inspect(${tokenHash}, ${now}::timestamptz) AS s`;
+  return rows[0].s;
+}
+
+export type RecoveryConfirmRow = { status: Exclude<RecoveryLinkCode, "valid"> | "ok"; employeeId: string | null; encryptedEmail: string | null; keyVersion: number | null };
+
+export async function recoveryEmailConfirmDb(tx: Db, tokenHash: string, now: Date): Promise<RecoveryConfirmRow> {
+  const rows = await tx.$queryRaw<RecoveryConfirmRow[]>`SELECT * FROM app_auth.recovery_email_confirm(${tokenHash}, ${now}::timestamptz)`;
+  return rows[0];
+}

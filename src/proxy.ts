@@ -10,7 +10,9 @@ import { PERSONAL_API_PREFIXES, PERSONAL_PAGE_PATHS } from "@/lib/talmo/personal
 // 定時実行(/api/internal/scheduler)は Cookie ではなく専用シークレットのHMAC署名で認証する(route 側で検証)。
 const PUBLIC_PATHS = [
   "/login", "/pricing", "/billing/success", "/billing/cancel", "/legal/terms", "/legal/privacy", "/legal/commercial-transactions", "/api/health", "/api/stripe/webhook",
-  "/invite", "/forgot-password", "/reset-password", "/api/auth/invitation", "/api/auth/password-reset", "/api/internal/scheduler",
+  "/invite", "/forgot-password", "/reset-password", "/api/auth/invitation",
+  // メールアドレス確認の画面(ページの外枠だけ。秘密はフラグメントに置かれ、確認のAPI(/api/auth/recovery-email)は通常のログイン必須。ログインしていない人にも「同じアカウントでログインして開き直す」案内を出すため公開)
+  "/confirm-recovery-email", "/api/auth/password-reset", "/api/internal/scheduler",
   // 従業員の「この端末でログインを保持」の復旧。資格は専用Cookie(DB関数が検証)。業務セッションが無い状態で呼ぶ
   "/api/auth/device",
   // 店舗の共用端末のQR表示。Cookieではなく「表示専用トークン」(URLのフラグメントで受け、本文でAPIへ渡す)だけで動く。QRの発行以外はできない

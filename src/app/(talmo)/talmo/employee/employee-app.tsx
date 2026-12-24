@@ -127,7 +127,7 @@ export function EmployeeApp({ personal = false }: { personal?: boolean }) {
     fix: <CorrectionPanel />,
     slips: <PayslipPanel />,
     commute: <MyCommutePanel />,
-    private: <PrivateProfilePanel />,
+    private: <PrivateProfilePanel go={go} />,
     more: <MorePanel go={go} />,
   };
   const contents = personal ? Object.fromEntries(Object.entries(allContents).filter(([k]) => PERSONAL_TAB_KEYS.includes(k))) : allContents;

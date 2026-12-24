@@ -206,6 +206,92 @@ function PasswordCard() {
   );
 }
 
+type RecoveryStatus =
+  | { applicable: false }
+  | { applicable: true; mailAvailable: boolean; registered: boolean; verified: boolean; shared: boolean; pending: boolean; pendingExpiresAt: string | null; mailStatus: "queued" | "sent" | "unsent" | null };
+
+/**
+ * 連絡先・認証用メールアドレス: 1回の入力で、プロフィールの連絡先とパスワード再設定の宛先を同じアドレスにそろえる。
+ * 確認メールのリンクを(同じアカウントでログインして)開き「登録する」を押すまで、いまの設定は変わらない。アドレスは画面に再表示しない。
+ */
+function RecoveryEmailCard() {
+  const st = useApi<RecoveryStatus>("account/recovery-email");
+  const [email, setEmail] = useState("");
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ kind: "ok" | "info" | "error"; text: string } | null>(null);
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setResult(null);
+    const r = await api<{ outcome: string; message: string }>("account/recovery-email/request", { method: "POST", body: { email, currentPassword: pw } });
+    setBusy(false);
+    setPw("");
+    if (!r.ok) {
+      setResult({ kind: "error", text: r.status === 429 ? "操作が多すぎます。しばらく待ってからお試しください。" : `失敗: ${r.error}` });
+      return;
+    }
+    setResult({ kind: r.data.outcome === "queued" ? "ok" : "info", text: r.data.message });
+    if (r.data.outcome === "queued") {
+      setEmail("");
+      st.reload();
+    }
+  }
+  async function cancel() {
+    setBusy(true);
+    const r = await api("account/recovery-email/cancel", { method: "POST", body: {} });
+    setBusy(false);
+    setResult(r.ok ? { kind: "info", text: "確認待ちの申請を取り消しました。いまの設定は変わりません。" } : { kind: "error", text: `失敗: ${r.error}` });
+    st.reload();
+  }
+  const tone = (k: "ok" | "info" | "error") => (k === "error" ? "border-error-field-border bg-error-field text-error-text" : k === "ok" ? "border-result-field-border bg-result-field" : "border-warn-field-border bg-warn-field text-warn-text");
+  return (
+    <section className={card} aria-labelledby="home-recovery-title" data-testid="home-recovery-email">
+      <h2 id="home-recovery-title" className={cardTitle}>連絡先・認証用メールアドレス</h2>
+      {st.s.status === "loading" && <p className="text-sm text-muted-foreground">登録状況を確認中…</p>}
+      {st.s.status === "error" && (st.s.error.includes("権限") || st.s.error.includes("認証")
+        ? <p className="text-sm" role="status" data-testid="home-recovery-restricted">パスワードだけの個人用ログインでは、メールアドレスの登録・変更はできません。通常のログイン(2段階認証つき)をしてから操作してください。</p>
+        : <Retry what="登録状況" onRetry={st.reload} />)}
+      {st.s.status === "ok" && !st.s.data.applicable && (
+        <p className="text-sm" data-testid="home-recovery-unlinked">従業員情報と紐付いていないアカウントのため、ここからは登録できません。管理者にお問い合わせください。</p>
+      )}
+      {st.s.status === "ok" && st.s.data.applicable && (
+        <div className="flex flex-col gap-3 text-sm">
+          <p data-testid="home-recovery-state">
+            {st.s.data.registered ? (st.s.data.shared ? "登録済み(確認済み): 連絡先とパスワード再設定の宛先は同じアドレスです。" : st.s.data.verified ? "パスワード再設定用のアドレスは確認済みです(連絡先とは未統一)。" : "パスワード再設定用のアドレスが登録されています(未確認)。") : "パスワード再設定用のアドレスは未登録です。"}
+          </p>
+          {st.s.data.pending && (
+            <div className="rounded-md border border-warn-field-border bg-warn-field px-3 py-2 text-warn-text" role="status" data-testid="home-recovery-pending">
+              <p>確認待ちです。入力したアドレスに届いたメールのリンクを、<b>このアカウントでログインした状態</b>で開き、「登録する」を押してください(期限: {st.s.data.pendingExpiresAt ? new Date(st.s.data.pendingExpiresAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) : "30分以内"})。それまで、いまの設定は変わりません。</p>
+              <p className="mt-1">メール: {st.s.data.mailStatus === "sent" ? "送信済み" : st.s.data.mailStatus === "queued" ? "送信待ち" : "未送信(送信設定を確認中)"}</p>
+              <Button type="button" variant="outline" size="sm" className="mt-2 min-h-10" disabled={busy} onClick={() => void cancel()}>申請を取り消す</Button>
+            </div>
+          )}
+          {!st.s.data.mailAvailable ? (
+            <p className="text-warn-text" data-testid="home-recovery-unavailable">メールの送信設定が未完了のため、いまは登録できません。管理者にお問い合わせください。</p>
+          ) : (
+            <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-3" data-testid="home-recovery-form">
+              <p className="text-muted-foreground">アドレスは1回入力するだけです。確認メールのリンクを開いて登録すると、プロフィールの連絡先とパスワード再設定の宛先が同じアドレスになります。変更したときも、確認が済むまでは、いまのアドレスが使われます。</p>
+              <label className="flex flex-col gap-1" htmlFor="recovery-email-input">新しいメールアドレス
+                <input id="recovery-email-input" type="email" required maxLength={254} autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-12 rounded-md border border-input bg-background px-3 text-base" />
+              </label>
+              <label className="flex flex-col gap-1" htmlFor="recovery-email-password">現在のパスワード(本人確認)
+                <input id="recovery-email-password" type="password" required autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} className="h-12 rounded-md border border-input bg-background px-3 text-base" />
+              </label>
+              <Button type="submit" variant="outline" className="h-12 w-full sm:w-auto" disabled={busy} data-testid="home-recovery-send">{busy ? "処理中…" : "確認メールを送る"}</Button>
+            </form>
+          )}
+        </div>
+      )}
+      {result && (
+        <p role={result.kind === "error" ? "alert" : "status"} data-testid="home-recovery-result" data-kind={result.kind} className={`mt-2 rounded-md border px-3 py-2 text-sm ${tone(result.kind)}`}>
+          {result.kind === "error" ? "✕ " : result.kind === "ok" ? "✓ " : "● "}{result.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => void }) {
   // 描画のたびに時刻が変わらないよう、開いた時点の日付・時刻を固定する(ホームを開き直すと更新される)
   const [today] = useState(() => todayJst());
@@ -310,6 +396,7 @@ export function EmployeeHome({ go }: { go: (tab: string, focusId?: string) => vo
       )}
 
       <PasswordCard />
+      <RecoveryEmailCard />
     </div>
   );
 }

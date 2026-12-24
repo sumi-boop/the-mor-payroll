@@ -21,7 +21,7 @@ type Fields = {
   bankCode: string; bankName: string; branchCode: string; branchName: string; accountType: "" | "ordinary" | "checking"; accountHolderKana: string;
 };
 type View = Fields & { bankAccountLast4: string; bankAccountConfigured: boolean };
-type GetRes = { exists: boolean; version: number; profile: View | null; updatedAt: string | null; complete: boolean; missing: string[] };
+type GetRes = { exists: boolean; version: number; profile: View | null; updatedAt: string | null; complete: boolean; missing: string[]; emailManaged?: boolean };
 type SaveRes = { saved: boolean; version: number; complete: boolean; missing: string[]; bankAccountConfigured: boolean; bankAccountLast4: string };
 
 const EMPTY: Fields = {
@@ -30,8 +30,9 @@ const EMPTY: Fields = {
   lineName: "", stationName: "", email: "", bankCode: "", bankName: "", branchCode: "", branchName: "", accountType: "", accountHolderKana: "",
 };
 
-export function PrivateProfilePanel() {
+export function PrivateProfilePanel({ go }: { go?: (tab: string, focusId?: string) => void } = {}) {
   const [f, setF] = useState<Fields>(EMPTY);
+  const [emailManaged, setEmailManaged] = useState(false); // 連絡先・認証用の兼用メールに登録済み(ここでは変えない)
   const [account, setAccount] = useState(""); // 新しい口座番号の入力だけ。既存の値は持たない
   const [version, setVersion] = useState(0);
   const [loaded, setLoaded] = useState(false);
@@ -49,6 +50,7 @@ export function PrivateProfilePanel() {
     setVersion(r.data.version);
     setMissing(r.data.missing);
     setComplete(r.data.complete);
+    setEmailManaged(r.data.emailManaged === true);
     if (r.data.profile) {
       // 電話番号は画面では扱わない。保存時は送らないので、サーバーの保存済みの値が残る
       const { bankAccountConfigured, bankAccountLast4, phone: _phone, ...rest } = r.data.profile as View & { phone?: string };
@@ -146,12 +148,27 @@ export function PrivateProfilePanel() {
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="路線名(任意)" htmlFor="pp-line"><Input id="pp-line" maxLength={60} {...text("lineName")} /></Field>
           <Field label="最寄駅※" htmlFor="pp-station"><Input id="pp-station" maxLength={60} {...text("stationName")} /></Field>
-          <Field label="連絡用メールアドレス(任意・自己申告)" htmlFor="pp-mail" className="sm:col-span-2">
-            <Input id="pp-mail" type="email" maxLength={254} autoComplete="email" aria-describedby="pp-mail-note" {...text("email")} />
-            <p id="pp-mail-note" className="mt-1 text-xs text-muted-foreground" data-testid="pp-mail-note">
-              年末調整などの書類用の連絡先です。ログインやパスワード再設定に使う「認証用のメール」とは別で、ここを変えても認証用のメールは変わりません。
+          {/* メールアドレスの入力欄はここには置かない(確認なしで入力できる欄が、認証用の宛先と食い違って紛らわしいため)。登録・変更はホームの確認つきの手順だけ。
+              以前に自己申告で保存された連絡先がある場合は、確認が済むまで、そのまま(変更せずに)表示する */}
+          <div className="sm:col-span-2" data-testid="pp-mail-block">
+            <p className="text-sm font-medium">連絡先・認証用のメールアドレス</p>
+            <p className="mt-1 break-all text-sm" data-testid="pp-mail-value">
+              {f.email ? f.email : <span className="text-muted-foreground">未登録</span>}
+              {f.email && <StateBadge kind={emailManaged ? "ok" : "warn"}>{emailManaged ? "確認済み(パスワード再設定にも使用)" : "自己申告(未確認)"}</StateBadge>}
             </p>
-          </Field>
+            <p id="pp-mail-note" className="mt-1 text-xs text-muted-foreground" data-testid="pp-mail-note">
+              {emailManaged
+                ? "連絡先とパスワード再設定の宛先は同じアドレスです。変更するときは、ホームの「連絡先・認証用メールアドレス」から、確認メールの手順で行います。"
+                : f.email
+                  ? "年末調整などの書類用に、以前に入力された連絡先です(確認前のため、パスワード再設定の宛先とは別です)。確認つきで登録すると、連絡先とパスワード再設定の宛先が同じアドレスになります。"
+                  : "確認メールの手順で登録すると、連絡先とパスワード再設定の宛先が同じアドレスになります。"}
+            </p>
+            {go && (
+              <Button type="button" variant="outline" size="sm" className="mt-2 min-h-10" data-testid="pp-mail-go" onClick={() => go("home", "recovery-email-input")}>
+                {emailManaged ? "メールアドレスを変更する" : "メールアドレスを登録する"}(ホームへ)
+              </Button>
+            )}
+          </div>
         </div>
       </Section>
 

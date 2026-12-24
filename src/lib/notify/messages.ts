@@ -103,6 +103,23 @@ export function passwordResetEmail(): { subject: string; body: string } {
   };
 }
 
+/** 連絡先・認証用メールの確認。新しいアドレスにだけ送る。リンクは送信時に差し込む(DBの雛形には入らない) */
+export function recoveryEmailConfirmEmail(): { subject: string; body: string } {
+  return {
+    subject: "【TALMO】メールアドレス登録の確認",
+    body: [
+      "TALMOで、このメールアドレスを「連絡先」と「パスワード再設定の宛先」として登録する操作がありました。",
+      "",
+      "登録するには、申請したご本人がTALMOにログインした状態で、下のリンクを開いて「登録する」を押してください。リンクの有効期間は30分です。",
+      LINK_PLACEHOLDER,
+      "",
+      "・別の端末・ブラウザで開いた場合は、同じアカウントでログインしてから、もう一度このリンクを開いてください。",
+      "・リンクを開くだけでは登録されません。このリンクは1回だけ使えます。他の人に転送しないでください。",
+      "・心当たりがない場合は、このメールを破棄してください。登録は行われません。",
+    ].join("\n"),
+  };
+}
+
 /** 通知メールの本文: 通知文 + ログイン後の画面へのリンク(ログインが必要)+ 受信設定の案内 */
 export function notificationEmailText(p: { body: string; baseUrl: string | null; linkPath: string | null; security: boolean }): string {
   const lines = [p.body, ""];

@@ -61,8 +61,9 @@ describe("生SQLと RLS を越える読取の入口", () => {
     const sqlUsers = srcFiles.filter((f) => /find_user_by_(login|id)/.test(read(f)));
     expect(sqlUsers).toEqual(["src/lib/talmo/authz.ts"]);
     const callers = srcFiles.filter((f) => /findTenantUserBy(Id|Login)\(/.test(read(f)) && f !== "src/lib/talmo/authz.ts");
+    // recoveryEmail.ts: 認証用メール登録申請時の現在パスワード再確認(認証済みの本人 actor.userId のみ。他人のIDは引かない)
     expect(callers.sort()).toEqual(
-      ["src/app/api/auth/change-password/route.ts", "src/app/api/auth/login/personal/route.ts", "src/app/api/auth/login/route.ts", "src/lib/audit.ts", "src/lib/auth/dal.ts", "src/lib/auth/twoFactorHttp.ts", "src/lib/talmo/personalScope.ts"].sort()
+      ["src/app/api/auth/change-password/route.ts", "src/app/api/auth/login/personal/route.ts", "src/app/api/auth/login/route.ts", "src/lib/audit.ts", "src/lib/auth/dal.ts", "src/lib/auth/twoFactorHttp.ts", "src/lib/talmo/personalScope.ts", "src/lib/talmo/services/recoveryEmail.ts"].sort()
     );
   });
 
@@ -117,7 +118,8 @@ describe("スキーマ: テナント表は必須 companyId、旧表は companyId
     expect(tenant.some((m) => m.name === "CommuteRequest")).toBe(true);
     expect(tenant.some((m) => m.name === "EmployeeLegalHoliday")).toBe(true);
     for (const name of ["UserPayrollAccess", "AdminPasskey", "AdminPasskeyChallenge"]) expect(tenant.some((m) => m.name === name), name).toBe(true);
-    expect(tenant.length).toBe(45);
+    expect(tenant.some((m) => m.name === "RecoveryEmailProposal")).toBe(true);
+    expect(tenant.length).toBe(46);
     for (const m of tenant) {
       expect(m.body, `${m.name}.companyId`).toMatch(/^\s+companyId\s+String\s*(@unique)?\s*(\/\/.*)?$/m);
       expect(m.body, `${m.name} の (companyId, ...) 索引`).toMatch(/@@(index|unique)\(\[companyId\b|companyId\s+String\s+@unique/);
