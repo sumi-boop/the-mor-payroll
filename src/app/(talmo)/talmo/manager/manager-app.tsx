@@ -414,21 +414,21 @@ function ShiftBuilder({ storeId, onChanged }: { storeId: string; onChanged: () =
             <Button type="button" variant="outline" className="min-h-11 bg-card" disabled={act.phase === "saving"} onClick={openConfirmDrafts} data-testid="shift-confirm-drafts">下書き{draftCount}件を確定して公開</Button>
           </div>
         )}
-        <div className="mb-3 flex flex-wrap items-end gap-2">
-          <Field label="日付を指定して開く" htmlFor="shift-jump-date" className="w-44">
-            <Input id="shift-jump-date" type="date" min={PREF_MIN_DATE} max={PREF_MAX_DATE} value={selectedDate ?? initialDate} disabled={act.phase === "saving" || dragAct.phase === "saving"}
+        <div className="mb-3 grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 sm:flex sm:flex-wrap">
+          <Field label="日付を指定して開く" htmlFor="shift-jump-date" className="min-w-0 sm:w-44">
+            <Input id="shift-jump-date" type="date" className="min-h-11 w-full min-w-0 max-w-full" min={PREF_MIN_DATE} max={PREF_MAX_DATE} value={selectedDate ?? initialDate} disabled={act.phase === "saving" || dragAct.phase === "saving"}
               onChange={(e) => { if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value) && e.target.value >= PREF_MIN_DATE && e.target.value <= PREF_MAX_DATE) void navigate(e.target.value, true); }} />
           </Field>
-          <Button type="button" variant="outline" className="min-h-11" disabled={(selectedDate ?? initialDate) === today || act.phase === "saving" || dragAct.phase === "saving"} onClick={() => void navigate(today, true)}>今日へ</Button>
+          <Button type="button" variant="outline" className="min-h-11 shrink-0 whitespace-nowrap" disabled={(selectedDate ?? initialDate) === today || act.phase === "saving" || dragAct.phase === "saving"} onClick={() => void navigate(today, true)}>今日へ</Button>
           {(board.overlapping?.length ?? 0) > 1 && (
-            <Field label="この日を含むシフト表(旧データ)" htmlFor="shift-overlap-pick" className="w-60">
+            <Field label="この日を含むシフト表(旧データ)" htmlFor="shift-overlap-pick" className="col-span-2 min-w-0 sm:w-60">
               <select id="shift-overlap-pick" className={selectCls} value={periodId} disabled={act.phase === "saving"}
                 onChange={(e) => void navigate(selectedDate ?? initialDate, true, e.target.value)}>
                 {board.overlapping!.map((o) => <option key={o.id} value={o.id}>{md(o.startDate)}〜{md(o.endDate)}</option>)}
               </select>
             </Field>
           )}
-          {navTo && <span role="status" className="pb-3 text-sm text-muted-foreground">{dayLabel(navTo)}のシフト表を読み込み中…</span>}
+          {navTo && <span role="status" className="col-span-2 text-sm text-muted-foreground sm:pb-3">{dayLabel(navTo)}のシフト表を読み込み中…</span>}
         </div>
         {!periodId && <p className="mb-3 text-sm text-muted-foreground" data-testid="shift-board-new">{md(startDate)}〜{md(endDate)}のシフト表はまだ作成されていません。勤務の追加や公開をすると、自動で作成されます。</p>}
         {loadError && <p role="alert" className="mb-3 text-sm text-error-text">{loadError}</p>}
