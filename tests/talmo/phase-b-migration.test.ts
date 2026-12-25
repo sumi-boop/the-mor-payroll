@@ -56,7 +56,7 @@ describe("migration の適用とロールバック(空のDB)", () => {
 
     // 2026-12-24 の後半4件(店長の給与管理付与・パスキー・兼用メール登録・店舗の並び順)。最も新しいmigrationなので最初に新しい順で外す。
     // 外した後の状態は、このmigration群が無かった時点(下の固定件数の試験が前提にしてきた状態)と一致する。2回流しても失敗しない。再適用で元に戻る
-    const latest = ["20261224000600_store_staff_order", "20261224000500_recovery_email_registration", "20261224000400_admin_passkeys", "20261224000300_manager_payroll_access"];
+    const latest = ["20261225000100_company_user_contact", "20261224000600_store_staff_order", "20261224000500_recovery_email_registration", "20261224000400_admin_passkeys", "20261224000300_manager_payroll_access"];
     const fullState = await state();
     for (const m of latest) {
       await exec(adminUrl, sql(`prisma/rollback/${m}.down.sql`));

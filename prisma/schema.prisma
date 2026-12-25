@@ -990,8 +990,8 @@ model UserContact {
   companyId       String
   userId          String   @unique
   user            User     @relation(fields: [userId, companyId], references: [id, companyId], onUpdate: Restrict)
-  employeeId      String
-  employee        Employee @relation(fields: [employeeId, companyId], references: [id, companyId], onUpdate: Restrict)
+  employeeId      String? // NULL=従業員レコードの無い利用者(事業者が発行した給与担当)。暗号文の結び付け先は利用者ID
+  employee        Employee? @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict, onUpdate: Restrict)
   encryptedEmail  String
   keyVersion      Int
   emailVerifiedAt DateTime?

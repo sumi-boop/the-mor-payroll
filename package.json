@@ -15,6 +15,7 @@
     "db:legacy:migrate": "tsx scripts/talmo-legacy-migrate.ts",
     "db:legacy:verify": "tsx scripts/talmo-verify-migration.ts",
     "ops:payroll-access": "tsx scripts/talmo-payroll-access.ts",
+    "ops:customer-provision": "tsx scripts/talmo-customer-provision.ts",
     "db:marker:upgrade": "tsx scripts/talmo-marker-upgrade.ts",
     "db:seed": "tsx prisma/seed.ts",
     "ops:check-env": "tsx scripts/talmo-check-env.ts",
