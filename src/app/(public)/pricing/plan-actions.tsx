@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { PLAN_LABEL, PLANS, type Plan } from "@/lib/billing/plans";
+import { CONTACT_PHONE, CONTACT_PHONE_HREF } from "@/lib/contact";
 
 type Status = { plan: Plan | null; status: string; currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean; inGrace: boolean; complimentary: boolean };
 type View = { kind: "loading" } | { kind: "anonymous" } | { kind: "forbidden" } | { kind: "ready"; status: Status };
@@ -61,9 +62,14 @@ export function PlanActions({ accepting }: { accepting: boolean }) {
   if (view.kind === "loading") return <p className="mt-6 text-sm text-muted-foreground">契約の状態を確認しています…</p>;
   if (view.kind === "anonymous")
     return (
-      <p className="mt-6 text-sm">
-        お申込みには<Link href="/login?next=/pricing" className="text-primary underline">ログイン</Link>(給与担当)が必要です。
-      </p>
+      <div className="mt-6 space-y-2 text-sm">
+        <p>
+          初めての方は、窓口(電話: <a href={CONTACT_PHONE_HREF} className="text-primary underline">{CONTACT_PHONE}</a>)で初回のアカウント発行を受けてください。
+        </p>
+        <p>
+          お申込みには<Link href="/login?next=/pricing" className="text-primary underline">ログイン</Link>(給与担当)が必要です。
+        </p>
+      </div>
     );
   if (view.kind === "forbidden") return <p className="mt-6 text-sm">お申込み・契約の管理は、給与担当の方のみ行えます。</p>;
 
