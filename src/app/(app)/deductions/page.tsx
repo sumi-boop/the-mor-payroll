@@ -1,3 +1,4 @@
+import { requireLegacyAdminPage } from "@/lib/auth/dal";
 import { prisma } from "@/lib/db";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { DeductionManager } from "./deduction-manager";
@@ -8,6 +9,7 @@ export default async function DeductionsPage({
 }: {
   searchParams: Promise<{ month?: string }>;
 }) {
+  await requireLegacyAdminPage();
   const sp = await searchParams;
   const targetMonth = await resolveTargetMonth(sp.month);
 

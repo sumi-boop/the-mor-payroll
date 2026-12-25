@@ -1,3 +1,4 @@
+import { requireLegacyAdminPage } from "@/lib/auth/dal";
 import { prisma } from "@/lib/db";
 import { resolveTargetMonth } from "@/lib/targetMonth.server";
 import { TransferList } from "./transfer-list";
@@ -7,6 +8,7 @@ export default async function TransferListPage({
 }: {
   searchParams: Promise<{ month?: string }>;
 }) {
+  await requireLegacyAdminPage();
   const sp = await searchParams;
   const targetMonth = await resolveTargetMonth(sp.month);
 

@@ -76,7 +76,7 @@ export type ProvisionResult = { result: "dry_run_ready" } | { result: "provision
 const nameKey = (s: string) => s.normalize("NFKC").replace(/\s+/gu, "").toLowerCase();
 
 /** 同じ入力で発行済みなら法人ID、未発行なら null。どちらでもない(衝突)は例外 */
-async function findExisting(c: Client, input: ProvisionInput, env: NodeJS.ProcessEnv): Promise<string | null> {
+async function findExisting(c: Client, input: ProvisionInput): Promise<string | null> {
   const conflict = () => new ProvisionError("ログインIDまたは法人名が既存の登録と重なります。何も変更していません(手順書の「重複と再実行」を確認してください)");
   const users = (
     await c.query(
@@ -122,9 +122,8 @@ export async function provisionCustomer(o: {
   apply: boolean;
   ack?: string;
   input: ProvisionInput;
-  env?: NodeJS.ProcessEnv;
 }): Promise<ProvisionResult> {
-  const env = o.env ?? process.env;
+  const env = process.env; // 暗号化の部品(secretMail)と同じ設定を使う
   const target = provisionTarget(o.url, { host: o.expectHost, database: o.expectDatabase });
   if (o.apply && o.ack !== provisionAck(target)) {
     throw new ProvisionError(`適用には ${PROVISION_ACK_ENV} が必要です。値は「APPLY-TALMO-CUSTOMER-PROVISION:<expect-host>/<expect-database>」です`);
@@ -151,7 +150,7 @@ export async function provisionCustomer(o: {
     // 発行どうしを直列化してから重複を調べる(同時実行で2法人を作らない)
     if (o.apply) await client.query(`SELECT pg_advisory_xact_lock(hashtext('talmo_customer_provision'))`);
 
-    const existing = await findExisting(client, o.input, env);
+    const existing = await findExisting(client, o.input);
     if (existing !== null || !o.apply) {
       await client.query("ROLLBACK");
       return existing !== null ? { result: "already_provisioned", companyId: existing } : { result: "dry_run_ready" };

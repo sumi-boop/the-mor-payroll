@@ -57,7 +57,7 @@ const run = (o: { apply?: boolean; input?: ProvisionInput; url?: string; ack?: s
   const e = expected(url);
   return provisionCustomer({
     url, expectHost: e.host, expectDatabase: e.database, apply: o.apply ?? false,
-    ack: o.ack ?? provisionAck(provisionTarget(url, e)), input: o.input ?? input(), env: process.env,
+    ack: o.ack ?? provisionAck(provisionTarget(url, e)), input: o.input ?? input(),
   });
 };
 const counts = async () => ({

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ArrowRight, CheckCircle2, CircleAlert, CircleDashed } from "lucide-react";
+import { requireLegacyAdminPage } from "@/lib/auth/dal";
 import { prisma } from "@/lib/db";
 import { calcTotalDeduction, calcNetPayment, evaluateWarnings, hasBlockingErrors } from "@/lib/payroll/calc";
 import { formatYen, formatMonth, formatDateJp } from "@/lib/format";
@@ -22,6 +23,7 @@ export default async function DashboardPage({
 }: {
   searchParams: Promise<{ month?: string }>;
 }) {
+  await requireLegacyAdminPage();
   const sp = await searchParams;
   const targetMonth = await resolveTargetMonth(sp.month);
 

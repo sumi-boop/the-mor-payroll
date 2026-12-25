@@ -1,3 +1,4 @@
+import { requireLegacyAdminPage } from "@/lib/auth/dal";
 import { prisma } from "@/lib/db";
 import { formatMonth, formatDateJp, formatYen } from "@/lib/format";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,6 +13,7 @@ import {
 } from "@/components/ui/table";
 
 export default async function HistoryPage() {
+  await requireLegacyAdminPage();
   const [imports, confirmedRecords, auditLogs] = await Promise.all([
     prisma.payrollImport.findMany({
       include: { importedBy: true },

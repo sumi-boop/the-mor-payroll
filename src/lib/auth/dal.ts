@@ -7,6 +7,7 @@ import { findPayrollAccess, findTenantUserById } from "@/lib/talmo/authz";
 import { requiresTwoFactor } from "./twoFactorPolicy";
 import { tdSessionValid } from "./trustedDeviceDb";
 import { isEligiblePersonalUser } from "@/lib/talmo/personalScope";
+import { homePathFor } from "@/lib/talmo/home";
 
 /**
  * セッションの2FA状態(DBの現在値で決める。Cookieの値は「この版の2FAを完了したか」の申告にだけ使う)
@@ -110,6 +111,15 @@ export const verifySessionAccess = cache(async (): Promise<{ session: SessionPay
 });
 
 export const verifySession = cache(async (): Promise<SessionPayload> => (await verifySessionAccess()).session);
+
+/**
+ * 旧給与アプリ(法人を区別しない)の画面用。旧管理者以外は、データを読む前に各自の画面へ戻す。
+ * layout のリダイレクトだけでは不足(ページは layout と並行して描画され、リダイレクト応答の本文にデータが残る)。旧データを読むページは必ず先頭で呼ぶ
+ */
+export async function requireLegacyAdminPage(): Promise<void> {
+  const session = await verifySession();
+  if (session.role !== "admin") redirect(homePathFor(session.role));
+}
 
 /** 個人の画面(個人ページ・打刻・レイアウト)用: 通常のセッションに加え、個人セッションも受け付ける。個人セッションの payrollAccess は常に false */
 export const verifyPersonalAwareSession = cache(async (): Promise<{ session: SessionPayload; personal: boolean; payrollAccess: boolean }> => {

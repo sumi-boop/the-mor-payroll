@@ -1,7 +1,9 @@
+import { requireLegacyAdminPage } from "@/lib/auth/dal";
 import { prisma } from "@/lib/db";
 import { EmployeeManager } from "./employee-manager";
 
 export default async function EmployeesPage() {
+  await requireLegacyAdminPage();
   const employees = await prisma.legacyEmployee.findMany({ orderBy: { name: "asc" } });
 
   const serializable = employees.map((e) => ({
